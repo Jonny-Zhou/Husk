@@ -95,6 +95,25 @@ enum ZCDroidJIT {
         }
     }
 
+    /// Whether the JIT region is held. The engine must not start before this
+    /// is true (Husk's gate): without executable memory the runtime's native
+    /// loads fail and the app's main thread ends within seconds.
+    static var isClaimed: Bool { claimed || husk_ios_jit_is_available() }
+
+    /// Wait for the claim, polling like startPolling. Returns false on timeout
+    /// (about 20 s); the caller must then refuse to start the engine.
+    @MainActor
+    static func waitForClaim() async -> Bool {
+        claimIfNeeded()
+        if isClaimed { return true }
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            claimIfNeeded()
+            if isClaimed { return true }
+        }
+        return isClaimed
+    }
+
     private static func stopPolling() {
         pollTimer?.invalidate()
         pollTimer = nil
@@ -151,31 +170,52 @@ final class ZCDroidModel: ObservableObject {
         guard url.scheme == "zcdroid" else { return }
         let package = URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?.first(where: { $0.name == "package" })?.value
-        reload(reason: "openURL package=\(package ?? "-")")
+        reload(reason: "openURL package=\(package ?? "-")", expectedPackage: package)
     }
 
     /// Read the launch JSON (new ZC .25 path first, legacy path as fallback),
     /// scan its APKs, and start the engine.
-    func reload(reason: String) {
+    func reload(reason: String, expectedPackage: String? = nil) {
         HuskLog.log("zcdroid", "reload (\(reason))")
         ZCDroidJIT.claimIfNeeded()
         ZCDroidJIT.startPolling()
 
         if case .running(let spec) = phase {
-            // A running engine owns the process (Husk: "close Husk to start X"). A
-            // re-read for the same app is a no-op; a different app needs a new window.
+            // The native runtime is a process singleton: one process, one app.
+            // A re-read for the same app is a no-op. A different app cannot
+            // share this process, so exit cleanly — ZC's next open spawns a
+            // fresh core process that reads the new launch.json. (The old
+            // behavior parked the user on a dead-end error screen.)
             if let launch = readLaunch(), let first = launch.apkFiles?.first,
                Self.resolve(first) == spec.apkPaths.first {
                 HuskLog.log("zcdroid", "already running \(spec.package); ignoring reload")
                 return
             }
-            fail("核心进程正在运行另一个应用（\(spec.package)）。请关闭这个窗口，再从 ZC 重新打开。")
+            HuskLog.log("zcdroid", "switch requested while \(spec.package) is running; exiting so a fresh core process starts the new app")
+            phase = .waiting("正在切换应用…")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
             return
         }
         guard !scanning else { return }
 
-        guard let launch = readLaunch() else {
+        let launch: ZCDroidLaunch
+        switch readLaunch() {
+        case .ok(let value):
+            launch = value
+        case .missing:
             phase = .waiting("未找到启动配置（Documents/ZCModules/ZCDroid/launch.json）。\n请从 ZC 桌面打开一个安卓应用。")
+            return
+        case .corrupt(let rel):
+            fail("启动配置损坏（Documents/\(rel) 无法解析）。\n请从 ZC 桌面重新打开这个应用，ZC 会重写配置。")
+            return
+        }
+        // The URL's package is what ZC asked to run; launch.json is what ZC
+        // staged. If they disagree (e.g. staging failed and the file still
+        // describes the previous app), refuse rather than silently open the
+        // wrong app.
+        if let expectedPackage, !expectedPackage.isEmpty,
+           let staged = launch.package, !staged.isEmpty, staged != expectedPackage {
+            fail("启动配置与要打开的应用不一致：ZC 请求 \(expectedPackage)，配置里是 \(staged)。\n请关闭窗口后从 ZC 桌面重新打开。")
             return
         }
         let package = launch.package ?? ""
@@ -211,24 +251,34 @@ final class ZCDroidModel: ObservableObject {
     /// shadow a current one.
     static let launchCandidates = ["ZCModules/ZCDroid/launch.json", "zcdroid-launch.json"]
 
-    private func readLaunch() -> ZCDroidLaunch? {
+    /// Launch-file read outcome. A present-but-unparseable file is reported
+    /// as corrupt, not missing: the two need different user copy (reopen to
+    /// rewrite vs. open an app first). A corrupt current file never falls
+    /// back to the legacy path — it is authoritative and ZC rewrites it.
+    enum LaunchRead {
+        case ok(ZCDroidLaunch)
+        case missing
+        case corrupt(String)
+    }
+
+    private func readLaunch() -> LaunchRead {
         for rel in Self.launchCandidates {
             let url = Self.documents.appendingPathComponent(rel)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             guard let data = try? Data(contentsOf: url) else {
                 HuskLog.log("zcdroid", "\(rel) exists but cannot be read")
-                return nil
+                return .corrupt(rel)
             }
             do {
                 let launch = try JSONDecoder().decode(ZCDroidLaunch.self, from: data)
                 HuskLog.log("zcdroid", "launch file: Documents/\(rel)")
-                return launch
+                return .ok(launch)
             } catch {
                 HuskLog.log("zcdroid", "\(rel) does not parse: \(error.localizedDescription)")
-                return nil
+                return .corrupt(rel)
             }
         }
-        return nil
+        return .missing
     }
 
     private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?) {
@@ -263,10 +313,21 @@ final class ZCDroidModel: ObservableObject {
             dataDir = Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(safe)/data/\(tlDataFolder(engine))", isDirectory: true).path
         }
         try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
-        HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) dataDir=\(dataDir)")
-        ZCDroidJIT.claimIfNeeded()
-        phase = .running(ZCDroidRunSpec(package: package, apkPaths: apkPaths,
-                                        dataDir: dataDir, engine: engine, portrait: portrait))
+        // JIT gate (Husk's rule, restored): ZCJIT's attach lands a few seconds
+        // after spawn, and starting the engine before the region is claimed
+        // makes its native loads fail and the app end within seconds. Wait
+        // for the claim; on timeout refuse to start instead of crashing.
+        phase = .scanning("正在等待 JIT…")
+        Task { @MainActor in
+            let claimed = await ZCDroidJIT.waitForClaim()
+            HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) jitClaimed=\(claimed) dataDir=\(dataDir)")
+            guard claimed else {
+                self.fail("JIT 未就绪：等待约 20 秒仍未获得可执行内存，核心没有启动应用。\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
+                return
+            }
+            self.phase = .running(ZCDroidRunSpec(package: package, apkPaths: apkPaths,
+                                                 dataDir: dataDir, engine: engine, portrait: portrait))
+        }
     }
 
     func fail(_ message: String) {
