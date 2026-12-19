@@ -423,6 +423,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private func updateStats() {
         applyAppearance()
         lastFramesSample = husk_unity_frames()
+        HuskLog.heartbeat(frames: lastFramesSample)
         var p = husk_unity_perf()
         husk_unity_perf_snapshot(&p)
         let text = p.fps > 0
@@ -455,20 +456,44 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     /// The app called setRequestedOrientation (Android values: 0/6/8/11 landscape,
-    /// 1/7/9/12 portrait, -1 unspecified). The surface turns with it: layout
-    /// recomputes the size and the engine hears the resize.
+    /// 1/7/9/12 portrait, the rest follow-the-device: -1 unspecified, 2 user,
+    /// 3 behind, 4 sensor, 5 nosensor, 10 fullSensor, 13 fullUser, 14 locked).
+    /// Follow values UNLOCK: before 1.0.11 they were ignored, so an app that
+    /// asked for landscape once (a fullscreen player) and then released with
+    /// fullUser/unspecified stayed landscape-locked forever. The scene mask
+    /// follows the lock state, so the window turns the way Android would turn
+    /// the activity; the presentation compensates any shape mismatch that
+    /// remains (rotation lock, a windowed guest).
     func appAskedOrientation(_ orientation: Int) {
-        let landscape: Bool
         switch orientation {
-        case 0, 6, 8, 11: landscape = true
-        case 1, 7, 9, 12: landscape = false
-        default: return
+        case 0, 6, 8, 11, 1, 7, 9, 12:
+            let landscape = orientation == 0 || orientation == 6 || orientation == 8 || orientation == 11
+            guard landscape != wantsLandscape || !orientationLocked else { return }
+            wantsLandscape = landscape
+            orientationLocked = true
+            HuskLog.log("tl", "app orientation -> \(landscape ? "landscape" : "portrait") (asked \(orientation))")
+        case -1, 2, 3, 4, 5, 10, 13, 14:
+            guard orientationLocked else { return }
+            orientationLocked = false
+            HuskLog.log("tl", "app orientation -> follow device (asked \(orientation))")
+        default:
+            return
         }
-        guard landscape != wantsLandscape || !orientationLocked else { return }
-        wantsLandscape = landscape
-        orientationLocked = true
-        HuskLog.log("tl", "app orientation -> \(landscape ? "landscape" : "portrait")")
+        applyOrientationMask()
         setNeedsLayout()
+    }
+
+    /// One rotation authority: the scene mask mirrors the app's lock state.
+    /// Locked apps pin the scene (the host turns the window when it can; the
+    /// letterbox presentation covers the cases it cannot). Follow apps leave
+    /// the mask standard so the window rotates with the phone and the surface
+    /// resizes with a real configuration change, as on Android.
+    private func applyOrientationMask() {
+        if orientationLocked {
+            HuskOrientation.set(wantsLandscape ? .landscape : .portrait)
+        } else {
+            HuskOrientation.followHost()
+        }
     }
 
     /// Which way a landscape surface faces in a portrait window: the side
@@ -478,21 +503,32 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// while the device is flat or face down.
     /// The presentation for the current bounds: surface size in pixels, the
     /// window-space rect it occupies, and how the layer turns it.
-    /// 1.0.10 restores the 1.0.8 rule after 1.0.9's followHost regression:
-    /// the scene is pinned to the app's orientation at launch, so a portrait
-    /// (or unspecified) app only ever sees a portrait window and is always
-    /// upright — exactly as 1.0.8. Only a landscape-locked app in a portrait
-    /// window (host has not turned it, e.g. rotation lock on) gets the
-    /// swapped, rotated surface; in a landscape window the same pixel size
-    /// stands upright. No letterbox, no device-orientation input (the guest
-    /// never receives device orientation: logs show device=0 throughout).
+    /// 1.0.11: the window's shape is the one authority. Follow apps take the
+    /// window's size upright and resize with it (real configuration change).
+    /// Locked apps keep their locked pixel size in both window shapes — the
+    /// same (long x short) pair either way, so turning the phone never
+    /// resizes the engine — and when the window's shape disagrees with the
+    /// lock (rotation lock on, a floating window) the surface is letterboxed
+    /// UPRIGHT, scaled to fit and centred, readable without turning the
+    /// phone. The pre-1.0.11 rotated presentation turned the content
+    /// sideways in a portrait window, which is what "横屏应用无法竖屏使用"
+    /// complained about; emulators letterbox, and so does this.
     private func presentation() -> (w: Int, h: Int, mode: PresentationMode, rect: CGRect) {
         let bw = Int((bounds.width * contentScaleFactor).rounded())
         let bh = Int((bounds.height * contentScaleFactor).rounded())
-        if wantsLandscape && bh > bw {
-            return (bh, bw, .rotatedTopRight, bounds)
+        guard orientationLocked, bw != bh else { return (bw, bh, .upright, bounds) }
+        if wantsLandscape {
+            if bw > bh { return (bw, bh, .upright, bounds) }
+            // Landscape surface in a portrait window: fit the width, centre.
+            let rectH = bounds.width * CGFloat(bw) / CGFloat(bh)
+            let rect = CGRect(x: 0, y: (bounds.height - rectH) / 2, width: bounds.width, height: rectH)
+            return (bh, bw, .letterboxed, rect)
         }
-        return (bw, bh, .upright, bounds)
+        if bh > bw { return (bw, bh, .upright, bounds) }
+        // Portrait surface in a landscape window: fit the height, centre.
+        let rectW = bounds.height * CGFloat(bh) / CGFloat(bw)
+        let rect = CGRect(x: (bounds.width - rectW) / 2, y: 0, width: rectW, height: bounds.height)
+        return (bh, bw, .letterboxed, rect)
     }
 
     override func layoutSubviews() {
@@ -505,7 +541,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             presentationRect = rect
             presentationSurface = (w, h)
             let iface = window?.windowScene?.interfaceOrientation.rawValue ?? -1
-            HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
+            HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) rect=\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height)) locked=\(orientationLocked) wantsLandscape=\(wantsLandscape) manifest=\(husk_apk_orientation(apk)) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
         }
         // The web host is a sibling: its frame is the presentation rect in
         // superview coordinates.
@@ -560,6 +596,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         statsTimer?.invalidate()
         statsTimer = nil
         if window != nil {
+            applyOrientationMask()
             husk_unity_set_paused(false)
             statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.updateStats() }
             // A window return after a background spell (minimized in ZC, or

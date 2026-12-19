@@ -706,30 +706,66 @@ bool tl_manifest_is_tv(const char *apk)
     return tv;
 }
 
-/* 1 portrait, 0 landscape, -1 when no activity names an orientation (apps, which Android shows the way the phone is held). */
+/* 1 portrait-locked, 0 landscape-locked, -1 follow the device (sensor, fullSensor,
+ * fullUser, user, unspecified, or no orientation named: Android shows those the way
+ * the phone is held). The LAUNCHER activity decides: a secondary activity (a video
+ * player asking for sensorLandscape, say) must not brand the whole app landscape
+ * when its home screen follows the phone -- that misread put MarcoTV (a phone app,
+ * portrait on real phones) into a landscape surface. Only when no launcher activity
+ * is found does the first locked activity decide, as before. */
+static int tl_orientation_class(int v)
+{
+    if (v == 1 || v == 7 || v == 9 || v == 12) return 1;   /* portrait, sensorPortrait, reversePortrait, userPortrait */
+    if (v == 0 || v == 6 || v == 8 || v == 11) return 0;   /* landscape, sensorLandscape, reverseLandscape, userLandscape */
+    return -1;                                              /* unspecified, behind, user, sensor, nosensor, fullSensor, fullUser, locked */
+}
+
 int tl_manifest_orientation(const char *apk)
 {
-    tl_zip z; char err[160]; bool portrait = false, decided = false;
+    tl_zip z; char err[160];
+    int first_locked = -1;          /* first locked activity seen, the legacy fallback */
+    int launcher_class = -2;        /* -2: no launcher activity found yet */
     if (!tl_zip_open(&z, apk, err, sizeof(err))) return -1;
     const tl_zip_entry *e = tl_zip_find(&z, "AndroidManifest.xml");
     const uint8_t *data; size_t len; bool owned = false;
     if (e && tl_zip_data(&z, e, 8u << 20, &data, &len, &owned, err, sizeof(err)) && len > 8) {
         const uint8_t *pool = NULL; size_t pool_size = 0;
-        for (size_t off = (size_t)(data[2] | (data[3] << 8)); off + 8 <= len && !decided; ) {
+        /* The activity currently open, its screenOrientation class, and whether
+         * its intent-filters name MAIN + LAUNCHER (or LEANBACK_LAUNCHER). */
+        bool in_activity = false, act_main = false, act_launcher = false;
+        int act_class = -1;
+        for (size_t off = (size_t)(data[2] | (data[3] << 8)); off + 8 <= len; ) {
             uint16_t type = (uint16_t)(data[off] | (data[off + 1] << 8)); uint32_t size = rd32(data + off + 4);
             if (size < 8 || off + size > len) break;
             if (type == 0x0001) { pool = data + off; pool_size = size; }
             else if (type == 0x0102 && pool && off + 36 <= len) {
                 const uint8_t *el = data + off; char tag[24];
-                if (axml_string(pool, pool_size, rd32(el + 20), tag, sizeof(tag)) && (!strcmp(tag, "activity") || !strcmp(tag, "activity-alias"))) {
+                if (axml_string(pool, pool_size, rd32(el + 20), tag, sizeof(tag))) {
                     uint16_t astart = (uint16_t)(el[24] | (el[25] << 8)), asize = (uint16_t)(el[26] | (el[27] << 8)), acount = (uint16_t)(el[28] | (el[29] << 8));
-                    for (unsigned i = 0; i < acount; i++) {
-                        const uint8_t *at = el + 16 + astart + (size_t)i * asize; char an[32];
-                        if (at + 20 > data + len || !axml_string(pool, pool_size, rd32(at + 4), an, sizeof(an)) || strcmp(an, "screenOrientation")) continue;
-                        int v = (int)rd32(at + 16);
-                        if (v == 1 || v == 7 || v == 9 || v == 12) { portrait = true; decided = true; }
-                        else if (v == 0 || v == 6 || v == 8 || v == 11) decided = true;
+                    if (!strcmp(tag, "activity") || !strcmp(tag, "activity-alias")) {
+                        in_activity = true; act_main = false; act_launcher = false; act_class = -1;
+                        for (unsigned i = 0; i < acount; i++) {
+                            const uint8_t *at = el + 16 + astart + (size_t)i * asize; char an[32];
+                            if (at + 20 > data + len || !axml_string(pool, pool_size, rd32(at + 4), an, sizeof(an)) || strcmp(an, "screenOrientation")) continue;
+                            act_class = tl_orientation_class((int)rd32(at + 16));
+                        }
+                    } else if (in_activity && (!strcmp(tag, "action") || !strcmp(tag, "category"))) {
+                        for (unsigned i = 0; i < acount; i++) {
+                            const uint8_t *at = el + 16 + astart + (size_t)i * asize; char an[32], av[64] = "";
+                            if (at + 20 > data + len || !axml_string(pool, pool_size, rd32(at + 4), an, sizeof(an)) || strcmp(an, "name")) continue;
+                            if (rd32(at + 8) == 0xFFFFFFFFu || !axml_string(pool, pool_size, rd32(at + 8), av, sizeof(av))) continue;
+                            if (!strcmp(av, "android.intent.action.MAIN")) act_main = true;
+                            else if (!strcmp(av, "android.intent.category.LAUNCHER")
+                                  || !strcmp(av, "android.intent.category.LEANBACK_LAUNCHER")) act_launcher = true;
+                        }
                     }
+                }
+            } else if (type == 0x0103 && pool && off + 24 <= len && in_activity) {
+                const uint8_t *el = data + off; char tag[24];
+                if (axml_string(pool, pool_size, rd32(el + 20), tag, sizeof(tag)) && (!strcmp(tag, "activity") || !strcmp(tag, "activity-alias"))) {
+                    if (act_main && act_launcher && launcher_class == -2) launcher_class = act_class;
+                    if (first_locked == -1 && act_class != -1) first_locked = act_class;
+                    in_activity = false;
                 }
             }
             off += size;
@@ -737,7 +773,8 @@ int tl_manifest_orientation(const char *apk)
     }
     if (owned) free((void *)data);
     tl_zip_close(&z);
-    return decided ? (portrait ? 1 : 0) : -1;
+    if (launcher_class != -2) return launcher_class;
+    return first_locked;
 }
 
 /* The highest OpenGL ES version the manifest's <uses-feature android:glEsVersion> asks for (0x00030002 for 3.2), 0 if none. */

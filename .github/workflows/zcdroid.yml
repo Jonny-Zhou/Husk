@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.10.ipa as
-# the zcdroid-1.0.10 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.11.ipa as
+# the zcdroid-1.0.11 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.10.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.11.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.10 build report"
+            echo "## ZC Droid core 1.0.11 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,7 +101,7 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""ZC Droid 安卓转译核心 1.0.10（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""ZC Droid 安卓转译核心 1.0.11（ZC 客体包，com.jonny.zcdroid）。
 
           内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
 
@@ -120,18 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.10
+          name: ZCDroid-1.0.11
           path: |
-            ZCDroid-1.0.10.ipa
+            ZCDroid-1.0.11.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.10
+      - name: Publish GitHub release zcdroid-1.0.11
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.10 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.10 --title "ZC Droid core 1.0.10" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.11 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.11 --title "ZC Droid core 1.0.11" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.10 ZCDroid-1.0.10.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.10 --notes-file notes.md
-          gh release view zcdroid-1.0.10 --json url,assets
+          gh release upload zcdroid-1.0.11 ZCDroid-1.0.11.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.11 --notes-file notes.md
+          gh release view zcdroid-1.0.11 --json url,assets

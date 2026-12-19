@@ -360,7 +360,14 @@ static void *launch_thread(void *arg)
                 .get_clipboard = g_java_host.get_clipboard, .share = g_java_host.share, .set_orientation = g_java_host.orientation,
                 .pick_documents = g_java_host.pick_documents,
                 .insets = { g_java_insets[0], g_java_insets[1], g_java_insets[2], g_java_insets[3] }, .night_mode = g_java_night,
-                .ui_mode_type = tl_manifest_is_tv(A.apk) ? 4 : 1,
+                /* Phone semantics (1.0.11): ZC Droid runs on a phone, so apps
+                 * hear UI_MODE_TYPE_NORMAL like on a real phone. Reporting
+                 * TELEVISION for leanback-declaring apps put MarcoTV into its
+                 * TV layout (landscape, focus-driven) even though the same APK
+                 * shows its portrait phone UI on real phones. The leanback
+                 * system feature already answers false, so TV-gated code paths
+                 * were never consistently reachable anyway. */
+                .ui_mode_type = 1,
             };
             ok = tl_javaapp_start(&cfg);
         }

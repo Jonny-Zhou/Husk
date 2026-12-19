@@ -230,7 +230,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
             mWindow.setCallback(this);
             mWindow.huskSetActivityWindow(true);
             mWindow.setTitle(mTitle);
-            if (mRequestedOrientation >= 0) husk.Native.setOrientation(mRequestedOrientation);
+            /* Always tell the host, even UNSPECIFIED (-1): on Android the top
+             * activity's orientation governs, so an unspecified activity
+             * releases a previous activity's lock. Skipping -1 left the host
+             * locked to whatever an earlier activity asked for. */
+            husk.Native.setOrientation(mRequestedOrientation);
         }
         return mWindow;
     }

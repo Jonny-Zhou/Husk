@@ -31,6 +31,20 @@ enum HuskLog {
     /// The bridge mirror's fd, for the crash handler's last writes.
     fileprivate static var rawMirrorFD: Int32 { mirrorFDs.first ?? -1 }
     private static var logFD: Int32 = -1
+    /// Death marker (1.0.11): a tiny fsync'd file beside the log recording
+    /// how the previous run ended. "running" while alive, "clean" on an
+    /// orderly exit, "crash signal=N" written by the signal handler. A
+    /// marker still saying "running" at the next boot means the process
+    /// died without any handler running -- SIGKILL (jetsam, watchdog, host
+    /// kill) -- which is otherwise indistinguishable from a truncated log.
+    /// The fd stays open so the handler can write it async-signal-safely.
+    fileprivate static var rawMarkerFD: Int32 { markerFD }
+    private static var markerFD: Int32 = -1
+    private static var previousMarker = ""
+    private static var heartbeatCount = 0
+    static var deathMarkerURL: URL {
+        logFileURL.deletingLastPathComponent().appendingPathComponent("zcdroid-death-marker.txt")
+    }
     /// Mirror copies of the log at findable paths. The primary log sits in
     /// this guest's Documents, whose container folder is a random UUID from
     /// ZC's file browser — nobody can find it. The ZCModules/ZCDroid bridge
@@ -141,10 +155,74 @@ enum HuskLog {
             if fd >= 0 { mirrorFDs.append(fd); mirrorURLs.append(mirror) }
         }
 
+        // Death marker: read how the last run ended before overwriting it.
+        previousMarker = (try? String(contentsOf: deathMarkerURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        markerFD = open(deathMarkerURL.path, O_CREAT | O_RDWR, 0o644)
+        writeMarker("running pid=\(ProcessInfo.processInfo.processIdentifier)")
+
         redirectStdio()
         installCrashHandlers()
         logBanner()
+        if previousMarker.isEmpty {
+            log("boot", "previous run: no death marker (first run with markers, or marker lost)")
+        } else if previousMarker.hasPrefix("clean") {
+            log("boot", "previous run ended cleanly (\(previousMarker))")
+        } else if previousMarker.hasPrefix("crash") {
+            log("boot", "previous run crashed (\(previousMarker)); see zcdroid-prev.log tail")
+        } else {
+            log("boot", "previous run died WITHOUT a crash handler (\(previousMarker)) -- SIGKILL: jetsam, watchdog, or host kill; last heartbeat in zcdroid-prev.log bounds the time and footprint")
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+            HuskLog.markCleanExit("willTerminate")
+        }
         replayPreviousNativeLog()
+    }
+
+    /// Overwrite the death marker and fsync it. Fixed-width write so a
+    /// shorter new state never leaves tail bytes of the old one.
+    private static func writeMarker(_ text: String) {
+        guard markerFD >= 0 else { return }
+        var padded = text
+        while padded.count < 128 { padded += " " }
+        padded.withCString { p in
+            _ = lseek(markerFD, 0, SEEK_SET)
+            _ = write(markerFD, p, 128)
+            _ = fsync(markerFD)
+        }
+    }
+
+    /// Record an orderly exit so the next boot does not report a phantom
+    /// SIGKILL. Called before deliberate exit(0) paths and on willTerminate.
+    static func markCleanExit(_ why: String) {
+        log("boot", "clean exit (\(why))")
+        flushNow()
+        writeMarker("clean \(why)")
+    }
+
+    /// Heartbeat (1.0.11): one fsync'd line every ~2 s with uptime, engine
+    /// frames, and resident memory. When a run dies with no handler line,
+    /// the last heartbeat bounds when it died and how large it had grown --
+    /// the difference between jetsam (footprint climbing to the limit) and
+    /// a watchdog/host kill (footprint flat). Written raw, bypassing the
+    /// dedupe path, and fsync'd so it survives SIGKILL.
+    static func heartbeat(frames: UInt) {
+        heartbeatCount += 1
+        guard heartbeatCount % 2 == 0 else { return }
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        let residentMiB = kr == KERN_SUCCESS ? Int(info.resident_size / (1024 * 1024)) : -1
+        let uptime = Int(Date().timeIntervalSince(startTime))
+        writeLock.lock()
+        writeRawLocked("[hb] uptime=\(uptime)s frames=\(frames) resident=\(residentMiB)MiB")
+        if logFD >= 0 { fsync(logFD) }
+        for fd in mirrorFDs where fd >= 0 { fsync(fd) }
+        writeLock.unlock()
     }
 
     /// Put the last run's native output into this run's log.
@@ -181,6 +259,7 @@ enum HuskLog {
     /// Force everything out to disk.
     static func flushNow() {
         if logFD >= 0 { fsync(logFD) }
+        for fd in mirrorFDs where fd >= 0 { fsync(fd) }
     }
 
     /// Trim an oversized rotated file to its last megabyte (the tail is
@@ -350,6 +429,18 @@ enum HuskLog {
                     let n = strlen(p)
                     if HuskLog.rawLogFD >= 0 { _ = write(HuskLog.rawLogFD, p, n) }
                     if HuskLog.rawMirrorFD >= 0 { _ = write(HuskLog.rawMirrorFD, p, n) }
+                }
+                // Death marker: fsync'd, so the next boot can tell a handled
+                // crash from a SIGKILL even if the log tail is lost.
+                if HuskLog.rawMarkerFD >= 0 {
+                    let marker = "crash signal=\(received)"
+                    marker.withCString { p in
+                        _ = lseek(HuskLog.rawMarkerFD, 0, SEEK_SET)
+                        _ = write(HuskLog.rawMarkerFD, p, strlen(p))
+                        var pad: [UInt8] = Array(repeating: 0x20, count: 96)
+                        _ = pad.withUnsafeMutableBytes { write(HuskLog.rawMarkerFD, $0.baseAddress, $0.count) }
+                        _ = fsync(HuskLog.rawMarkerFD)
+                    }
                 }
                 // Drain whatever C wrote but the reader thread never got to.
                 //

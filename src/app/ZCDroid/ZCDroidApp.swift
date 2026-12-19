@@ -283,7 +283,7 @@ final class ZCDroidModel: ObservableObject {
             HuskLog.log("zcdroid", "switch requested while \(spec.package) is running; exiting so a fresh core process starts the new app")
             launchGeneration += 1
             phase = .waiting("正在切换应用…")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { HuskLog.markCleanExit("app-switch"); exit(0) }
             return
         }
         if scanning {
@@ -610,10 +610,22 @@ struct ZCDroidRunView: View {
             }
         }
         .onAppear {
-            // Pin the scene to the app's orientation (1.0.8 behaviour,
-            // restored in 1.0.10): portrait apps never see a landscape
-            // window, landscape apps ask the host to turn.
-            HuskOrientation.set(spec.portrait ? .portrait : .landscape)
+            // The scene mask mirrors the app's lock state (1.0.11): a locked
+            // app pins the scene to its orientation; a follow app (sensor,
+            // fullUser, unspecified -- manifest class -1) leaves the mask
+            // standard so the window rotates with the phone and the surface
+            // resizes with a real configuration change, as on Android.
+            // TLUnityView re-applies this on window attach and on every
+            // runtime setRequestedOrientation.
+            let manifestClass = husk_apk_orientation(spec.apkPaths[0])
+            if !spec.portrait {
+                HuskOrientation.set(.landscape)
+            } else if manifestClass == 1 {
+                HuskOrientation.set(.portrait)
+            } else {
+                HuskOrientation.followHost()
+            }
+            HuskLog.log("zcdroid", "orientation: manifestClass=\(manifestClass) portrait=\(spec.portrait)")
             UIApplication.shared.isIdleTimerDisabled = true
             unity.start()
         }
