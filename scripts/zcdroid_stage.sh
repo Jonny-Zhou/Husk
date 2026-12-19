@@ -156,6 +156,15 @@ def rebuild(header, items):
     out += body
     return bytes(out)
 
+import re
+# A locale .res stem is an ISO language code (2-3 lowercase letters) plus
+# optional subtags. Anything else ending in .res is supplemental data the
+# runtime loads by name (langInfo, supplementalData, plurals, units, ...)
+# and must survive the trim: dropping langInfo.res made libcore's
+# LocaleData fail to initialise, which killed every app that touches
+# Calendar/SimpleDateFormat at startup (core 1.0.1-1.0.5 device logs).
+LOCALE_STEM = re.compile(r"^[a-z]{2,3}(_[A-Za-z0-9]*)*$")
+
 def keep(name):
     base = name.rsplit("/", 1)[-1]
     if not base.endswith(".res"):
@@ -163,6 +172,8 @@ def keep(name):
     stem = base[:-4]
     if stem in ("res_index", "pool"):
         return True
+    if not LOCALE_STEM.match(stem):
+        return True  # supplemental/non-locale data, loaded by name at runtime
     return stem == "root" or stem == "en" or stem.startswith("en_") \
         or stem == "zh" or stem.startswith("zh_") \
         or stem == "yue" or stem.startswith("yue_")
@@ -177,6 +188,21 @@ try:
     header2, items2 = parse(trimmed)
     if items2 != kept or header2 != header:
         raise RuntimeError("rebuilt package does not round-trip")
+    # Gate: the runtime loads these by name; a trim that drops any of them
+    # breaks LocaleData/Calendar initialisation for every app.
+    required = ["langInfo.res", "supplementalData.res", "plurals.res",
+                "pluralRanges.res", "numberingSystems.res", "keyTypeData.res",
+                "currencyNumericCodes.res", "units.res", "dayPeriods.res",
+                "genderList.res", "grammaticalFeatures.res", "metadata.res",
+                "icustd.res", "icuver.res", "res_index.res", "pool.res",
+                "root.res", "en.res", "zh.res", "curr/supplementalData.res",
+                "zone/tzdbNames.res"]
+    kept_names = {n for n, _ in kept}
+    missing = [r for r in required
+               if not any(n == r or n.endswith("/" + r) for n in kept_names)]
+    if missing:
+        raise RuntimeError(f"required ICU items trimmed away: {missing}")
+    print(f"icu_required_items: ok ({len(required)} present)")
     icupkg = shutil.which("icupkg")
     if not icupkg:
         for cand in ("/opt/homebrew/opt/icu4c/sbin/icupkg", "/usr/local/opt/icu4c/sbin/icupkg",
