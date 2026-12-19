@@ -250,8 +250,33 @@ public final class ViewRoot implements ViewParent {
         android.util.Log.d("ViewDump", b.toString());
         if (v instanceof android.view.ViewGroup) { android.view.ViewGroup g = (android.view.ViewGroup) v; for (int i = 0; i < g.getChildCount(); i++) dump(g.getChildAt(i), depth + 1); }
     }
+    private int mLastScreenW = -1, mLastScreenH = -1;
+    private boolean mLastNight;
     private void performLayout() {
         int sw = screenW(), sh = screenH();
+        /* The surface changed size or the phone flipped night mode: refresh the
+           resources' configuration and metrics, relayout, and let the app hear it
+           (AppRunner recreates an activity that did not declare it handles this). */
+        boolean night = Native.nightMode();
+        if (mLastScreenW >= 0 && (sw != mLastScreenW || sh != mLastScreenH || night != mLastNight)) {
+            int changed = 0;
+            if (sw != mLastScreenW || sh != mLastScreenH) {
+                changed |= android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE;
+                if ((sw > sh) != (mLastScreenW > mLastScreenH)) changed |= android.content.pm.ActivityInfo.CONFIG_ORIENTATION | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT;
+            }
+            if (night != mLastNight) changed |= android.content.pm.ActivityInfo.CONFIG_UI_MODE;
+            android.content.res.Configuration cfg = android.content.res.Configuration.huskDevice();
+            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            dm.setToDefaults();
+            float d = Native.density();
+            dm.widthPixels = sw; dm.heightPixels = sh; dm.density = d; dm.scaledDensity = d; dm.densityDpi = (int) (d * 160);
+            mView.getResources().updateConfiguration(cfg, dm);
+            android.content.res.Resources.getSystem().updateConfiguration(cfg, dm);
+            mLayoutRequested = true;
+            requestApplyInsets();
+            AppRunner.onConfigurationChanged(cfg, changed);
+        }
+        mLastScreenW = sw; mLastScreenH = sh; mLastNight = night;
         if (mInsetsDirty || mFirst) {
             mInsetsDirty = false;
             mWindowInsets = computeInsets();

@@ -36,6 +36,7 @@ typedef struct tl_javaapp_config {
     void (*pick_documents)(const char *mime_types, int multiple);
     int insets[4];                   /* left, top, right, bottom: the screen's notch and home indicator, in pixels */
     bool night_mode;                 /* the phone is in dark mode: the app's configuration says UI_MODE_NIGHT_YES */
+    int ui_mode_type;                /* Configuration UI_MODE_TYPE_*: 1 normal, 4 television (a leanback app) */
 } tl_javaapp_config;
 
 bool tl_javaapp_manifest(const char *apk, char *pkg, size_t pn, char *activity, size_t an, char *application, size_t apn);
@@ -54,6 +55,12 @@ void tl_javaapp_keyboard_closed(void);
 void tl_javaapp_documents_picked(const char *const *paths, int n);
 /* The screen's insets changed (rotation), or the keyboard now covers ime_bottom pixels of it. */
 void tl_javaapp_set_insets(int left, int top, int right, int bottom, int ime_bottom);
+/* The surface changed size (the window resized, or the app turned landscape and the
+ * host presents a swapped surface): the new size in pixels. The Java side relayouts
+ * and hears onConfigurationChanged (or is recreated, as Android does). */
+void tl_javaapp_resize(int width, int height);
+/* Night mode flipped on the phone: the app's configuration follows. */
+void tl_javaapp_set_night_mode(bool night);
 unsigned long tl_javaapp_frames(void);
 bool tl_javaapp_ended(void);
 /* End the current Java app: the looper returns, the GL thread joins. Call before loading another. */

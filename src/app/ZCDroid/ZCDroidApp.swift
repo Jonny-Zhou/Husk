@@ -124,21 +124,31 @@ enum ZCDroidJIT {
     /// and survives a failed test unless cleared.
     static var isClaimed: Bool { husk_ios_jit_mapping_held() }
 
-    /// Wait for the claim, polling like startPolling. Returns false on timeout
-    /// (about 25 s); the caller must then refuse to start the engine.
+    /// Wait for the claim, polling like startPolling. Two cycles of about 20 s:
+    /// on a rapid APK switch the host's attach can land on the dying previous
+    /// process first and only reach this one on its retry, so a single short
+    /// wait used to stall at 正在等待 JIT and then fail. The second cycle gives
+    /// that late attach its chance. Returns false on timeout; the caller must
+    /// then refuse to start the engine.
     @MainActor
     static func waitForClaim() async -> Bool {
         claimIfNeeded()
         if isClaimed { return true }
-        for attempt in 0..<50 {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            claimIfNeeded()
-            if isClaimed {
-                HuskLog.log("jit", "JIT mapping held after ~\(attempt / 2 + 1)s of waiting")
-                return true
+        for cycle in 0..<2 {
+            for attempt in 0..<40 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                claimIfNeeded()
+                if isClaimed {
+                    HuskLog.log("jit", "JIT mapping held after ~\(cycle * 20 + attempt / 2 + 1)s of waiting")
+                    return true
+                }
+                if attempt % 8 == 7 {
+                    HuskLog.log("jit", "still waiting for JIT mapping (debuggerAttached=\(isDebuggerAttached), cycle \(cycle + 1) attempt \(attempt + 1)/40)")
+                }
             }
-            if attempt % 8 == 7 {
-                HuskLog.log("jit", "still waiting for JIT mapping (debuggerAttached=\(isDebuggerAttached), attempt \(attempt + 1)/50)")
+            if cycle == 0 {
+                HuskLog.log("jit", "first JIT wait cycle timed out; retrying (a switch may have sent the attach to the previous process)")
+                startPolling()
             }
         }
         HuskLog.log("jit", "JIT wait timed out: no dual mapping held (debuggerAttached=\(isDebuggerAttached))")
@@ -165,6 +175,13 @@ struct ZCDroidLaunch: Decodable {
     /// toggle) means on; the core reads it once at launch, like the rest of
     /// this file, so a toggle change applies the next time the app opens.
     var edgeBack: Bool?
+    /// Optional: the locale Android should report, a BCP 47 tag ("zh-Hans-CN").
+    /// Absent means the phone's own preferred language.
+    var locale: String?
+    /// Optional: "light" or "dark" — the appearance the app should see. Absent
+    /// means the phone's system appearance (not the host window's, which ZC
+    /// themes dark regardless).
+    var appearance: String?
 }
 
 /// One app ready to run: resolved paths, its engine, and which way up it draws.
@@ -175,6 +192,8 @@ struct ZCDroidRunSpec {
     var engine: TLNativeEngine
     var portrait: Bool
     var edgeBack: Bool
+    var locale: String?
+    var appearance: String?
 }
 
 @MainActor
@@ -194,6 +213,12 @@ final class ZCDroidModel: ObservableObject {
     @Published var appDisplayName: String?
     @Published var appIcon: UIImage?
     private var scanning = false
+    /// Bumped on every launch attempt and every switch-exit: a start task that
+    /// finds its generation stale stands down (rapid APK switching).
+    private var launchGeneration = 0
+    /// A reload that arrived while a scan was in flight: run it when the scan lands
+    /// instead of dropping it (the drop left the previous app starting).
+    private var pendingReload: (reason: String, expectedPackage: String?)?
 
     init() {
         NotificationCenter.default.addObserver(forName: TLUnityUIView.appClosedItself, object: nil, queue: .main) { [weak self] _ in
@@ -237,11 +262,18 @@ final class ZCDroidModel: ObservableObject {
                 return
             }
             HuskLog.log("zcdroid", "switch requested while \(spec.package) is running; exiting so a fresh core process starts the new app")
+            launchGeneration += 1
             phase = .waiting("正在切换应用…")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
             return
         }
-        guard !scanning else { return }
+        if scanning {
+            // A switch landed mid-scan: remember it and run it when the scan
+            // finishes, rather than dropping it and starting the previous app.
+            pendingReload = (reason, expectedPackage)
+            HuskLog.log("zcdroid", "reload during scan; queued")
+            return
+        }
 
         let launch: ZCDroidLaunch
         switch readLaunch() {
@@ -286,7 +318,15 @@ final class ZCDroidModel: ObservableObject {
             let report = try? JSONDecoder().decode(TLReport.self, from: Data(json.utf8))
             await MainActor.run {
                 self.scanning = false
-                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: launch.edgeBack ?? true)
+                if let pending = self.pendingReload {
+                    self.pendingReload = nil
+                    if pending.expectedPackage != package {
+                        HuskLog.log("zcdroid", "scan superseded by a queued switch to \(pending.expectedPackage ?? "?")")
+                        self.reload(reason: pending.reason, expectedPackage: pending.expectedPackage)
+                        return
+                    }
+                }
+                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: launch.edgeBack ?? true, locale: launch.locale, appearance: launch.appearance)
             }
         }
     }
@@ -328,7 +368,7 @@ final class ZCDroidModel: ObservableObject {
         return .missing
     }
 
-    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?, edgeBack: Bool) {
+    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?, edgeBack: Bool, locale: String?, appearance: String?) {
         guard let report else {
             fail("应用识别失败：扫描结果无法解析。详情见日志。")
             return
@@ -365,15 +405,25 @@ final class ZCDroidModel: ObservableObject {
         // makes its native loads fail and the app end within seconds. Wait
         // for the claim; on timeout refuse to start instead of crashing.
         phase = .scanning("正在等待 JIT…")
+        // Launches are serialized by generation: a rapid switch (a second reload
+        // while this one still waits for JIT) supersedes this start, whose task
+        // then stands down instead of racing the newer launch into .running.
+        launchGeneration += 1
+        let generation = launchGeneration
         Task { @MainActor in
             let claimed = await ZCDroidJIT.waitForClaim()
+            guard generation == self.launchGeneration else {
+                HuskLog.log("zcdroid", "launch of \(package) superseded by a newer switch; standing down")
+                return
+            }
             HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) jitClaimed=\(claimed) jitMappingHeld=\(husk_ios_jit_mapping_held()) dataDir=\(dataDir)")
             guard claimed else {
-                self.fail("JIT 未就绪：等待约 20 秒仍未获得可执行内存，核心没有启动应用。\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
+                self.fail("JIT 未就绪：等待约 40 秒仍未获得可执行内存，核心没有启动应用。\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
                 return
             }
             self.phase = .running(ZCDroidRunSpec(package: package, apkPaths: apkPaths,
-                                                 dataDir: dataDir, engine: engine, portrait: portrait, edgeBack: edgeBack))
+                                                 dataDir: dataDir, engine: engine, portrait: portrait, edgeBack: edgeBack,
+                                                 locale: locale, appearance: appearance))
         }
     }
 
@@ -517,7 +567,8 @@ struct ZCDroidRunView: View {
             Color.black.ignoresSafeArea()
             TLUnityScreen(apk: spec.apkPaths[0], extraApks: Array(spec.apkPaths.dropFirst()),
                           dataDir: spec.dataDir, engine: spec.engine, portrait: spec.portrait,
-                          scale: 2, windowed: true, edgeBack: spec.edgeBack)
+                          scale: 2, windowed: true, edgeBack: spec.edgeBack,
+                          locale: spec.locale, appearance: spec.appearance)
                 .ignoresSafeArea()
             if unity.state == Int32(HUSK_UNITY_FAILED) {
                 failureOverlay(title: "应用启动失败",

@@ -282,17 +282,39 @@ static void b_AChoreographer_unregisterRefreshRateCallback(tl_choreo *c, void *f
 
 /* ----------------------------------------------------------- configuration */
 
-/* AConfiguration: an English, landscape, phone-sized device. */
+/* AConfiguration: the phone's own language, the surface's current orientation and
+ * night mode, a phone-sized device. The language and country come from the one
+ * host locale (tl_host_locale, "zh-Hans-CN" -> zh/CN; a script subtag is skipped,
+ * AConfiguration carries language and country only). */
 typedef struct { char language[2], country[2]; int orientation, density, screen_long, screen_size, ui_mode_type, ui_mode_night; } tl_aconfig;
+static void aconfig_fill(tl_aconfig *c)
+{
+    const char *tag = tl_host_locale();
+    memcpy(c->language, "zh", 2); memcpy(c->country, "CN", 2);
+    if (tag && tag[0] && tag[1]) {
+        c->language[0] = tag[0]; c->language[1] = tag[1];
+        /* the country is the last two-letter subtag that is all caps or after a script */
+        const char *p = tag + 2;
+        while (*p) {
+            if (*p == '-' || *p == '_') {
+                const char *s = p + 1;
+                if (s[0] && s[1] && (s[2] == '-' || s[2] == '_' || !s[2])) { c->country[0] = s[0]; c->country[1] = s[1]; }
+                p = s;
+            } else p++;
+        }
+    }
+    c->orientation = tl_surface_orientation();
+    c->ui_mode_night = tl_surface_night();
+    c->density = 480; c->screen_long = 2; c->screen_size = 2; c->ui_mode_type = 1;
+}
 static tl_aconfig *b_AConfiguration_new(void)
 {
     tl_aconfig *c = calloc(1, sizeof(*c));
-    memcpy(c->language, "en", 2); memcpy(c->country, "US", 2);
-    c->orientation = 2; c->density = 480; c->screen_long = 2; c->screen_size = 2;
+    aconfig_fill(c);
     return c;
 }
 static void b_AConfiguration_delete(tl_aconfig *c) { free(c); }
-static void b_AConfiguration_fromAssetManager(tl_aconfig *c, void *mgr) { (void)c; (void)mgr; }
+static void b_AConfiguration_fromAssetManager(tl_aconfig *c, void *mgr) { (void)mgr; if (c) aconfig_fill(c); }
 static void b_AConfiguration_getLanguage(tl_aconfig *c, char *out) { out[0] = c->language[0]; out[1] = c->language[1]; }
 static void b_AConfiguration_getCountry(tl_aconfig *c, char *out) { out[0] = c->country[0]; out[1] = c->country[1]; }
 static int b_AConfiguration_getOrientation(tl_aconfig *c) { return c->orientation; }

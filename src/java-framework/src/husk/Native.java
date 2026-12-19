@@ -41,6 +41,8 @@ public final class Native {
     public static native void setOrientation(int androidOrientation);
     public static native int[] insets();
     public static native boolean nightMode();                // the phone is in dark mode                     // left, top, right, bottom of the screen the app must keep clear
+    public static native String hostLocale();                // the locale Android reports, a BCP 47 tag ("zh-Hans-CN")
+    public static native int uiModeType();                   // Configuration UI_MODE_TYPE_*: 1 normal, 4 television
     public static native boolean is24Hour();                 // the phone's clock shows 24-hour time
     public static native void vibrate(long ms);
     public static native void openUrl(String url);

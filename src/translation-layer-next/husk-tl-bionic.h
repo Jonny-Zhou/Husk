@@ -91,6 +91,18 @@ int tl_signal_from_darwin(int darwin_sig);
 /* Android system properties, for __system_property_get and Java's Build. */
 const char *tl_sysprop(const char *name);
 
+/* The locale Android should report, as a BCP 47 tag ("zh-Hans-CN"): the host's
+ * override when it set one (ZC's launch.json `locale`), else the phone's first
+ * preferred language, else zh-Hans-CN. Java's default locale, AConfiguration and
+ * persist.sys.locale all read this one answer so they cannot disagree. */
+const char *tl_host_locale(void);
+void tl_set_locale_override(const char *tag);   /* NULL or "" clears it; call before the app starts */
+/* The surface's current shape, for AConfiguration: orientation (1 portrait, 2 landscape)
+ * and night (0 no, 1 yes, 2 undefined). Set at launch and on every resize. */
+void tl_set_surface_config(int orientation, int night);
+int tl_surface_orientation(void);
+int tl_surface_night(void);
+
 /* The log. */
 void tl_log_line(const char *fmt, ...);
 

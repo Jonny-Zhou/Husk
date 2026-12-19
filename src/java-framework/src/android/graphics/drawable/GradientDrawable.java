@@ -75,7 +75,10 @@ public class GradientDrawable extends Drawable {
     @Override public void getOutline(Outline o) {
         Rect b = getBounds();
         if (mShape == OVAL) o.setOval(b);
-        else o.setRoundRect(b, mRadius);
+        else if (mRadii != null) {
+            /* Per-corner radii: the outline is the same path the drawable draws. */
+            Path p = new Path(); p.addRoundRect(new RectF(b), mRadii, Path.Direction.CW); o.setPath(p);
+        } else o.setRoundRect(b, mRadius);
         o.setAlpha(mAlpha / 255f);
     }
     private static int alpha(int c, int a) { return (c & 0xFFFFFF) | ((c >>> 24) * a / 255) << 24; }

@@ -98,6 +98,19 @@ public final class AppRunner {
     public static void run(String activityClass, String applicationClass) throws Exception {
         android.webkit.MimeTypeMap.huskInstallDefault();
         KeyStoreProvider.install();
+        /* The phone's locale is the app's default, as Android's zygote sets it from
+           persist.sys.locale before any app code runs: resources, dates and numbers
+           all read it. Without this the runtime's en_US default stands and every
+           app shows English. */
+        try {
+            String tag = Native.hostLocale();
+            if (tag != null && !tag.isEmpty()) {
+                java.util.Locale loc = java.util.Locale.forLanguageTag(tag.replace('_', '-'));
+                java.util.Locale.setDefault(loc);
+                android.os.LocaleList.setDefault(new android.os.LocaleList(loc));
+                android.util.Log.i("Husk", "default locale " + loc.toLanguageTag());
+            }
+        } catch (Throwable t) { android.util.Log.w("Husk", "default locale not set: " + t); }
         Looper.prepareMainLooper();
         sHandler = new Handler(Looper.getMainLooper());
         /* as RuntimeInit: there is always a default handler (apps wrap it and call through). Android's kills the app; this one
@@ -314,6 +327,28 @@ public final class AppRunner {
             for (int k = i; k >= 0; k--) if (k < sStack.size()) finishNow(sStack.get(k), sStack.size() - 1 == k);
         });
     }
+    /** The screen's size or night mode changed under the running app (the window was
+     *  resized, the app turned landscape, the phone flipped dark mode). As Android:
+     *  an activity that declared it handles these changes hears onConfigurationChanged;
+     *  one that did not is recreated so its resources re-read. */
+    public static void onConfigurationChanged(android.content.res.Configuration cfg, int changed) {
+        sHandler.post(() -> {
+            Application app = application();
+            if (app != null) app.onConfigurationChanged(cfg);
+            Activity top = top();
+            if (top == null) return;
+            Manifest.Component info = Manifest.activity(top.getClass().getName());
+            int handles = info != null ? info.configChanges : 0;
+            if ((handles & changed) == changed) {
+                android.util.Log.i("Husk", "configuration changed (" + changed + "); " + top.getClass().getSimpleName() + " handles it");
+                top.onConfigurationChanged(cfg);
+            } else {
+                android.util.Log.i("Husk", "configuration changed (" + changed + "); recreating " + top.getClass().getSimpleName());
+                recreate(top);
+            }
+        });
+    }
+
     public static void recreate(Activity a) {
         sHandler.post(() -> {
             int idx = sStack.indexOf(a);

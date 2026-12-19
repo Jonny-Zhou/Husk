@@ -67,7 +67,16 @@ public final class RenderNode {
         int save = c.save();
         c.translate(mLeft, mTop);
         if (!hasIdentityMatrix()) { Matrix m = new Matrix(); getMatrix(m); c.concat(m); }
+        if (mClipToBounds) c.clipRect(0, 0, getWidth(), getHeight());
         if (mClipRect != null) c.clipRect(mClipRect);
+        /* The outline clip Compose and Material cards round their corners with:
+           without it the recorded bitmap's square corners show. */
+        if (mClipToOutline && mOutline != null) {
+            if (mOutline.mRect != null) {
+                if (mOutline.mRadius > 0) { Path p = new Path(); p.addRoundRect(new RectF(mOutline.mRect), mOutline.mRadius, mOutline.mRadius, Path.Direction.CW); c.clipPath(p); }
+                else c.clipRect(mOutline.mRect);
+            } else if (mOutline.mPath != null) c.clipPath(mOutline.mPath);
+        }
         Paint p = null;
         if (mAlpha < 1f || mLayerPaint != null) {
             p = mLayerPaint != null ? new Paint(mLayerPaint) : new Paint();

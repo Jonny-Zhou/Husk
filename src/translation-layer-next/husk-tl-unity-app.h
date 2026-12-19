@@ -77,8 +77,12 @@ void husk_java_set_host(void (*keyboard)(int show, int input_type, int ime_optio
                         char *(*get_clipboard)(void), void (*share)(const char *utf8), void (*orientation)(int android_orientation));
 /* The notch / home indicator areas and the keyboard's height, in surface pixels; before the launch and whenever they change. */
 void husk_java_set_insets(int left, int top, int right, int bottom, int keyboard);
-/* The phone is in dark mode (before the launch): the app's configuration says night. */
+/* The phone is in dark mode: the app's configuration says night. Before the launch, and whenever it flips. */
 void husk_java_set_night_mode(int night);
+/* The view's new size in surface pixels, after the launch (window resized, or turned landscape). */
+void husk_java_resize(int width, int height);
+/* The locale Android reports, as a BCP 47 tag ("zh-Hans-CN"); NULL or "" for the phone's own. Before the launch. */
+void husk_java_set_locale(const char *tag);
 void husk_java_insert_text(const char *utf8);
 void husk_java_delete_backward(void);
 void husk_java_text_action(void);

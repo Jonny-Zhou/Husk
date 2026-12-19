@@ -57,6 +57,19 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     var windowed = false
     /// The edge-swipe Back (both edges): on unless ZC's launch.json says otherwise (`edgeBack`).
     var edgeBackEnabled = true
+    /// ZC's launch.json `locale` / `appearance` (absent: the phone's own language
+    /// and system appearance). Read at launch; appearance also follows trait flips.
+    var localeTag: String?
+    var appearanceOverride: String?
+    /// The app wants a landscape surface (its manifest, or a runtime
+    /// setRequestedOrientation). In a ZC window the scene cannot turn, so the
+    /// surface is presented rotated instead of squeezed into portrait.
+    private var wantsLandscape: Bool
+    /// The surface is currently presented rotated 90° (landscape content in a
+    /// portrait window): the layer is turned and touches are mapped through it.
+    private var rotated = false
+    /// The last surface size told to the engine, in pixels (for resize calls).
+    private var toldSurface: (w: Int, h: Int)?
     /// Where the corner statistics go when this view does not draw them itself (a landscape game has its own bar).
     var onStats: ((String) -> Void)?
     /// Active touches by UITouch identity, each given a small stable id like Android's pointer ids.
@@ -73,6 +86,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     init(apk: String, extraApks: [String] = [], dataDir: String, engine: TLNativeEngine, portrait: Bool = false, scale: CGFloat = 2) {
         self.apk = apk
         self.portrait = portrait
+        self.wantsLandscape = !portrait
         self.dataDir = dataDir
         self.engine = engine
         self.extraApks = extraApks
@@ -139,6 +153,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // KEYCODE_BACK (husk_native_back). GTA's wrapper has no back entry, so no
         // recognizers there: its edge touches stay the game's.
         if engine != .gta { installEdgeBack(on: self) }
+        // The phone flipping light/dark reaches the app's configuration.
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: TLUnityUIView, _) in
+            view.applyAppearance()
+        }
         // The GPU is not the app's while it is in the background: stop drawing, and carry on when it returns.
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
             husk_unity_set_paused(true)
@@ -205,14 +223,46 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         return true
     }
 
+    /// The safe area as the surface sees it, in surface pixels (left, top, right,
+    /// bottom): this view's own safeAreaInsets — in a maximized ZC window that is
+    /// the iOS status bar and home indicator the content really runs under, in a
+    /// floating window it is zero — turned with the surface when it is rotated.
+    /// Reporting zero in a maximized window put app toolbars under the status
+    /// bar, untappable.
+    private func surfaceInsets() -> (Int32, Int32, Int32, Int32) {
+        let s = safeAreaInsets, k = contentScaleFactor
+        func px(_ v: CGFloat) -> Int32 { Int32((v * k).rounded()) }
+        if rotated { return (px(s.top), px(s.right), px(s.bottom), px(s.left)) }
+        return (px(s.left), px(s.top), px(s.right), px(s.bottom))
+    }
+
+    private var toldInsets: (Int32, Int32, Int32, Int32)?
+    private var imeCovered: Int32 = 0
+    private func applyInsets(force: Bool = false) {
+        let i = surfaceInsets()
+        if !force, let t = toldInsets, t == i { return }
+        toldInsets = i
+        switch engine {
+        case .java: husk_java_set_insets(i.0, i.1, i.2, i.3, imeCovered)
+        case .flutter: husk_flutter_set_insets(i.1, i.2, i.3, i.0)
+        case .sdl: husk_sdl_set_safe_insets(i.0, i.1, i.2, i.3)
+        default: break
+        }
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        applyInsets()
+    }
+
     private func keyboardMoved(_ note: Notification) {
         guard let window, let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
         let hiding = note.name == UIResponder.keyboardWillHideNotification
         let mine = convert(bounds, to: window)
         let covered = hiding ? 0 : max(0, mine.maxY - window.convert(end, from: nil).minY)
         if engine == .java {
-            let k = contentScaleFactor, inset = windowed ? UIEdgeInsets.zero : window.safeAreaInsets
-            husk_java_set_insets(Int32(inset.left * k), Int32(inset.top * k), Int32(inset.right * k), Int32(inset.bottom * k), Int32((covered * k).rounded()))
+            imeCovered = Int32((covered * contentScaleFactor).rounded())
+            applyInsets(force: true)
             if hiding, isFirstResponder == false { husk_java_keyboard_closed() }
             return
         }
@@ -233,21 +283,84 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
+    /// Whether the phone is in dark mode as the app should see it: ZC's
+    /// launch.json override when it says, else the screen's own style — not
+    /// this view's trait, which the host window's dark theme would poison.
+    private var effectiveNight: Bool {
+        if let appearanceOverride {
+            if appearanceOverride == "dark" { return true }
+            if appearanceOverride == "light" { return false }
+        }
+        let screen = window?.screen ?? UIScreen.main
+        return screen.traitCollection.userInterfaceStyle == .dark
+    }
+
+    private func applyAppearance() {
+        if engine == .java { husk_java_set_night_mode(effectiveNight ? 1 : 0) }
+    }
+
+    /// The app called setRequestedOrientation (Android values: 0/6/8/11 landscape,
+    /// 1/7/9/12 portrait, -1 unspecified). The surface turns with it: layout
+    /// recomputes the size and the engine hears the resize.
+    func appAskedOrientation(_ orientation: Int) {
+        let landscape: Bool
+        switch orientation {
+        case 0, 6, 8, 11: landscape = true
+        case 1, 7, 9, 12: landscape = false
+        default: return
+        }
+        guard landscape != wantsLandscape else { return }
+        wantsLandscape = landscape
+        HuskLog.log("tl", "app orientation -> \(landscape ? "landscape" : "portrait")")
+        setNeedsLayout()
+    }
+
+    /// The surface size in pixels for the current bounds and orientation wish,
+    /// and whether the layer presents it rotated. A landscape app in a portrait
+    /// window (ZC's windows do not turn) gets a swapped, rotated surface that
+    /// fills the window instead of a portrait surface it lays out half-width in.
+    private func surfaceSize() -> (w: Int, h: Int, rotated: Bool) {
+        let bw = Int((bounds.width * contentScaleFactor).rounded())
+        let bh = Int((bounds.height * contentScaleFactor).rounded())
+        let rot = wantsLandscape && bh > bw
+        return rot ? (bh, bw, true) : (bw, bh, false)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         stats.frame = CGRect(x: bounds.width - 148, y: bounds.height - 22, width: 142, height: 16)
         if let webHost, webHost.frame != frame { webHost.frame = frame }
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let w = Int((bounds.width * contentScaleFactor).rounded())
-        let h = Int((bounds.height * contentScaleFactor).rounded())
-        // An Unreal game draws with MoltenVK, which sizes this layer itself to the swapchain it made; sizing it back here on every layout would leave the layer and the
-        // swapchain disagreeing from then on.
-        if !(engine == .ue4 && launched) { (layer as? CAMetalLayer)?.drawableSize = CGSize(width: w, height: h) }
-        // Flutter lays itself out again at any size, as an Android view does when its window changes: a window being resized, the
-        // screen turning.
-        if engine == .flutter, launched { husk_flutter_resize(Int32(w), Int32(h)) }
+        let (w, h, rot) = surfaceSize()
+        if rot != rotated {
+            rotated = rot
+            HuskLog.log("tl", "surface presentation \(rot ? "rotated (landscape in a portrait window)" : "upright")")
+        }
+        if let metal = layer as? CAMetalLayer {
+            if rotated {
+                metal.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
+                metal.position = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+                metal.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
+            } else {
+                metal.transform = CATransform3DIdentity
+                metal.bounds = bounds
+                metal.position = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+            }
+            // An Unreal game draws with MoltenVK, which sizes this layer itself to the swapchain it made; sizing it back here on every layout would leave the layer and the
+            // swapchain disagreeing from then on.
+            if !(engine == .ue4 && launched) { metal.drawableSize = CGSize(width: w, height: h) }
+        }
+        // Flutter and Java lay themselves out again at any size, as an Android view does when its window changes: a window
+        // being resized, the screen turning, the app asking for landscape.
+        if launched, toldSurface == nil || toldSurface!.w != w || toldSurface!.h != h {
+            toldSurface = (w, h)
+            if engine == .flutter { husk_flutter_resize(Int32(w), Int32(h)) }
+            if engine == .java { husk_java_resize(Int32(w), Int32(h)) }
+        }
+        if launched { applyInsets() }
         // A landscape game is told its size once, when it starts, so it must not start while the screen is still
-        // turning: wait for a surface that is wider than it is tall.
+        // turning: wait for a surface that is wider than it is tall. In a window that cannot turn the rotated
+        // presentation is that surface, so it is ready at once.
         // Unity games too: Fruit Ninja is a landscape one. If the screen has not turned after two seconds it is not going to,
         // and the game starts as it is rather than not at all.
         if firstLayout == nil, window != nil {
@@ -322,10 +435,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         switch engine {
         case .sdl:
             // The notch and the rounded corners, in the surface's pixels: the game keeps its controls out of them.
-            if let inset = windowed ? UIEdgeInsets.zero : window?.safeAreaInsets {
-                let k = contentScaleFactor
-                husk_sdl_set_safe_insets(Int32(inset.left * k), Int32(inset.top * k), Int32(inset.right * k), Int32(inset.bottom * k))
-            }
+            applyInsets(force: true)
             // Vulkan for the SDL games that draw with it (directly, or through DXVK): MoltenVK, as for Unreal.
             if let fw = Bundle.main.privateFrameworksPath { husk_ue4_set_vulkan(fw + "/MoltenVK.framework/MoltenVK") }
             started = husk_sdl_launch(apk, dataDir, layerPtr, Int32(width), Int32(height), angle, ca)
@@ -345,22 +455,17 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case .java:
             // Husk's Dalvik runtime: libcore, ICU and Husk's Java framework, carried in the app.
             husk_java_set_runtime((Bundle.main.resourcePath ?? "") + "/java-runtime", Float(contentScaleFactor))
-            husk_java_set_night_mode(traitCollection.userInterfaceStyle == .dark ? 1 : 0)
-            // The notch and the home indicator, in surface pixels: the app's window keeps its content out of them.
-            if let inset = windowed ? UIEdgeInsets.zero : window?.safeAreaInsets {
-                let k = contentScaleFactor
-                husk_java_set_insets(Int32(inset.left * k), Int32(inset.top * k), Int32(inset.right * k), Int32(inset.bottom * k), 0)
-            }
+            husk_java_set_locale(localeTag ?? "")
+            husk_java_set_night_mode(effectiveNight ? 1 : 0)
+            // The status bar, notch and home indicator, in surface pixels: the app's window keeps its content out of them.
+            applyInsets(force: true)
             attachWebHost(fresh: true)
             started = husk_java_launch(apk, dataDir, layerPtr, Int32(width), Int32(height), angle, ca)
         case .gamemaker: started = husk_gamemaker_launch(apk, dataDir, layerPtr, Int32(width), Int32(height), angle, ca)
         case .flutter:
             // The screen's scale is the app's device pixel ratio, and the notch and home indicator its padding, in surface pixels.
             husk_flutter_set_pixel_ratio(Float(contentScaleFactor))
-            if let inset = windowed ? UIEdgeInsets.zero : window?.safeAreaInsets {
-                let k = contentScaleFactor
-                husk_flutter_set_insets(Int32(inset.top * k), Int32(inset.right * k), Int32(inset.bottom * k), Int32(inset.left * k))
-            }
+            applyInsets(force: true)
             started = husk_flutter_launch(apk, dataDir, layerPtr, Int32(width), Int32(height), angle, ca)
         case .minecraft: started = husk_gameactivity_launch(apk, dataDir, layerPtr, Int32(width), Int32(height), angle, ca)
         case .unity: started = husk_unity_launch(apk, dataDir, layerPtr, Int32(width), Int32(height), angle, ca)
@@ -579,6 +684,9 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             }
         }, { orientation in
             HuskLog.log("tl", "java: the app asks for orientation \(orientation)")
+            DispatchQueue.main.async {
+                TLUnityUIView.cocosView?.appAskedOrientation(Int(orientation))
+            }
         })
         husk_java_set_document_picker { mimeTypes, multiple in
             let types = TLUnityUIView.contentTypes(mimeTypes.map { String(cString: $0) } ?? "*/*")
@@ -743,8 +851,12 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private func send(_ touches: Set<UITouch>, phase: Int32) {
         for t in touches {
             let p = t.location(in: self)
+            // A rotated surface: view point (x, y) in the portrait window is
+            // surface point (y, width - x) in the landscape surface.
+            let sx = rotated ? p.y : p.x
+            let sy = rotated ? bounds.width - p.x : p.y
             let pid = id(for: t)
-            husk_unity_touch(phase, pid, Float(p.x * contentScaleFactor), Float(p.y * contentScaleFactor))
+            husk_unity_touch(phase, pid, Float(sx * contentScaleFactor), Float(sy * contentScaleFactor))
             if phase == 2 || phase == 3 { pointers[ObjectIdentifier(t)] = nil }
         }
     }
@@ -769,6 +881,9 @@ struct TLUnityScreen: UIViewRepresentable {
     var windowed = false
     /// The edge-swipe Back, from ZC's launch.json (`edgeBack`); on when the host does not say.
     var edgeBack = true
+    /// ZC's launch.json `locale` / `appearance`; absent: the phone's own.
+    var locale: String?
+    var appearance: String?
     var onStats: ((String) -> Void)? = nil
     var onThreeFingerTap: (() -> Void)? = nil
     /// One view per game for the life of the process. The engine's GPU surface belongs to this view's layer and an
@@ -787,18 +902,22 @@ struct TLUnityScreen: UIViewRepresentable {
         if let view = Self.shared[apk] {
             view.windowed = windowed
             view.edgeBackEnabled = edgeBack
+            view.localeTag = locale
+            view.appearanceOverride = appearance
             view.transform = .identity
             view.onStats = onStats; view.onThreeFingerTap = onThreeFingerTap; return view
         }
         let view = TLUnityUIView(apk: apk, extraApks: extraApks, dataDir: dataDir, engine: engine, portrait: portrait, scale: scale)
         view.windowed = windowed
         view.edgeBackEnabled = edgeBack
+        view.localeTag = locale
+        view.appearanceOverride = appearance
         view.onStats = onStats
         view.onThreeFingerTap = onThreeFingerTap
         Self.shared[apk] = view
         return view
     }
-    func updateUIView(_ view: TLUnityUIView, context: Context) { view.windowed = windowed; view.edgeBackEnabled = edgeBack; view.onStats = onStats; view.onThreeFingerTap = onThreeFingerTap }
+    func updateUIView(_ view: TLUnityUIView, context: Context) { view.windowed = windowed; view.edgeBackEnabled = edgeBack; view.localeTag = locale; view.appearanceOverride = appearance; view.onStats = onStats; view.onThreeFingerTap = onThreeFingerTap }
 }
 
 /// Polls the runtime for the status line and its log, ten times a second at most.

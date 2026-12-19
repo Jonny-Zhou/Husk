@@ -405,6 +405,22 @@ void tl_javaapp_set_insets(int l, int t, int r, int b, int ime)
     A.insets[0] = l; A.insets[1] = t; A.insets[2] = r; A.insets[3] = b; A.insets[4] = ime;
     tl_javaapp_touch(8, 0, 0, 0);
 }
+void tl_javaapp_resize(int w, int h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (A.cfg.width == w && A.cfg.height == h) return;
+    tl_log_line("javaapp: surface resized %dx%d -> %dx%d", A.cfg.width, A.cfg.height, w, h);
+    A.cfg.width = w; A.cfg.height = h;
+    tl_set_surface_config(w > h ? 2 : 1, A.cfg.night_mode ? 1 : 0);
+    tl_javaapp_touch(8, 0, 0, 0);   /* wake the main thread: ViewRoot sees the new size next frame */
+}
+void tl_javaapp_set_night_mode(bool night)
+{
+    if (A.cfg.night_mode == night) return;
+    A.cfg.night_mode = night;
+    tl_set_surface_config(A.cfg.width > A.cfg.height ? 2 : 1, night ? 1 : 0);
+    tl_javaapp_touch(8, 0, 0, 0);
+}
 NAT(N_pollText)
 {
     (void)self; (void)a;
@@ -442,6 +458,8 @@ NAT(N_pickDocuments)
 }
 NAT(N_setOrientation) { (void)self; (void)ret; if (A.cfg.set_orientation) A.cfg.set_orientation(a[0].i); return true; }
 NAT(N_nightMode) { (void)self; (void)a; jvalue v; v.j = A.cfg.night_mode ? 1 : 0; *ret = v; return true; }
+NAT(N_hostLocale) { (void)self; (void)a; *ret = L(jstr(tl_host_locale())); return true; }
+NAT(N_uiModeType) { (void)self; (void)a; *ret = I(A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1); return true; }
 /* 24-hour time as the phone's region and Settings > General > Date & Time choose it: the locale's hour pattern ("j") has no am/pm */
 NAT(N_is24Hour)
 {
@@ -515,6 +533,8 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "setOrientation", "(I)V", N_setOrientation },
     { "insets", "()[I", N_insets },
     { "nightMode", "()Z", N_nightMode },
+    { "hostLocale", "()Ljava/lang/String;", N_hostLocale },
+    { "uiModeType", "()I", N_uiModeType },
     { "is24Hour", "()Z", N_is24Hour },
     { NULL, NULL, NULL },
 };
@@ -1169,6 +1189,7 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     /* stores into a library's executable view (data sharing a page with its code, as Unity's does) go through the writable one */
     { void tl_codewrite_enable(void); tl_codewrite_enable(); }
     A.cfg = *cfg;
+    tl_set_surface_config(cfg->width > cfg->height ? 2 : 1, cfg->night_mode ? 1 : 0);
     snprintf(A.apk, sizeof(A.apk), "%s", cfg->apk_path);
     /* JIT-less mode: LuaJIT (LÖVE games) runs its interpreter, as the SDL driver already has it do */
     if (getenv("TL_NO_XMEM")) { void tl_luajit_interpreter_only(void); tl_luajit_interpreter_only(); }

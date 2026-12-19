@@ -127,7 +127,8 @@ static const struct { const char *k, *v; } k_props[] = {
 };
 
 /* persist.sys.timezone and persist.sys.locale follow the phone's own (Java's TimeZone already does), so native code and Java agree */
-static char g_host_tz[96], g_host_locale[48];
+static char g_host_tz[96], g_host_locale[48], g_locale_override[48];
+static int g_surface_orientation = 1, g_surface_night = 2;
 static void host_props_fill(void)
 {
     CFTimeZoneRef tz = CFTimeZoneCopySystem();
@@ -137,7 +138,26 @@ static void host_props_fill(void)
         if (CFArrayGetCount(langs) > 0) CFStringGetCString((CFStringRef)CFArrayGetValueAtIndex(langs, 0), g_host_locale, sizeof(g_host_locale), kCFStringEncodingUTF8);
         CFRelease(langs);
     }
+    if (!g_host_locale[0]) snprintf(g_host_locale, sizeof(g_host_locale), "zh-Hans-CN");
 }
+void tl_set_locale_override(const char *tag)
+{
+    if (tag && *tag) snprintf(g_locale_override, sizeof(g_locale_override), "%s", tag);
+    else g_locale_override[0] = 0;
+}
+const char *tl_host_locale(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, host_props_fill);
+    return g_locale_override[0] ? g_locale_override : g_host_locale;
+}
+void tl_set_surface_config(int orientation, int night)
+{
+    if (orientation == 1 || orientation == 2) g_surface_orientation = orientation;
+    if (night >= 0 && night <= 2) g_surface_night = night;
+}
+int tl_surface_orientation(void) { return g_surface_orientation; }
+int tl_surface_night(void) { return g_surface_night; }
 static const char *host_prop(const char *name)
 {
     if (strncmp(name, "persist.sys.", 12) && strcmp(name, "ro.product.locale")) return NULL;
@@ -146,7 +166,7 @@ static const char *host_prop(const char *name)
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, host_props_fill);
     if (!strcmp(name, "persist.sys.timezone")) return g_host_tz[0] ? g_host_tz : NULL;
-    if (!strcmp(name, "persist.sys.locale") || !strcmp(name, "ro.product.locale")) return g_host_locale[0] ? g_host_locale : NULL;
+    if (!strcmp(name, "persist.sys.locale") || !strcmp(name, "ro.product.locale")) return tl_host_locale();
     return NULL;
 }
 
