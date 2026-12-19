@@ -382,6 +382,14 @@ unsigned long tl_na_frames(void) { return tl_egl_frames_presented() + tl_vk_fram
 
 void tl_inq_touch(int phase, int id, float x, float y);
 void tl_na_touch(int phase, int id, float x, float y) { tl_inq_touch(phase, id, x, y); }
+
+/* A system key (the edge-swipe Back): an NDK key event from the virtual keyboard, as Android's
+ * gesture navigation delivers AKEYCODE_BACK through the input queue. */
+void tl_na_key(int keycode, bool down)
+{
+    tl_inq_key(-1 /* virtual keyboard */, 0x101 /* AINPUT_SOURCE_KEYBOARD */,
+               down ? 0 /* AKEY_EVENT_ACTION_DOWN */ : 1 /* AKEY_EVENT_ACTION_UP */, keycode);
+}
 /* The app left the screen or came back: the engine is told as an activity is -- onPause and the window losing focus, onResume and gaining it -- so it stops drawing and
  * silences its audio instead of feeding a GPU iOS will no longer let it have. Only real changes are passed on. */
 void tl_na_set_paused(bool paused)

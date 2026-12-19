@@ -30,7 +30,7 @@ enum TLNativeEngine {
 /// Nothing is copied or composed here. The runtime hands the layer to EGL as the game's window; the
 /// game draws and presents on its own thread. This view's jobs are the layer's size, the pause that
 /// goes with leaving the screen, and turning touches into the pixel coordinates Android reports.
-final class TLUnityUIView: UIView, UIKeyInput {
+final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
     /// A touch on a Java app's web page goes to the WKWebView under this view.
@@ -55,6 +55,8 @@ final class TLUnityUIView: UIView, UIKeyInput {
     private(set) var launchedSize: CGSize?
     /// In a floating window rather than full screen: no notch or home indicator to keep clear of.
     var windowed = false
+    /// The edge-swipe Back (both edges): on unless ZC's launch.json says otherwise (`edgeBack`).
+    var edgeBackEnabled = true
     /// Where the corner statistics go when this view does not draw them itself (a landscape game has its own bar).
     var onStats: ((String) -> Void)?
     /// Active touches by UITouch identity, each given a small stable id like Android's pointer ids.
@@ -117,10 +119,6 @@ final class TLUnityUIView: UIView, UIKeyInput {
         } else if engine == .java {
             TLUnityUIView.cocosView = self
             TLUnityUIView.installJavaHandlers()
-            // Android's back gesture: a swipe in from the left edge.
-            let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))
-            back.edges = .left
-            addGestureRecognizer(back)
             // The keyboard covers the bottom of the app: its views are told (an adjustResize window shrinks above it).
             for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
                 NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
@@ -130,10 +128,6 @@ final class TLUnityUIView: UIView, UIKeyInput {
         } else if engine == .flutter {
             TLUnityUIView.cocosView = self
             TLUnityUIView.installFlutterHandlers()
-            // Android's back gesture: a swipe in from the left edge.
-            let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))
-            back.edges = .left
-            addGestureRecognizer(back)
             // The keyboard covers the bottom of the app: Flutter is told, and moves the focused field above it.
             for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
                 NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
@@ -141,6 +135,10 @@ final class TLUnityUIView: UIView, UIKeyInput {
                 }
             }
         }
+        // Android's back gesture, from either edge, for every engine that can take a
+        // KEYCODE_BACK (husk_native_back). GTA's wrapper has no back entry, so no
+        // recognizers there: its edge touches stay the game's.
+        if engine != .gta { installEdgeBack(on: self) }
         // The GPU is not the app's while it is in the background: stop drawing, and carry on when it returns.
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
             husk_unity_set_paused(true)
@@ -161,9 +159,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
         let host = UIView(frame: frame)
         host.backgroundColor = .black
         superview.insertSubview(host, belowSubview: self)
-        let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))
-        back.edges = .left
-        host.addGestureRecognizer(back)
+        installEdgeBack(on: host)
         let threeFingers = UITapGestureRecognizer(target: self, action: #selector(threeFingerTapped))
         threeFingers.numberOfTouchesRequired = 3
         threeFingers.cancelsTouchesInView = false
@@ -179,8 +175,34 @@ final class TLUnityUIView: UIView, UIKeyInput {
         if newSuperview == nil { webHost?.removeFromSuperview() }
     }
 
+    /// Both screen edges, the system edge zone: a swipe in from either side is Android's Back.
+    private func installEdgeBack(on view: UIView) {
+        for edge in [UIRectEdge.left, UIRectEdge.right] {
+            let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))
+            back.edges = edge
+            back.delegate = self
+            view.addGestureRecognizer(back)
+        }
+    }
+
+    /// Discrete commit, no following animation: on release, an inward drag past 15pt is Back.
+    /// Dragging back under the threshold before release cancels, as does a system cancel.
     @objc private func edgeSwiped(_ g: UIScreenEdgePanGestureRecognizer) {
-        if g.state == .ended, g.translation(in: self).x > 60 { if engine == .java { husk_java_back() } else { husk_flutter_back() } }
+        guard g.state == .ended, abs(g.translation(in: g.view).x) > 15 else { return }
+        HuskLog.log("tl", "edge back: \(g.edges == .right ? "right" : "left") edge, \(Int(g.translation(in: g.view).x))pt")
+        husk_native_back()
+    }
+
+    /// The host window's chrome keeps its touches: in a floating window the top 44pt is ZC's
+    /// drag strip and the bottom-right 68pt square is its resize handle and grab area, so an
+    /// edge swipe starting there is the window's, not Back. Full screen has no chrome.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard edgeBackEnabled else { return false }
+        guard windowed, let view = gestureRecognizer.view else { return true }
+        let p = touch.location(in: view)
+        if p.y < 44 { return false }
+        if p.x > view.bounds.width - 68, p.y > view.bounds.height - 68 { return false }
+        return true
     }
 
     private func keyboardMoved(_ note: Notification) {
@@ -745,6 +767,8 @@ struct TLUnityScreen: UIViewRepresentable {
     var scale: CGFloat = 2
     /// ZC Droid runs inside a ZC window: no notch or home indicator insets.
     var windowed = false
+    /// The edge-swipe Back, from ZC's launch.json (`edgeBack`); on when the host does not say.
+    var edgeBack = true
     var onStats: ((String) -> Void)? = nil
     var onThreeFingerTap: (() -> Void)? = nil
     /// One view per game for the life of the process. The engine's GPU surface belongs to this view's layer and an
@@ -762,17 +786,19 @@ struct TLUnityScreen: UIViewRepresentable {
     func makeUIView(context: Context) -> TLUnityUIView {
         if let view = Self.shared[apk] {
             view.windowed = windowed
+            view.edgeBackEnabled = edgeBack
             view.transform = .identity
             view.onStats = onStats; view.onThreeFingerTap = onThreeFingerTap; return view
         }
         let view = TLUnityUIView(apk: apk, extraApks: extraApks, dataDir: dataDir, engine: engine, portrait: portrait, scale: scale)
         view.windowed = windowed
+        view.edgeBackEnabled = edgeBack
         view.onStats = onStats
         view.onThreeFingerTap = onThreeFingerTap
         Self.shared[apk] = view
         return view
     }
-    func updateUIView(_ view: TLUnityUIView, context: Context) { view.windowed = windowed; view.onStats = onStats; view.onThreeFingerTap = onThreeFingerTap }
+    func updateUIView(_ view: TLUnityUIView, context: Context) { view.windowed = windowed; view.edgeBackEnabled = edgeBack; view.onStats = onStats; view.onThreeFingerTap = onThreeFingerTap }
 }
 
 /// Polls the runtime for the status line and its log, ten times a second at most.

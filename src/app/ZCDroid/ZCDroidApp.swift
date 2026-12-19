@@ -10,7 +10,8 @@
 //       "apkFiles": ["ZCModules/ZCDroid/Apps/com.example.app/base.apk", ...],
 //       "dataDir": "ZCModules/ZCDroid/Apps/com.example.app/data",
 //       "displayName": "Example",                       (optional, loading screen)
-//       "iconPath": "ZCModules/ZCDroid/Apps/com.example.app/icon.png" }  (optional)
+//       "iconPath": "ZCModules/ZCDroid/Apps/com.example.app/icon.png",  (optional)
+//       "edgeBack": true }                              (optional, default on)
 //   apkFiles/dataDir are relative to Documents and are resolved exactly as
 //   given — no staging prefix is added by the core.
 //   zcdroid://run?package=com.example.app   (re-reads the JSON above)
@@ -160,6 +161,10 @@ struct ZCDroidLaunch: Decodable {
     /// Absent on older hosts — the core falls back to ZC Droid branding.
     var displayName: String?
     var iconPath: String?
+    /// Optional: ZC's edge-swipe Back toggle. Absent (hosts that predate the
+    /// toggle) means on; the core reads it once at launch, like the rest of
+    /// this file, so a toggle change applies the next time the app opens.
+    var edgeBack: Bool?
 }
 
 /// One app ready to run: resolved paths, its engine, and which way up it draws.
@@ -169,6 +174,7 @@ struct ZCDroidRunSpec {
     var dataDir: String
     var engine: TLNativeEngine
     var portrait: Bool
+    var edgeBack: Bool
 }
 
 @MainActor
@@ -280,7 +286,7 @@ final class ZCDroidModel: ObservableObject {
             let report = try? JSONDecoder().decode(TLReport.self, from: Data(json.utf8))
             await MainActor.run {
                 self.scanning = false
-                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel)
+                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: launch.edgeBack ?? true)
             }
         }
     }
@@ -322,7 +328,7 @@ final class ZCDroidModel: ObservableObject {
         return .missing
     }
 
-    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?) {
+    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?, edgeBack: Bool) {
         guard let report else {
             fail("应用识别失败：扫描结果无法解析。详情见日志。")
             return
@@ -367,7 +373,7 @@ final class ZCDroidModel: ObservableObject {
                 return
             }
             self.phase = .running(ZCDroidRunSpec(package: package, apkPaths: apkPaths,
-                                                 dataDir: dataDir, engine: engine, portrait: portrait))
+                                                 dataDir: dataDir, engine: engine, portrait: portrait, edgeBack: edgeBack))
         }
     }
 
@@ -511,7 +517,7 @@ struct ZCDroidRunView: View {
             Color.black.ignoresSafeArea()
             TLUnityScreen(apk: spec.apkPaths[0], extraApks: Array(spec.apkPaths.dropFirst()),
                           dataDir: spec.dataDir, engine: spec.engine, portrait: spec.portrait,
-                          scale: 2, windowed: true)
+                          scale: 2, windowed: true, edgeBack: spec.edgeBack)
                 .ignoresSafeArea()
             if unity.state == Int32(HUSK_UNITY_FAILED) {
                 failureOverlay(title: "应用启动失败",

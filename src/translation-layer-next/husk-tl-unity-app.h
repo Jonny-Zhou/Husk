@@ -105,6 +105,11 @@ void husk_flutter_text_action(void);                                  /* Return 
 bool husk_flutter_text_multiline(void);
 void husk_flutter_set_keyboard_inset(int bottom);                     /* pixels of the view the keyboard covers */
 void husk_flutter_back(void);                                         /* Android's back button */
+/* Android's back button for whichever engine is running: KEYCODE_BACK down+up through that
+ * engine's own key entry (Java/Flutter keep their dedicated back calls; cocos2d-x has only a
+ * key-down native, which is its whole press). GTA's wrapper exposes only gamepad-button
+ * natives, so it has no back entry and this fails closed there. Safe from any thread. */
+void husk_native_back(void);
 void husk_flutter_set_close_handler(void (*fn)(void));                /* the app closed itself */
 /* Where fonts downloaded after install are (the CJK ones): /system/fonts files the bundle lacks are looked for there. */
 void husk_native_set_extra_fonts(const char *dir);

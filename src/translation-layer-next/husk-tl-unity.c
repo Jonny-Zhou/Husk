@@ -583,6 +583,19 @@ static void inject(jobj *ev)
 }
 static void pad_key(jobj *ev, int device, int action, int keycode, int64_t down_ms, int64_t event_ms)
 { (void)device; (void)action; (void)keycode; (void)down_ms; (void)event_ms; inject(ev); }
+
+/* A system key (the edge-swipe Back): a keyboard KeyEvent from the virtual keyboard, as Android's
+ * gesture navigation delivers KEYCODE_BACK. Unity reads it as Escape, which is how its games
+ * handle the Android back button. */
+void tl_unity_key(int keycode, bool down)
+{
+    static int64_t key_down_ms;
+    int64_t now = uptime_ms();
+    if (down) key_down_ms = now;
+    inject(tl_input_key_event(down ? 0 /* ACTION_DOWN */ : 1 /* ACTION_UP */, keycode,
+                              -1 /* virtual keyboard */, 0x101 /* SOURCE_KEYBOARD */, 0,
+                              key_down_ms, now));
+}
 static void pad_motion(jobj *ev, int device, int source, int64_t down_ms, int64_t event_ms)
 { (void)device; (void)source; (void)down_ms; (void)event_ms; inject(ev); }
 

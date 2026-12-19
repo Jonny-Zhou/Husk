@@ -40,6 +40,10 @@ bool tl_ga_run(void);
 /* A touch in surface pixels, y down. phase 0 down, 1 move, 2 up, 3 cancel all. Safe from any thread. */
 void tl_ga_touch(int phase, int id, float x, float y);
 
+/* An Android key code, pressed and released (4 is Back), as a system keyboard KeyEvent through
+ * onKeyDownNative/onKeyUpNative on the UI thread, like a controller's button. Safe from any thread. */
+void tl_ga_key(int keycode, bool down);
+
 /* onPause/onResume (and the surface going away and coming back). Safe from any thread. */
 void tl_ga_set_paused(bool paused);
 

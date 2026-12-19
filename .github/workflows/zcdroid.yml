@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.6.ipa as
-# the zcdroid-1.0.6 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.7.ipa as
+# the zcdroid-1.0.7 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.6.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.7.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.6 build report"
+            echo "## ZC Droid core 1.0.7 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,13 +101,13 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""ZC Droid 安卓转译核心 1.0.6（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""ZC Droid 安卓转译核心 1.0.7（ZC 客体包，com.jonny.zcdroid）。
 
           内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
 
           启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
 
-          本版修复：ICU 数据裁剪误删 langInfo.res 等补充数据——1.0.5 真机日志实证阅读、TV、应用市场等应用启动时因 MissingResourceException: langInfo.res 导致 libcore/icu/LocaleData 初始化失败、主线程结束（凡启动时碰 Calendar/SimpleDateFormat 的应用全灭；笔记与 2048 不走该路径故正常）。裁剪规则原把一切非 en/zh/yue/root 的 .res 当语言数据删掉，现改为只删语言代码形态的 .res，补充数据（langInfo/supplementalData/plurals/units 等）全部保留，并加必需项门禁（缺失即构建失败）。含此前全部修复：JIT 区域查找修复（弱直接引用 + -export_dynamic）、JIT 门控只认真正持有的双映射、prewarm 失败不锁死、TXM 不跑 MAP_JIT 探针、日志回环修复、启动屏显示 APK 图标与名称、官方安卓图标、package 校验、运行中切换、launch.json 损坏文案、splits 警告、日志镜像与 4 MB 封顶轮转。
+          本版新增：屏幕边缘返回（双边缘）。左/右边缘向内滑松手（位移 >15pt）即发送安卓 KEYCODE_BACK：Java/Flutter 走原有返回通道，原生引擎（Unity/Cocos/SDL/GameActivity/UE4·NativeActivity/Godot/GameMaker）新增返回入口，统一经各引擎既有的按键注入路径下发 down+up；GTA 的 oswrapper 只有手柄按钮入口、无返回通道，该引擎不装边缘手势（边缘触摸仍归游戏）。浮窗模式下顶部 44pt 拖动条与右下角 68pt 缩放区不触发返回（窗口铬件优先）。launch.json 新增可选 edgeBack 字段（缺省开），ZC 后续可写该字段控制开关。含此前全部修复：ICU 数据裁剪误删 langInfo.res 等补充数据的修复（只删语言代码形态 .res + 必需项门禁）、JIT 区域查找修复（弱直接引用 + -export_dynamic）、JIT 门控只认真正持有的双映射、prewarm 失败不锁死、TXM 不跑 MAP_JIT 探针、日志回环修复、启动屏显示 APK 图标与名称、官方安卓图标、package 校验、运行中切换、launch.json 损坏文案、splits 警告、日志镜像与 4 MB 封顶轮转。
 
           注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
@@ -120,18 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.6
+          name: ZCDroid-1.0.7
           path: |
-            ZCDroid-1.0.6.ipa
+            ZCDroid-1.0.7.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.6
+      - name: Publish GitHub release zcdroid-1.0.7
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.6 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.6 --title "ZC Droid core 1.0.6" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.7 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.7 --title "ZC Droid core 1.0.7" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.6 ZCDroid-1.0.6.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.6 --notes-file notes.md
-          gh release view zcdroid-1.0.6 --json url,assets
+          gh release upload zcdroid-1.0.7 ZCDroid-1.0.7.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.7 --notes-file notes.md
+          gh release view zcdroid-1.0.7 --json url,assets

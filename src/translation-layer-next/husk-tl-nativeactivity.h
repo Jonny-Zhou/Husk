@@ -27,6 +27,9 @@ bool tl_na_run(void);
 
 unsigned long tl_na_frames(void);
 void tl_na_touch(int phase, int id, float x, float y);       /* surface pixels, y down; phase 0 down, 1 move, 2 up, 3 cancel */
+/* An Android key code, pressed and released (4 is Back), as an NDK key event from the virtual
+ * keyboard through the input queue -- the path a NativeActivity game reads its keys from. */
+void tl_na_key(int keycode, bool down);
 void tl_na_set_paused(bool paused);
 
 /* Where a package's OBB goes: tell the file system the OBB `name` is `size` bytes at `offset` in `host_file` (an APK that carries it). */

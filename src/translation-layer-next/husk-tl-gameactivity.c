@@ -547,6 +547,22 @@ static void pad_key(jobj *ev, int device, int action, int keycode, int64_t down_
     tl_ga_post(key_run, k);
 }
 
+/* A system key (the edge-swipe Back): a keyboard KeyEvent from the virtual keyboard, as Android's
+ * gesture navigation delivers KEYCODE_BACK, down the same UI-thread path as a controller's button. */
+void tl_ga_key(int keycode, bool down)
+{
+    static int64_t key_down_ms;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if (down) key_down_ms = now;
+    key_job *k = calloc(1, sizeof(*k));
+    k->ev = tl_input_key_event(down ? 0 /* ACTION_DOWN */ : 1 /* ACTION_UP */, keycode,
+                               -1 /* virtual keyboard */, 0x101 /* SOURCE_KEYBOARD */, 0,
+                               key_down_ms, now);
+    k->down = down;
+    tl_ga_post(key_run, k);
+}
+
 /* A controller's sticks arrive as a touch-event call whose source is a joystick: the game reads the axes off the event. */
 static void pad_motion(jobj *ev, int device, int source, int64_t down_ms, int64_t event_ms)
 {
