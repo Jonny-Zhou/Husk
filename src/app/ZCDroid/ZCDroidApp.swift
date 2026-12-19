@@ -27,7 +27,7 @@ private func zcdroid_csops(_ pid: Int32, _ ops: Int32,
 /// carve its executable memory from, and let the debugger go once it is held.
 enum ZCDroidJIT {
     /// 512 MiB, Husk's size: Minecraft's main library alone is a 354 MiB image.
-    static let jitBytes: UInt = 512 * 1024 * 1024
+    static let jitBytes = 512 * 1024 * 1024
     private static var claimed = false
     private static var pollTimer: Timer?
     private static var polls = 0

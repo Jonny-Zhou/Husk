@@ -85,7 +85,10 @@ import os, re, shutil, subprocess, sys
 dat = sys.argv[1]
 icupkg = shutil.which("icupkg")
 if not icupkg:
-    for cand in ("/opt/homebrew/opt/icu4c/bin/icupkg", "/usr/local/opt/icu4c/bin/icupkg"):
+    # icupkg installs under sbin, not bin (Homebrew icu4c included).
+    for cand in ("/opt/homebrew/opt/icu4c/sbin/icupkg", "/opt/homebrew/opt/icu4c/bin/icupkg",
+                 "/usr/local/opt/icu4c/sbin/icupkg", "/usr/local/opt/icu4c/bin/icupkg",
+                 "/usr/sbin/icupkg"):
         if os.path.exists(cand):
             icupkg = cand
             break
