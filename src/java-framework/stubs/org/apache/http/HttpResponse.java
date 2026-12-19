@@ -1,5 +1,7 @@
 package org.apache.http;
 
+import java.util.Locale;
+
 /** Compile-time stand-in for the legacy Apache HttpClient API (runtime classes come from org.apache.http.legacy). */
 public interface HttpResponse {
     StatusLine getStatusLine();
