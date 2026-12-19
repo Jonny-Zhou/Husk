@@ -113,7 +113,7 @@ try:
             or stem == "zh" or stem.startswith("zh_")
 
     extra = set()  # dependency closure (e.g. rbnf/zh_Hant_HK needs rbnf/yue)
-    tmp = dat + ".trim"
+    tmp = dat[:-4] + "-trim.dat"  # icupkg requires the output name to end in .dat
     remove_file = dat + ".remove"
     for _ in range(30):
         remove = [i for i in items if not keep(i) and i not in extra]
@@ -141,7 +141,7 @@ except Exception as e:
     print(f"icu_trim: failed ({e}); shipping untrimmed ICU")
     sys.exit(1)
 finally:
-    for p in (backup, dat + ".trim", dat + ".remove"):
+    for p in (backup, dat[:-4] + "-trim.dat", dat + ".remove"):
         if os.path.exists(p):
             os.remove(p)
 PY
