@@ -79,72 +79,105 @@ report "rebuilt_framework_core_dex_bytes: $(bytes "$ASSETS/java-runtime/husk-fra
 report "rebuilt_framework_core_dex_sha256: $(sha256 "$ASSETS/java-runtime/husk-framework-core.dex")"
 
 echo "==> trimming ICU data to en/zh/root locales"
-if python3 - "$ASSETS/java-runtime/$ICU_REL" >> "$REPORT" 2>&1 <<'PY'
-import os, re, shutil, subprocess, sys
+# The trim rewrites the .dat package directly (parse the TOC, keep the en/zh/root
+# locale items plus every non-locale item, rebuild). icupkg only verifies the
+# result when present: ICU 79's icupkg silently removed nothing from this
+# icudt76l package with a bare-name remove list (its TOC names carry the
+# icudt76l/ prefix), so the package rewrite is the reliable path. The header
+# and item bytes are copied verbatim, so the result is the same package with
+# fewer items. yue (Cantonese) is kept too: rbnf/zh_Hant_HK depends on it.
+if python3 - "$ASSETS/java-runtime/$ICU_REL" >> "$REPORT" 2>&1 <<'ICUPY'
+import os, shutil, struct, subprocess, sys, tempfile
 
 dat = sys.argv[1]
-icupkg = shutil.which("icupkg")
-if not icupkg:
-    # icupkg installs under sbin, not bin (Homebrew icu4c included). The dat is
-    # icudt76l, so ICU 76's icupkg is preferred: ICU 79's silently removed nothing.
-    for cand in ("/opt/homebrew/opt/icu4c@76/sbin/icupkg", "/opt/homebrew/opt/icu4c@76/bin/icupkg",
-                 "/usr/local/opt/icu4c@76/sbin/icupkg", "/usr/local/opt/icu4c@76/bin/icupkg",
-                 "/opt/homebrew/opt/icu4c/sbin/icupkg", "/opt/homebrew/opt/icu4c/bin/icupkg",
-                 "/usr/local/opt/icu4c/sbin/icupkg", "/usr/local/opt/icu4c/bin/icupkg",
-                 "/usr/sbin/icupkg"):
-        if os.path.exists(cand):
-            icupkg = cand
-            break
-if not icupkg:
-    print("icu_trim: failed (icupkg not found)")
-    sys.exit(1)
-
 before = os.path.getsize(dat)
 backup = dat + ".orig"
 shutil.copy2(dat, backup)
+
+def parse(data):
+    header_size = struct.unpack_from("<H", data, 0)[0]
+    if data[2:4] != b"\xda\x27" or data[12:16] != b"CmnD":
+        raise ValueError("not an ICU common data package")
+    toc = header_size
+    count = struct.unpack_from("<I", data, toc)[0]
+    entries = []
+    for i in range(count):
+        name_off, data_off = struct.unpack_from("<II", data, toc + 4 + i * 8)
+        end = data.index(b"\x00", toc + name_off)
+        entries.append((data[toc + name_off:end].decode(), data_off))
+    items = []
+    for i, (name, off) in enumerate(entries):
+        start = toc + off
+        end = toc + entries[i + 1][1] if i + 1 < count else len(data)
+        items.append((name, data[start:end]))
+    return data[:header_size], items
+
+def rebuild(header, items):
+    count = len(items)
+    strings = b"".join(n.encode() + b"\x00" for n, _ in items)
+    entries_size = 4 + count * 8
+    data_start = (entries_size + len(strings) + 15) & ~15
+    toc = bytearray(struct.pack("<I", count))
+    body = bytearray()
+    name_off = entries_size
+    data_off = data_start
+    for name, blob in items:
+        pad = (-data_off) % 16
+        if pad:
+            body += b"\x00" * pad
+            data_off += pad
+        toc += struct.pack("<II", name_off, data_off)
+        name_off += len(name.encode()) + 1
+        body += blob
+        data_off += len(blob)
+    out = bytearray(header)
+    out += toc
+    out += strings
+    out += b"\x00" * (data_start - (entries_size + len(strings)))
+    out += body
+    return bytes(out)
+
+def keep(name):
+    base = name.rsplit("/", 1)[-1]
+    if not base.endswith(".res"):
+        return True  # converters, break rules, collation data: non-locale, all kept
+    stem = base[:-4]
+    if stem in ("res_index", "pool"):
+        return True
+    return stem == "root" or stem == "en" or stem.startswith("en_") \
+        or stem == "zh" or stem.startswith("zh_") \
+        or stem == "yue" or stem.startswith("yue_")
+
 try:
-    listing = subprocess.run([icupkg, "-l", dat], capture_output=True, text=True, check=True).stdout
-    # Newer icupkg versions may print extra columns after the item name; the item
-    # name is the first token. (Taking whole lines once made every item look like a
-    # non-.res file, so nothing was removed.)
-    items = [l.split()[0] for l in listing.splitlines() if l.strip()]
-    print(f"icu_trim_listing_sample: {[l for l in listing.splitlines() if l.strip()][:3]}")
-
-    def keep(item):
-        if not item.endswith(".res"):
-            return True  # converters, break rules, collation data: non-locale, all kept
-        stem = item.rsplit("/", 1)[-1][:-4]
-        if stem in ("res_index", "pool"):
-            return True
-        return stem == "root" or stem == "en" or stem.startswith("en_") \
-            or stem == "zh" or stem.startswith("zh_")
-
-    extra = set()  # dependency closure (e.g. rbnf/zh_Hant_HK needs rbnf/yue)
-    tmp = dat[:-4] + "-trim.dat"  # icupkg requires the output name to end in .dat
-    remove_file = dat + ".remove"
-    for _ in range(30):
-        remove = [i for i in items if not keep(i) and i not in extra]
-        with open(remove_file, "w") as f:
-            f.write("\n".join(remove) + "\n")
-        r = subprocess.run([icupkg, "-r", remove_file, dat, tmp], capture_output=True, text=True)
-        if r.returncode == 0:
-            break
-        m = re.search(r"depends on missing item (\S+)", r.stderr + r.stdout)
-        if not m:
-            raise RuntimeError((r.stderr + r.stdout).strip()[:400])
-        extra.add(m.group(1))
-    else:
-        raise RuntimeError("dependency closure did not converge")
-
-    kept = subprocess.run([icupkg, "-l", tmp], capture_output=True, text=True, check=True).stdout
-    kept_count = len([l.split()[0] for l in kept.splitlines() if l.strip()])
-    remove_count = len(items) - kept_count
-    print(f"icu_trim_detail: icupkg={icupkg} items={len(items)} removed={remove_count}")
-    if remove_count == 0:
-        raise RuntimeError("icupkg removed nothing (list format or ICU version mismatch)")
-    os.replace(tmp, dat)
+    data = open(dat, "rb").read()
+    header, items = parse(data)
+    kept = [(n, b) for n, b in items if keep(n)]
+    if len(kept) == len(items):
+        raise RuntimeError("nothing to remove")
+    trimmed = rebuild(header, kept)
+    header2, items2 = parse(trimmed)
+    if items2 != kept or header2 != header:
+        raise RuntimeError("rebuilt package does not round-trip")
+    icupkg = shutil.which("icupkg")
+    if not icupkg:
+        for cand in ("/opt/homebrew/opt/icu4c/sbin/icupkg", "/usr/local/opt/icu4c/sbin/icupkg",
+                     "/usr/sbin/icupkg"):
+            if os.path.exists(cand):
+                icupkg = cand
+                break
+    verified = "python round-trip"
+    if icupkg:
+        with tempfile.TemporaryDirectory() as td:
+            probe = os.path.join(td, "icudt76l.dat")
+            open(probe, "wb").write(trimmed)
+            listing = subprocess.run([icupkg, "-l", probe], capture_output=True, text=True, check=True).stdout
+            listed = [l.split()[0] for l in listing.splitlines() if l.strip()]
+            if len(listed) != len(kept):
+                raise RuntimeError(f"icupkg lists {len(listed)} items, expected {len(kept)}")
+            verified = f"icupkg ({icupkg}) + python round-trip"
+    open(dat, "wb").write(trimmed)
     after = os.path.getsize(dat)
-    print(f"icu_trim: ok (kept {kept_count} of {len(items)} items; dependency closure kept: {sorted(extra) or 'none'})")
+    print(f"icu_trim: ok (kept {len(kept)} of {len(items)} items; verified by {verified})")
     print(f"icu_after_bytes: {after}")
     print(f"icu_saved_bytes: {before - after}")
 except Exception as e:
@@ -152,10 +185,9 @@ except Exception as e:
     print(f"icu_trim: failed ({e}); shipping untrimmed ICU")
     sys.exit(1)
 finally:
-    for p in (backup, dat[:-4] + "-trim.dat", dat + ".remove"):
-        if os.path.exists(p):
-            os.remove(p)
-PY
+    if os.path.exists(backup):
+        os.remove(backup)
+ICUPY
 then
   echo "ICU trim ok"
 else
@@ -163,7 +195,7 @@ else
 fi
 
 echo "==> trimming oversized fonts"
-python3 - "$ASSETS/android-system/fonts" >> "$REPORT" <<'PY'
+python3 - "$ASSETS/android-system/fonts" >> "$REPORT" <<'FONTPY'
 import os, sys
 
 fonts = sys.argv[1]
@@ -183,7 +215,7 @@ total = sum(os.path.getsize(os.path.join(fonts, n)) for n in os.listdir(fonts)
 print(f"fonts_removed: {'; '.join(removed) if removed else 'none'}")
 print(f"fonts_after_bytes: {total}")
 print(f"fonts_after_count: {len([n for n in os.listdir(fonts) if os.path.isfile(os.path.join(fonts, n))])}")
-PY
+FONTPY
 
 report "java_runtime_after_bytes: $(tree_bytes "$ASSETS/java-runtime")"
 report "android_system_after_bytes: $(tree_bytes "$ASSETS/android-system")"
