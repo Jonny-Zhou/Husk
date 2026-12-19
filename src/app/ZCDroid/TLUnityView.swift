@@ -97,21 +97,32 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// and system appearance). Read at launch; appearance also follows trait flips.
     var localeTag: String?
     var appearanceOverride: String?
-    /// The app wants a landscape surface (its manifest, or a runtime
-    /// setRequestedOrientation). The host owns the scene's orientation; the
-    /// core only turns the surface when the window's shape disagrees with
-    /// the app's, so the two never rotate on top of each other.
-    private var wantsLandscape: Bool
-    /// The manifest (or a runtime request) actually locked an orientation.
-    /// An unspecified app follows the window's shape upright, as Android
-    /// shows it the way the phone is held.
-    private var orientationLocked: Bool
+    /// The app's orientation class (1.0.14, one rule): an app keeps the
+    /// orientation it supports. Portrait-only apps are never forced
+    /// landscape, landscape-only apps are never forced portrait; only
+    /// sensor-class apps rotate with the device. Apps that declared
+    /// nothing (unspecified and friends) stay fixed at their launch
+    /// orientation. The host owns the scene's orientation; when the
+    /// window's shape disagrees with the class, the surface is presented
+    /// upright in the window (letterboxed or stretch-filled), never
+    /// turned sideways and never resized into the wrong shape.
+    private enum OrientationClass: Equatable {
+        case portraitOnly
+        case landscapeOnly
+        case sensor
+        case fixed(landscape: Bool)
+    }
+    private var orientationClass: OrientationClass
+    /// A fixed class starts provisional (from the launch hint) and is
+    /// captured from the interface orientation at first layout.
+    private var fixedCaptured = false
     /// How the surface is presented in the window right now.
     private enum PresentationMode: Equatable {
         case upright            // surface fills the window, no turn
         case rotatedTopRight    // landscape surface turned so its top is on the window's right edge
         case rotatedTopLeft     // landscape surface turned so its top is on the window's left edge
-        case letterboxed        // portrait surface upright, centred in a landscape window
+        case letterboxed        // portrait surface upright, centred in a landscape window (fills the height)
+        case stretchedFill      // landscape surface stretched to fill a portrait window
     }
     private var presentationMode: PresentationMode = .upright
     /// The window-space rect the surface occupies (the full bounds except
@@ -148,14 +159,17 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     init(apk: String, extraApks: [String] = [], dataDir: String, engine: TLNativeEngine, portrait: Bool = false, scale: CGFloat = 2) {
         self.apk = apk
         self.portrait = portrait
-        self.wantsLandscape = !portrait
         switch engine {
         case .cocos, .minecraft, .ue4, .gta:
-            self.orientationLocked = true
+            // Game engines declare their orientation in engine data, not
+            // the manifest; the launch hint carries it.
+            self.orientationClass = portrait ? .portraitOnly : .landscapeOnly
+            self.fixedCaptured = true
         case .gamemaker:
-            self.orientationLocked = husk_gamemaker_orientation(apk) != -1 || husk_apk_orientation(apk) != -1
+            let gm = husk_gamemaker_orientation(apk)
+            self.orientationClass = gm == 1 ? .portraitOnly : gm == 0 ? .landscapeOnly : Self.manifestClass(apk, portrait: portrait)
         default:
-            self.orientationLocked = husk_apk_orientation(apk) != -1
+            self.orientationClass = Self.manifestClass(apk, portrait: portrait)
         }
         self.dataDir = dataDir
         self.engine = engine
@@ -400,9 +414,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case .rotatedTopLeft:
             // Surface left = window bottom, surface top = window left.
             return (px(s.bottom), px(s.left), px(s.top), px(s.right))
-        case .letterboxed:
+        case .letterboxed, .stretchedFill:
             // The bars already clear the side insets; what remains of the
-            // top/bottom insets scales with the surface.
+            // top/bottom insets scales with the surface (per-axis, so the
+            // stretch-fill fallback stays exact too).
             let r = presentationRect
             guard r.width > 0, r.height > 0 else { return (0, 0, 0, 0) }
             let kx = CGFloat(presentationSurface.w) / r.width
@@ -491,44 +506,89 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         if engine == .java { husk_java_set_night_mode(night ? 1 : 0) }
     }
 
-    /// The app called setRequestedOrientation (Android values: 0/6/8/11 landscape,
-    /// 1/7/9/12 portrait, the rest follow-the-device: -1 unspecified, 2 user,
-    /// 3 behind, 4 sensor, 5 nosensor, 10 fullSensor, 13 fullUser, 14 locked).
-    /// Follow values UNLOCK: before 1.0.11 they were ignored, so an app that
-    /// asked for landscape once (a fullscreen player) and then released with
-    /// fullUser/unspecified stayed landscape-locked forever. The scene mask
-    /// follows the lock state, so the window turns the way Android would turn
-    /// the activity; the presentation compensates any shape mismatch that
-    /// remains (rotation lock, a windowed guest).
+    /// The manifest's orientation class (husk_apk_orientation: 1 portrait-only,
+    /// 0 landscape-only, 2 sensor, -1 declared nothing). A declared-nothing
+    /// app is fixed at its launch orientation: the launch hint stands in
+    /// until the first layout captures the interface orientation.
+    private static func manifestClass(_ apk: String, portrait: Bool) -> OrientationClass {
+        switch husk_apk_orientation(apk) {
+        case 1: return .portraitOnly
+        case 0: return .landscapeOnly
+        case 2: return .sensor
+        default: return .fixed(landscape: !portrait)
+        }
+    }
+
+    /// Capture a provisional fixed class from the interface orientation at
+    /// first layout: the orientation the app actually launched in.
+    private func captureFixedIfNeeded() {
+        guard case .fixed = orientationClass, !fixedCaptured,
+              let iface = window?.windowScene?.interfaceOrientation, iface != .unknown else { return }
+        fixedCaptured = true
+        orientationClass = .fixed(landscape: iface.isLandscape)
+        HuskLog.log("tl", "orientation class fixed at launch: \(iface.isLandscape ? "landscape" : "portrait")")
+        applyOrientationMask()
+    }
+
+    /// Whether the surface must be landscape-shaped right now, per class.
+    /// Sensor apps take the interface's shape (the device's, as Android
+    /// shows them); every other class is constant.
+    private func demandedLandscape(windowLandscape: Bool) -> Bool {
+        switch orientationClass {
+        case .portraitOnly: return false
+        case .landscapeOnly: return true
+        case .fixed(let landscape): return landscape
+        case .sensor:
+            if let iface = window?.windowScene?.interfaceOrientation, iface != .unknown {
+                return iface.isLandscape
+            }
+            return windowLandscape
+        }
+    }
+
+    /// The app called setRequestedOrientation (Android values: 0/6/8/11
+    /// landscape-only, 1/7/9/12 portrait-only, 2/4/10/13 sensor, -1
+    /// unspecified, 3 behind, 5 nosensor, 14 locked). Unspecified and
+    /// behind drop the runtime override and the manifest class applies
+    /// again (a fullscreen player releasing its landscape request returns
+    /// to the app's declared class, never stuck); nosensor takes the
+    /// system default (portrait on phones); locked pins the current
+    /// surface orientation.
     func appAskedOrientation(_ orientation: Int) {
+        let newClass: OrientationClass
         switch orientation {
-        case 0, 6, 8, 11, 1, 7, 9, 12:
-            let landscape = orientation == 0 || orientation == 6 || orientation == 8 || orientation == 11
-            guard landscape != wantsLandscape || !orientationLocked else { return }
-            wantsLandscape = landscape
-            orientationLocked = true
-            HuskLog.log("tl", "app orientation -> \(landscape ? "landscape" : "portrait") (asked \(orientation))")
-        case -1, 2, 3, 4, 5, 10, 13, 14:
-            guard orientationLocked else { return }
-            orientationLocked = false
-            HuskLog.log("tl", "app orientation -> follow device (asked \(orientation))")
+        case 0, 6, 8, 11: newClass = .landscapeOnly
+        case 1, 7, 9, 12: newClass = .portraitOnly
+        case 2, 4, 10, 13: newClass = .sensor
+        case -1, 3: newClass = Self.manifestClass(apk, portrait: portrait)
+        case 5: newClass = .fixed(landscape: false)
+        case 14:
+            let landscape = presentationSurface.w != 0 ? presentationSurface.w > presentationSurface.h
+                : (window?.windowScene?.interfaceOrientation.isLandscape ?? false)
+            newClass = .fixed(landscape: landscape)
         default:
             return
         }
+        if case .fixed = newClass { fixedCaptured = true }
+        guard newClass != orientationClass else { return }
+        orientationClass = newClass
+        HuskLog.log("tl", "app orientation class -> \(newClass) (asked \(orientation))")
         applyOrientationMask()
         setNeedsLayout()
     }
 
-    /// One rotation authority: the scene mask mirrors the app's lock state.
-    /// Locked apps pin the scene (the host turns the window when it can; the
-    /// letterbox presentation covers the cases it cannot). Follow apps leave
-    /// the mask standard so the window rotates with the phone and the surface
-    /// resizes with a real configuration change, as on Android.
+    /// One rotation authority: the scene mask mirrors the app's class.
+    /// Portrait-only, landscape-only and fixed apps pin the scene (the host
+    /// turns the window when it can; the upright presentation covers the
+    /// cases it cannot). Sensor apps leave the mask standard so the window
+    /// rotates with the phone and the surface resizes with a real
+    /// configuration change, as on Android.
     private func applyOrientationMask() {
-        if orientationLocked {
-            HuskOrientation.set(wantsLandscape ? .landscape : .portrait)
-        } else {
-            HuskOrientation.followHost()
+        switch orientationClass {
+        case .portraitOnly: HuskOrientation.set(.portrait)
+        case .landscapeOnly: HuskOrientation.set(.landscape)
+        case .fixed(let landscape): HuskOrientation.set(landscape ? .landscape : .portrait)
+        case .sensor: HuskOrientation.followHost()
         }
     }
 
@@ -539,52 +599,38 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// while the device is flat or face down.
     /// The presentation for the current bounds: surface size in pixels, the
     /// window-space rect it occupies, and how the layer turns it.
-    /// 1.0.11: the window's shape is the one authority. Follow apps take the
-    /// window's size upright and resize with it (real configuration change).
-    /// Locked apps keep their locked pixel size in both window shapes — the
-    /// same (long x short) pair either way, so turning the phone never
-    /// resizes the engine — and when the window's shape disagrees with the
-    /// lock (rotation lock on, a floating window) the surface is letterboxed
-    /// UPRIGHT, scaled to fit and centred, readable without turning the
-    /// phone. The pre-1.0.11 rotated presentation turned the content
-    /// sideways in a portrait window, which is what "横屏应用无法竖屏使用"
-    /// complained about; emulators letterbox, and so does this.
+    /// 1.0.14, one rule: the app's class decides the surface shape, the
+    /// window never does. The surface keeps one pixel pair (short x long)
+    /// in both window shapes, so turning the phone never resizes the
+    /// engine for a non-sensor app. When the window's shape disagrees:
+    /// a portrait surface is letterboxed upright — aspect-fit, fills the
+    /// height, side bars, NEVER stretched; a landscape surface in a
+    /// portrait window stretch-fills the whole window (the fallback for
+    /// a window that cannot turn; the user normally rotates the device
+    /// and gets the true landscape surface). Sensor apps take the
+    /// interface's shape and resize with a real configuration change
+    /// when the interface turns, as on Android. The surface is never
+    /// turned sideways.
     private func presentation() -> (w: Int, h: Int, mode: PresentationMode, rect: CGRect) {
         let bw = Int((bounds.width * contentScaleFactor).rounded())
         let bh = Int((bounds.height * contentScaleFactor).rounded())
         guard bw != bh else { return (bw, bh, .upright, bounds) }
-        // 1.0.13: a follow app takes the INTERFACE's shape, not the raw
-        // bounds shape. Inside ZC the guest window can be resized to
-        // landscape dimensions while the scene stays portrait (the phone
-        // turned, the host window did not); feeding that swapped size to
-        // the engine rotated a portrait game into a cropped corner. When
-        // the bounds shape disagrees with the interface orientation, the
-        // surface keeps the interface's shape and letterboxes upright,
-        // centred — the same compensation a locked app gets. When the
-        // interface itself turns (standalone, or the host turning the
-        // window), bounds and interface agree and the app resizes with a
-        // real configuration change, as Android would.
-        var locked = orientationLocked
-        var landscape = wantsLandscape
-        if !locked, let iface = window?.windowScene?.interfaceOrientation, iface != .unknown {
-            if iface.isLandscape != (bw > bh) {
-                locked = true
-                landscape = iface.isLandscape
-            }
+        captureFixedIfNeeded()
+        let short = min(bw, bh), long = max(bw, bh)
+        let windowLandscape = bw > bh
+        let surfaceLandscape = demandedLandscape(windowLandscape: windowLandscape)
+        if surfaceLandscape == windowLandscape {
+            return (bw, bh, .upright, bounds)
         }
-        guard locked else { return (bw, bh, .upright, bounds) }
-        if landscape {
-            if bw > bh { return (bw, bh, .upright, bounds) }
-            // Landscape surface in a portrait window: fit the width, centre.
-            let rectH = bounds.width * CGFloat(bw) / CGFloat(bh)
-            let rect = CGRect(x: 0, y: (bounds.height - rectH) / 2, width: bounds.width, height: rectH)
-            return (bh, bw, .letterboxed, rect)
+        if surfaceLandscape {
+            // Landscape surface, portrait window: stretch-fill the window.
+            return (long, short, .stretchedFill, bounds)
         }
-        if bh > bw { return (bw, bh, .upright, bounds) }
-        // Portrait surface in a landscape window: fit the height, centre.
-        let rectW = bounds.height * CGFloat(bh) / CGFloat(bw)
+        // Portrait surface, landscape window: aspect-fit, fill the
+        // height, centred with side bars. Never stretched.
+        let rectW = bounds.height * CGFloat(short) / CGFloat(long)
         let rect = CGRect(x: (bounds.width - rectW) / 2, y: 0, width: rectW, height: bounds.height)
-        return (bh, bw, .letterboxed, rect)
+        return (short, long, .letterboxed, rect)
     }
 
     override func layoutSubviews() {
@@ -597,7 +643,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             presentationRect = rect
             presentationSurface = (w, h)
             let iface = window?.windowScene?.interfaceOrientation.rawValue ?? -1
-            HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) rect=\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height)) locked=\(orientationLocked) wantsLandscape=\(wantsLandscape) manifest=\(husk_apk_orientation(apk)) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
+            HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) rect=\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height)) class=\(orientationClass) manifest=\(husk_apk_orientation(apk)) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
         }
         // The web host is a sibling: its frame is the presentation rect in
         // superview coordinates.
@@ -616,7 +662,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             case .rotatedTopLeft:
                 metal.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
                 metal.transform = CATransform3DMakeRotation(-.pi / 2, 0, 0, 1)
-            case .letterboxed:
+            case .letterboxed, .stretchedFill:
                 metal.transform = CATransform3DIdentity
                 metal.bounds = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
             case .upright:
@@ -645,7 +691,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.1) { [weak self] in self?.setNeedsLayout() }
         }
         let waited = firstLayout.map { Date().timeIntervalSince($0) > 2 } ?? false
-        let ready = !orientationLocked || (wantsLandscape ? w > h : h > w) || waited
+        // Ready when the surface shape matches the class demand; the
+        // presentation guarantees it, so this only waits out a sensor
+        // app whose interface orientation is still settling.
+        let ready = demandedLandscape(windowLandscape: w > h) == (w > h) || waited
         if !launched, window != nil, ready { launch(width: w, height: h) }
     }
 
@@ -1147,7 +1196,9 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             return (p.y * k, (bounds.width - p.x) * k)
         case .rotatedTopLeft:
             return ((bounds.height - p.y) * k, p.x * k)
-        case .letterboxed:
+        case .letterboxed, .stretchedFill:
+            // Rect-proportional on both axes: exact under aspect-fit and
+            // under the stretch-fill fallback alike.
             let r = presentationRect
             guard r.width > 0, r.height > 0 else { return (0, 0) }
             let cx = min(max(p.x, r.minX), r.maxX)

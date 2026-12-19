@@ -706,9 +706,10 @@ bool tl_manifest_is_tv(const char *apk)
     return tv;
 }
 
-/* 1 portrait-locked, 0 landscape-locked, -1 follow the device (sensor, fullSensor,
- * fullUser, user, unspecified, or no orientation named: Android shows those the way
- * the phone is held). The LAUNCHER activity decides: a secondary activity (a video
+/* 1 portrait-only, 0 landscape-only, 2 sensor (sensor, fullSensor, fullUser, user:
+ * rotates with the device), -1 fixed at the launch orientation (unspecified, behind,
+ * nosensor, locked, or no orientation named: the app never declared a rotation, so
+ * it is never force-rotated either way -- 1.0.14). The LAUNCHER activity decides: a secondary activity (a video
  * player asking for sensorLandscape, say) must not brand the whole app landscape
  * when its home screen follows the phone -- that misread put MarcoTV (a phone app,
  * portrait on real phones) into a landscape surface. Only when no launcher activity
@@ -717,7 +718,8 @@ static int tl_orientation_class(int v)
 {
     if (v == 1 || v == 7 || v == 9 || v == 12) return 1;   /* portrait, sensorPortrait, reversePortrait, userPortrait */
     if (v == 0 || v == 6 || v == 8 || v == 11) return 0;   /* landscape, sensorLandscape, reverseLandscape, userLandscape */
-    return -1;                                              /* unspecified, behind, user, sensor, nosensor, fullSensor, fullUser, locked */
+    if (v == 4 || v == 10 || v == 13 || v == 2) return 2;   /* sensor, fullSensor, fullUser, user: rotates with the device */
+    return -1;                                              /* unspecified, behind, nosensor, locked: fixed at launch */
 }
 
 int tl_manifest_orientation(const char *apk)

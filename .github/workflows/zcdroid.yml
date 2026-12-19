@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.13.ipa as
-# the zcdroid-1.0.13 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.14.ipa as
+# the zcdroid-1.0.14 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.13.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.14.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.13 build report"
+            echo "## ZC Droid core 1.0.14 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,13 +101,13 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""ZC Droid 安卓转译核心 1.0.13（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""ZC Droid 安卓转译核心 1.0.14（ZC 客体包，com.jonny.zcdroid）。
 
           内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
 
           启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
 
-          本版修复：旋转呈现。1.0.12 里 Java 应用转屏时核心只改了逻辑表面尺寸、没同步原生窗口尺寸，画面被压进旧帧缓冲的底部一条并裁掉右侧（2048 转屏后缩到右下角）。本版转屏时原生窗口与表面同步缩放；跟随设备方向的应用按界面方向呈现——窗口尺寸与界面方向不一致时正立居中留边，不再横置裁切；竖屏锁定应用任何窗口下都正立居中。含此前全部修复：横屏误判修复（启动活动方向为准、手机 uiMode、方向释放）、权限假授权、崩溃诊断（心跳与死亡标记）、中文语言、跟随系统外观、圆角裁切、安全区上报、后台恢复、安卓导航栏返回入口。
+          本版修复：方向策略统一为一条规则——应用保持自己支持的方向。竖屏应用永远竖屏呈现（横屏窗口下正立居中留边，永不拉伸、永不横置）；横屏应用永远横屏呈现（竖屏窗口下拉伸填满兜底，转动设备即真横屏）；只有声明 sensor/fullSensor 的应用跟随设备旋转；没声明方向的应用固定在启动方向。运行时 setRequestedOrientation 按同一规则映射，释放（unspecified）回到清单分类。含此前全部修复：转屏原生窗口同步缩放（2048 右下角裁切）、崩溃上报库无操作（微信启动闪退）、横屏误判修复（启动活动方向为准、手机 uiMode）、权限假授权、崩溃诊断（心跳与死亡标记）、中文语言、跟随系统外观、圆角裁切、安全区上报、后台恢复、安卓导航栏返回入口。
 
           注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
@@ -120,18 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.13
+          name: ZCDroid-1.0.14
           path: |
-            ZCDroid-1.0.13.ipa
+            ZCDroid-1.0.14.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.13
+      - name: Publish GitHub release zcdroid-1.0.14
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.13 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.13 --title "ZC Droid core 1.0.13" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.14 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.14 --title "ZC Droid core 1.0.14" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.13 ZCDroid-1.0.13.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.13 --notes-file notes.md
-          gh release view zcdroid-1.0.13 --json url,assets
+          gh release upload zcdroid-1.0.14 ZCDroid-1.0.14.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.14 --notes-file notes.md
+          gh release view zcdroid-1.0.14 --json url,assets
