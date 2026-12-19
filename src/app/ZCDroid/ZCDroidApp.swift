@@ -3,10 +3,14 @@
 // the APK library and the window; this app owns one Metal surface and the engines.
 //
 // Launch contract (ZC writes, the core reads):
-//   Documents/zcdroid-launch.json
+//   Documents/ZCModules/ZCDroid/launch.json   (ZC 2.0.0.25+; the pre-.25 path
+//   Documents/zcdroid-launch.json is still read as a fallback when the new
+//   file is absent)
 //     { "package": "com.example.app",
-//       "apkFiles": ["APKs/com.example.app/base.apk", ...],   // relative to Documents
-//       "dataDir": "ZCDroidData/com.example.app" }            // relative to Documents
+//       "apkFiles": ["ZCModules/ZCDroid/Apps/com.example.app/base.apk", ...],
+//       "dataDir": "ZCModules/ZCDroid/Apps/com.example.app/data" }
+//   apkFiles/dataDir are relative to Documents and are resolved exactly as
+//   given — no staging prefix is added by the core.
 //   zcdroid://run?package=com.example.app   (re-reads the JSON above)
 // The JSON is read on appear and on openURL. Paths that are already absolute are
 // used as they are. One process runs one app (the native runtime is a process
@@ -150,7 +154,8 @@ final class ZCDroidModel: ObservableObject {
         reload(reason: "openURL package=\(package ?? "-")")
     }
 
-    /// Read Documents/zcdroid-launch.json, scan its APKs, and start the engine.
+    /// Read the launch JSON (new ZC .25 path first, legacy path as fallback),
+    /// scan its APKs, and start the engine.
     func reload(reason: String) {
         HuskLog.log("zcdroid", "reload (\(reason))")
         ZCDroidJIT.claimIfNeeded()
@@ -170,7 +175,7 @@ final class ZCDroidModel: ObservableObject {
         guard !scanning else { return }
 
         guard let launch = readLaunch() else {
-            phase = .waiting("未找到启动配置（Documents/zcdroid-launch.json）。\n请从 ZC 桌面打开一个安卓应用。")
+            phase = .waiting("未找到启动配置（Documents/ZCModules/ZCDroid/launch.json）。\n请从 ZC 桌面打开一个安卓应用。")
             return
         }
         let package = launch.package ?? ""
@@ -199,15 +204,31 @@ final class ZCDroidModel: ObservableObject {
         }
     }
 
+    /// Launch-file locations in priority order: ZC 2.0.0.25 stages under
+    /// ZCModules/ZCDroid/; the pre-.25 root file stays as a fallback so a
+    /// core updated ahead of ZC (or vice versa) still launches. The first
+    /// file that exists is authoritative — a stale legacy file must never
+    /// shadow a current one.
+    static let launchCandidates = ["ZCModules/ZCDroid/launch.json", "zcdroid-launch.json"]
+
     private func readLaunch() -> ZCDroidLaunch? {
-        let url = Self.documents.appendingPathComponent("zcdroid-launch.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        do {
-            return try JSONDecoder().decode(ZCDroidLaunch.self, from: data)
-        } catch {
-            HuskLog.log("zcdroid", "zcdroid-launch.json does not parse: \(error.localizedDescription)")
-            return nil
+        for rel in Self.launchCandidates {
+            let url = Self.documents.appendingPathComponent(rel)
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            guard let data = try? Data(contentsOf: url) else {
+                HuskLog.log("zcdroid", "\(rel) exists but cannot be read")
+                return nil
+            }
+            do {
+                let launch = try JSONDecoder().decode(ZCDroidLaunch.self, from: data)
+                HuskLog.log("zcdroid", "launch file: Documents/\(rel)")
+                return launch
+            } catch {
+                HuskLog.log("zcdroid", "\(rel) does not parse: \(error.localizedDescription)")
+                return nil
+            }
         }
+        return nil
     }
 
     private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?) {
@@ -232,10 +253,14 @@ final class ZCDroidModel: ObservableObject {
         let portrait = tlDrawsPortrait(engine: engine, apk: firstApk)
         let dataDir: String
         if let dataDirRel, !dataDirRel.isEmpty {
+            // ZC's dataDir is authoritative and used exactly as given
+            // (ZC .25: ZCModules/ZCDroid/Apps/<pkg>/data).
             dataDir = Self.resolve(dataDirRel)
         } else {
+            // No dataDir in the launch file (legacy writers): keep the data
+            // beside the staged APKs under the .25 layout, per engine.
             let safe = package.isEmpty ? "app" : package
-            dataDir = Self.documents.appendingPathComponent("ZCDroidData/\(safe)/\(tlDataFolder(engine))", isDirectory: true).path
+            dataDir = Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(safe)/data/\(tlDataFolder(engine))", isDirectory: true).path
         }
         try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
         HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) dataDir=\(dataDir)")

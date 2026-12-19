@@ -31,11 +31,12 @@ done
 BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")"
 [ "$BID" = "com.jonny.zcdroid" ] || { echo "  WRONG    bundle id $BID" >&2; rc=1; }
 VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")"
-[ "$VER" = "1.0.0" ] || { echo "  WRONG    version $VER" >&2; rc=1; }
+[ "$VER" = "1.0.1" ] || { echo "  WRONG    version $VER" >&2; rc=1; }
 EXE="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")"
 [ -f "$APP/$EXE" ] || { echo "  MISSING  executable $EXE" >&2; rc=1; }
 for f in "Frameworks/libANGLE-shared.dylib" "Frameworks/MoltenVK.framework/MoltenVK" \
          "java-runtime/husk-framework.dex" "java-runtime/husk-framework-core.dex" \
+         "java-runtime/framework-res.apk" \
          "$ICU_REL" "cacert.pem" "android-system/fonts"; do
     if [ ! -e "$APP/$f" ]; then echo "  MISSING  $f" >&2; rc=1; else echo "  ok       $f"; fi
 done
@@ -57,10 +58,15 @@ python3 - "$APP" "$EXE" >> "$REPORT" <<'PY'
 import hashlib, json, os, sys
 
 app, exe = sys.argv[1], sys.argv[2]
-paths = [exe,
-         "java-runtime/husk-framework.dex",
-         "Frameworks/libANGLE-shared.dylib",
-         "java-runtime/com.android.i18n/etc/icu/icudt76l.dat"]
+# Data files only. Mach-O binaries (the executable, ANGLE, MoltenVK) are
+# deliberately excluded: ZC re-signs the guest on install, which rewrites
+# their bytes and invalidates any hash recorded here — a manifest entry
+# that can never verify is worse than none. These four data files are
+# never touched by signing, so their hashes stay valid on device.
+paths = ["java-runtime/husk-framework.dex",
+         "java-runtime/husk-framework-core.dex",
+         "java-runtime/com.android.i18n/etc/icu/icudt76l.dat",
+         "java-runtime/framework-res.apk"]
 files = []
 for rel in paths:
     p = os.path.join(app, rel)
@@ -69,13 +75,13 @@ for rel in paths:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     files.append({"path": rel, "sha256": h.hexdigest(), "size": os.path.getsize(p)})
-manifest = {"version": "1.0.0", "files": files}
+manifest = {"version": "1.0.1", "files": files}
 with open(os.path.join(app, "core-manifest.json"), "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
 print("core_manifest: " + json.dumps(manifest))
-print("core_manifest_note: executable/ANGLE hashes are pre-sign; re-signing on install "
-      "changes them. The dex and ICU hashes are stable.")
+print("core_manifest_note: data files only (dex x2, ICU, framework-res.apk); "
+      "Mach-O hashes are excluded because ZC re-signing invalidates them.")
 PY
 
 echo "==> packaging (ad-hoc sign, inside out)"
@@ -101,8 +107,9 @@ mv -f "$TMP_OUT" "$OUT"
 
 # Publish gate: verify the packaged IPA itself (not just the staged bundle).
 # The release step only runs if this passes: bundle identity/version, ANGLE
-# present, packaged dex identical to the rebuilt dex, and the stable
-# core-manifest hashes (dex, ICU) matching the packaged files.
+# present, packaged dex identical to the rebuilt dex, core-manifest listing
+# ONLY the four data files (no Mach-O entries — ZC re-signing invalidates
+# those hashes), and every manifest hash matching the packaged file.
 echo "==> verifying packaged IPA (publish gate)"
 python3 - "$OUT" "$ASSETS/java-runtime/husk-framework.dex" <<'PY'
 import hashlib, json, plistlib, sys, zipfile
@@ -122,8 +129,10 @@ with zipfile.ZipFile(ipa) as z:
     info = plistlib.loads(z.read(APP + "Info.plist"))
     if info.get("CFBundleIdentifier") != "com.jonny.zcdroid":
         fail(f"bundle id {info.get('CFBundleIdentifier')}")
-    if info.get("CFBundleShortVersionString") != "1.0.0":
+    if info.get("CFBundleShortVersionString") != "1.0.1":
         fail(f"version {info.get('CFBundleShortVersionString')}")
+    if info.get("CFBundleVersion") != "2":
+        fail(f"build {info.get('CFBundleVersion')}")
     if info.get("CFBundleExecutable") != "ZCDroid":
         fail(f"executable {info.get('CFBundleExecutable')}")
     for required in ("ZCDroid", "Frameworks/libANGLE-shared.dylib",
@@ -132,25 +141,33 @@ with zipfile.ZipFile(ipa) as z:
                      "java-runtime/husk-framework.dex",
                      "java-runtime/husk-framework-core.dex",
                      "java-runtime/com.android.i18n/etc/icu/icudt76l.dat",
+                     "java-runtime/framework-res.apk",
                      "cacert.pem"):
         if APP + required not in names:
             fail(f"missing {required}")
     manifest = json.loads(z.read(APP + "core-manifest.json"))
-    if manifest.get("version") != "1.0.0":
+    if manifest.get("version") != "1.0.1":
         fail(f"manifest version {manifest.get('version')}")
     entries = {e["path"]: e for e in manifest["files"]}
+    DATA_FILES = ("java-runtime/husk-framework.dex",
+                  "java-runtime/husk-framework-core.dex",
+                  "java-runtime/com.android.i18n/etc/icu/icudt76l.dat",
+                  "java-runtime/framework-res.apk")
+    if set(entries) != set(DATA_FILES):
+        fail(f"core-manifest must list exactly the data files, got {sorted(entries)}")
+    for rel in DATA_FILES:
+        blob = z.read(APP + rel)
+        if sha(blob) != entries[rel]["sha256"]:
+            fail(f"packaged {rel} hash != core-manifest hash")
+        if len(blob) != entries[rel]["size"]:
+            fail(f"packaged {rel} size != core-manifest size")
     dex = z.read(APP + "java-runtime/husk-framework.dex")
-    if sha(dex) != entries["java-runtime/husk-framework.dex"]["sha256"]:
-        fail("packaged dex hash != core-manifest dex hash")
     with open(rebuilt_dex, "rb") as f:
         if dex != f.read():
             fail("packaged dex != rebuilt dex")
-    icu = z.read(APP + "java-runtime/com.android.i18n/etc/icu/icudt76l.dat")
-    if sha(icu) != entries["java-runtime/com.android.i18n/etc/icu/icudt76l.dat"]["sha256"]:
-        fail("packaged ICU hash != core-manifest ICU hash")
     if any(n.startswith(APP + "PlugIns/") for n in names):
         fail("unexpected PlugIns in core bundle")
-print("publish gate OK: bundle identity, ANGLE/MoltenVK, dex match, manifest hashes")
+print("publish gate OK: bundle identity, ANGLE/MoltenVK, dex match, data-file manifest hashes")
 PY
 
 echo "==> report"

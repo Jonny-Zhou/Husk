@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.0.ipa as
-# the zcdroid-1.0.0 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.1.ipa as
+# the zcdroid-1.0.1 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.0.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.1.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.0 build report"
+            echo "## ZC Droid core 1.0.1 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,11 +101,13 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""ZC Droid 安卓转译核心 1.0.0（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""ZC Droid 安卓转译核心 1.0.1（ZC 客体包，com.jonny.zcdroid）。
 
           内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
 
-          启动契约：ZC 写入 Documents/zcdroid-launch.json（package / apkFiles / dataDir，路径相对 Documents），再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。
+          启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
+
+          本版修复：启动路径与 ZC .25 对齐；core-manifest.json 只列数据文件（dex×2、ICU、framework-res.apk）的 sha256，Mach-O 不再入清单（ZC 重签名会改其字节、哈希必然失效）。
 
           注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
@@ -118,18 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.0
+          name: ZCDroid-1.0.1
           path: |
-            ZCDroid-1.0.0.ipa
+            ZCDroid-1.0.1.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.0
+      - name: Publish GitHub release zcdroid-1.0.1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.0 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.0 --title "ZC Droid core 1.0.0" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.1 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.1 --title "ZC Droid core 1.0.1" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.0 ZCDroid-1.0.0.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.0 --notes-file notes.md
-          gh release view zcdroid-1.0.0 --json url,assets
+          gh release upload zcdroid-1.0.1 ZCDroid-1.0.1.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.1 --notes-file notes.md
+          gh release view zcdroid-1.0.1 --json url,assets
