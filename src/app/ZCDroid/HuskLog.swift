@@ -28,7 +28,23 @@ enum HuskLog {
 
     /// Exposed because a C signal handler closure cannot capture context.
     fileprivate static var rawLogFD: Int32 { logFD }
+    /// The bridge mirror's fd, for the crash handler's last writes.
+    fileprivate static var rawMirrorFD: Int32 { mirrorFDs.first ?? -1 }
     private static var logFD: Int32 = -1
+    /// Mirror copies of the log at findable paths. The primary log sits in
+    /// this guest's Documents, whose container folder is a random UUID from
+    /// ZC's file browser — nobody can find it. The ZCModules/ZCDroid bridge
+    /// folder is the path ZC itself uses for launch.json, so a copy under
+    /// its Logs/ is where a human (or ZC) looks first; Documents/Logs/
+    /// mirrors the host's own log layout. Same lines, same synchronous
+    /// writes; the original Documents/zcdroid.log stays authoritative.
+    private static var mirrorFDs: [Int32] = []
+
+    static var mirrorLogURLs: [URL] {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return [docs.appendingPathComponent("ZCModules/ZCDroid/Logs/zcdroid.log"),
+                docs.appendingPathComponent("Logs/zcdroid.log")]
+    }
     fileprivate static var pipeReadFD: Int32 = -1
 
     /// Scratch space for the crash handler, taken before it is needed.
@@ -82,6 +98,18 @@ enum HuskLog {
         try? FileManager.default.removeItem(at: prev)
         try? FileManager.default.moveItem(at: url, to: prev)
         logFD = open(url.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+
+        // Open the mirrors with the same rotation: previous run kept beside
+        // each copy as zcdroid-prev.log.
+        for mirror in mirrorLogURLs {
+            let dir = mirror.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let mprev = dir.appendingPathComponent("zcdroid-prev.log")
+            try? FileManager.default.removeItem(at: mprev)
+            try? FileManager.default.moveItem(at: mirror, to: mprev)
+            let fd = open(mirror.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+            if fd >= 0 { mirrorFDs.append(fd) }
+        }
 
         redirectStdio()
         installCrashHandlers()
@@ -215,6 +243,7 @@ enum HuskLog {
                 msg.withCString { p in
                     let n = strlen(p)
                     if HuskLog.rawLogFD >= 0 { _ = write(HuskLog.rawLogFD, p, n) }
+                    if HuskLog.rawMirrorFD >= 0 { _ = write(HuskLog.rawMirrorFD, p, n) }
                 }
                 // Drain whatever C wrote but the reader thread never got to.
                 //
@@ -244,6 +273,9 @@ enum HuskLog {
                         if n <= 0 { break }
                         if HuskLog.rawLogFD >= 0 {
                             _ = write(HuskLog.rawLogFD, HuskLog.crashBuf, n)
+                        }
+                        if HuskLog.rawMirrorFD >= 0 {
+                            _ = write(HuskLog.rawMirrorFD, HuskLog.crashBuf, n)
                         }
                     }
                 }
@@ -306,11 +338,13 @@ enum HuskLog {
         guard logFD >= 0, let data = (line + "\n").data(using: .utf8) else { return }
         writeLock.lock()
         data.withUnsafeBytes { raw in
-            var off = 0
-            while off < raw.count {
-                let n = write(logFD, raw.baseAddress!.advanced(by: off), raw.count - off)
-                if n <= 0 { break }
-                off += n
+            for fd in [logFD] + mirrorFDs {
+                var off = 0
+                while off < raw.count {
+                    let n = write(fd, raw.baseAddress!.advanced(by: off), raw.count - off)
+                    if n <= 0 { break }
+                    off += n
+                }
             }
         }
         writeLock.unlock()

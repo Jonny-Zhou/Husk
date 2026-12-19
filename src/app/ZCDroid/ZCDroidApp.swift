@@ -427,7 +427,7 @@ struct ZCDroidRootView: View {
                     .textSelection(.enabled)
             }
             .frame(maxHeight: 320)
-            Text("完整日志：Documents/zcdroid.log")
+            Text("完整日志：Documents/ZCModules/ZCDroid/Logs/zcdroid.log")
                 .font(.caption).foregroundStyle(.white.opacity(0.5))
             Button("重新读取启动配置") { model.reload(reason: "retry") }
                 .buttonStyle(.bordered)
@@ -498,7 +498,7 @@ struct ZCDroidRunView: View {
                     .textSelection(.enabled)
             }
             .frame(maxHeight: 320)
-            Text("完整日志：Documents/zcdroid.log")
+            Text("完整日志：Documents/ZCModules/ZCDroid/Logs/zcdroid.log")
                 .font(.caption).foregroundStyle(.white.opacity(0.5))
         }
         .padding(20)
