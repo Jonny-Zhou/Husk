@@ -476,45 +476,23 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// makes the content upright (Android's sensorLandscape). The device
     /// orientation is the signal; the interface orientation is the fallback
     /// while the device is flat or face down.
-    private func rotatedMode() -> PresentationMode {
-        switch UIDevice.current.orientation {
-        case .landscapeLeft: return .rotatedTopRight
-        case .landscapeRight: return .rotatedTopLeft
-        default: break
-        }
-        switch window?.windowScene?.interfaceOrientation {
-        case .landscapeLeft: return .rotatedTopRight
-        case .landscapeRight: return .rotatedTopLeft
-        default: return .rotatedTopRight
-        }
-    }
-
     /// The presentation for the current bounds: surface size in pixels, the
-    /// window-space rect it occupies, and how the layer turns it. The host
-    /// owns the scene orientation (the core never requests a geometry
-    /// change), so this only compensates a shape mismatch: a landscape app
-    /// in a portrait window gets a swapped, rotated surface that fills the
-    /// window; in a landscape window the same pixel size stands upright —
-    /// rotation changes the presentation, never the surface size, so no
-    /// engine has to resize across a turn. A portrait-locked app in a
-    /// landscape window is letterboxed upright at its natural aspect.
+    /// window-space rect it occupies, and how the layer turns it.
+    /// 1.0.10 restores the 1.0.8 rule after 1.0.9's followHost regression:
+    /// the scene is pinned to the app's orientation at launch, so a portrait
+    /// (or unspecified) app only ever sees a portrait window and is always
+    /// upright — exactly as 1.0.8. Only a landscape-locked app in a portrait
+    /// window (host has not turned it, e.g. rotation lock on) gets the
+    /// swapped, rotated surface; in a landscape window the same pixel size
+    /// stands upright. No letterbox, no device-orientation input (the guest
+    /// never receives device orientation: logs show device=0 throughout).
     private func presentation() -> (w: Int, h: Int, mode: PresentationMode, rect: CGRect) {
         let bw = Int((bounds.width * contentScaleFactor).rounded())
         let bh = Int((bounds.height * contentScaleFactor).rounded())
-        let viewportLandscape = bounds.width > bounds.height
-        if !orientationLocked {
-            return (bw, bh, .upright, bounds)
+        if wantsLandscape && bh > bw {
+            return (bh, bw, .rotatedTopRight, bounds)
         }
-        if wantsLandscape {
-            if viewportLandscape { return (bw, bh, .upright, bounds) }
-            return (bh, bw, rotatedMode(), bounds)
-        }
-        if !viewportLandscape { return (bw, bh, .upright, bounds) }
-        // Letterbox: keep the portrait pixel size the app would have in a
-        // portrait window (short x long), fitted into the window's height.
-        let rectW = bounds.height * bounds.height / bounds.width
-        let rect = CGRect(x: (bounds.width - rectW) / 2, y: 0, width: rectW, height: bounds.height)
-        return (bh, bw, .letterboxed, rect)
+        return (bw, bh, .upright, bounds)
     }
 
     override func layoutSubviews() {

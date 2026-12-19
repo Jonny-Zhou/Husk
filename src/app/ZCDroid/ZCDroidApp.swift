@@ -610,16 +610,17 @@ struct ZCDroidRunView: View {
             }
         }
         .onAppear {
-            // The host owns the scene orientation; the surface presentation
-            // turns only when the window's shape disagrees with the app's.
-            HuskOrientation.followHost()
+            // Pin the scene to the app's orientation (1.0.8 behaviour,
+            // restored in 1.0.10): portrait apps never see a landscape
+            // window, landscape apps ask the host to turn.
+            HuskOrientation.set(spec.portrait ? .portrait : .landscape)
             UIApplication.shared.isIdleTimerDisabled = true
             unity.start()
         }
         .onDisappear {
             unity.stop()
             UIApplication.shared.isIdleTimerDisabled = false
-            HuskOrientation.followHost()
+            HuskOrientation.set(HuskOrientation.standard)
         }
     }
 
