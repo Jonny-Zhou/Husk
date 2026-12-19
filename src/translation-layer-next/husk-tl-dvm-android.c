@@ -38,7 +38,7 @@ static struct {
     pthread_mutex_t q_lock;
     int32_t q[4096]; int qn;                    /* packed input events: phase, id, x bits, y bits */
     atomic_ulong frames;
-    atomic_bool ended, paused, render_requested, force_present, gl_surface_recreated;
+    atomic_bool ended, paused, render_requested, force_present, gl_surface_recreated, app_done, gl_done;
     jobj *gl_view, *gl_renderer;
     int gl_version;
     pthread_t gl_thread, app_thread;
@@ -956,7 +956,7 @@ static void *gl_main(void *arg)
     unsigned (*destroySurface)(EGLDisplay, EGLSurface) = tl_egl_resolve("eglDestroySurface");
     unsigned (*destroyContext)(EGLDisplay, EGLContext) = tl_egl_resolve("eglDestroyContext");
     EGLint (*getError)(void) = tl_egl_resolve("eglGetError");
-    if (!getDisplay || !createWindowSurface || !swapBuffers) { tl_log_line("javaapp: EGL is not available"); return NULL; }
+    if (!getDisplay || !createWindowSurface || !swapBuffers) { tl_log_line("javaapp: EGL is not available"); atomic_store(&A.gl_done, true); return NULL; }
     EGLDisplay dpy = getDisplay(NULL);
     EGLint major = 0, minor = 0;
     initialize(dpy, &major, &minor);
@@ -965,11 +965,11 @@ static void *gl_main(void *arg)
     const EGLint want3[] = { 0x3040, 0x40, 0x3033, 0x5, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, EGL_NONE };
     const EGLint want2[] = { 0x3040, 0x4, 0x3033, 0x5, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, EGL_NONE };
     bool es3 = chooseConfig(dpy, want3, &cfg, 1, &ncfg) && ncfg >= 1;
-    if (!es3 && (!chooseConfig(dpy, want2, &cfg, 1, &ncfg) || ncfg < 1)) { tl_log_line("javaapp: no EGL config"); return NULL; }
+    if (!es3 && (!chooseConfig(dpy, want2, &cfg, 1, &ncfg) || ncfg < 1)) { tl_log_line("javaapp: no EGL config"); atomic_store(&A.gl_done, true); return NULL; }
     const EGLint ui_attr[] = { 0x3098, 2, EGL_NONE };
     EGLContext ui = createContext(dpy, cfg, NULL, ui_attr), app = NULL;
     EGLSurface surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
-    if (!ui || !surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: no GL context"); return NULL; }
+    if (!ui || !surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: no GL context"); atomic_store(&A.gl_done, true); return NULL; }
     if (swapInterval) swapInterval(dpy, 1);
     overlay ov = { 0 }, appov = { 0 }, appup = { 0 };
     ov_init(&ov);
@@ -1097,6 +1097,7 @@ static void *gl_main(void *arg)
         if (late > 100000000ll) next = now_ns();
         else if (late < 0) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); }
     }
+    atomic_store(&A.gl_done, true);
     return NULL;
 }
 
@@ -1226,6 +1227,7 @@ static void *app_main(void *arg)
         log_pending_stack();
         atomic_store(&A.ended, true);
     }
+    atomic_store(&A.app_done, true);
     return NULL;
 }
 
@@ -1241,6 +1243,7 @@ static void stub_lib(const char *name, uint64_t size, void *dir)
 
 bool tl_javaapp_start(const tl_javaapp_config *cfg)
 {
+    atomic_store(&A.app_done, false); atomic_store(&A.gl_done, false);
     atomic_store(&A.ended, false);
     atomic_store(&A.paused, false);
     atomic_store(&A.frames, 0);
@@ -1296,10 +1299,10 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     return A.app_started;
 }
 
-static bool join_bounded(pthread_t t, const char *what)
+static bool join_bounded(pthread_t t, atomic_bool *done, const char *what)
 {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 3;
-    if (pthread_timedjoin_np(t, NULL, &ts) == 0) return true;
+    for (int i = 0; i < 300 && !atomic_load(done); i++) usleep(10000);
+    if (atomic_load(done)) { pthread_join(t, NULL); return true; }
     tl_log_line("javaapp: %s thread did not stop in 3s (stuck guest code); the session cannot be reused", what);
     return false;
 }
@@ -1307,8 +1310,8 @@ bool tl_javaapp_stop(void)
 {
     atomic_store(&A.ended, true);
     bool ok = true;
-    if (A.app_started) { ok = join_bounded(A.app_thread, "app") && ok; A.app_started = false; }
-    if (A.gl_thread_started) { ok = join_bounded(A.gl_thread, "GL") && ok; A.gl_thread_started = false; }
+    if (A.app_started) { ok = join_bounded(A.app_thread, &A.app_done, "app") && ok; A.app_started = false; }
+    if (A.gl_thread_started) { ok = join_bounded(A.gl_thread, &A.gl_done, "GL") && ok; A.gl_thread_started = false; }
     A.gl_started = false;
     A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL;
     pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
