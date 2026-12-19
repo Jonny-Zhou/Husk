@@ -77,7 +77,7 @@ public class TableRow extends LinearLayout {
     @Override public LayoutParams generateLayoutParams(AttributeSet a) { return new TableRow.LayoutParams(getContext(), a); }
     @Override protected LinearLayout.LayoutParams generateDefaultLayoutParams() { return new LayoutParams(); }
     @Override protected boolean checkLayoutParams(ViewGroup.LayoutParams p) { return p instanceof TableRow.LayoutParams; }
-    @Override protected LinearLayout.LayoutParams generateLayoutParams(ViewGroup.LayoutParams p) { return new LayoutParams(p); }
+    @Override public LayoutParams generateLayoutParams(ViewGroup.LayoutParams p) { return new LayoutParams(p); }
     public static class LayoutParams extends LinearLayout.LayoutParams {
         public int column = -1, span = 1;
         public LayoutParams(Context c, AttributeSet a) {

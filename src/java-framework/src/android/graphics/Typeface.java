@@ -93,7 +93,7 @@ public class Typeface {
         private byte[] data; private int weight = -1; private boolean italic; private String fallback;
         public Builder(java.io.File f) { try { data = java.nio.file.Files.readAllBytes(f.toPath()); } catch (java.io.IOException e) {} }
         public Builder(String path) { try { data = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path)); } catch (java.io.IOException e) {} }
-        public Builder(java.io.FileDescriptor fd) { try { java.io.FileInputStream in = new java.io.FileInputStream(fd); data = in.readAllBytes(); } catch (java.io.IOException e) {} }
+        public Builder(java.io.FileDescriptor fd) { try { java.io.FileInputStream in = new java.io.FileInputStream(fd); java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(); byte[] buf = new byte[8192]; int n; while ((n = in.read(buf)) > 0) bos.write(buf, 0, n); data = bos.toByteArray(); } catch (java.io.IOException e) {} }
         public Builder(android.content.res.AssetManager m, String path) { data = husk.Native.readAsset(path); }
         public Builder setWeight(int w) { weight = w; return this; }
         public Builder setItalic(boolean i) { italic = i; return this; }

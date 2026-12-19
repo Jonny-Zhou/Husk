@@ -1,12 +1,12 @@
 package android.icu.text;
 /** Maps a date-time skeleton to a concrete pattern for the locale (the benchmark apps build formatters from skeletons). */
 public class DateTimePatternGenerator {
-    private final ULocale locale;
-    private DateTimePatternGenerator(ULocale locale) { this.locale = locale; }
-    public static DateTimePatternGenerator getInstance() { return new DateTimePatternGenerator(ULocale.getDefault()); }
-    public static DateTimePatternGenerator getInstance(java.util.Locale locale) { return new DateTimePatternGenerator(ULocale.forLocale(locale)); }
-    public static DateTimePatternGenerator getInstance(ULocale locale) { return new DateTimePatternGenerator(locale); }
-    public ULocale getLocale() { return locale; }
+    private final android.icu.util.ULocale locale;
+    private DateTimePatternGenerator(android.icu.util.ULocale locale) { this.locale = locale; }
+    public static DateTimePatternGenerator getInstance() { return new DateTimePatternGenerator(android.icu.util.ULocale.getDefault()); }
+    public static DateTimePatternGenerator getInstance(java.util.Locale locale) { return new DateTimePatternGenerator(android.icu.util.ULocale.forLocale(locale)); }
+    public static DateTimePatternGenerator getInstance(android.icu.util.ULocale locale) { return new DateTimePatternGenerator(locale); }
+    public android.icu.util.ULocale getLocale() { return locale; }
     public String getBestPattern(String skeleton) { return getBestPattern(skeleton, 0); }
     public String getBestPattern(String skeleton, int options) {
         if (skeleton == null || skeleton.isEmpty()) return "yyyy-MM-dd HH:mm";

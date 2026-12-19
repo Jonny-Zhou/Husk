@@ -57,7 +57,7 @@ public class TableLayout extends LinearLayout {
     @Override public LayoutParams generateLayoutParams(AttributeSet a) { return new TableLayout.LayoutParams(getContext(), a); }
     @Override protected LinearLayout.LayoutParams generateDefaultLayoutParams() { return new LayoutParams(); }
     @Override protected boolean checkLayoutParams(ViewGroup.LayoutParams p) { return p instanceof TableLayout.LayoutParams; }
-    @Override protected LinearLayout.LayoutParams generateLayoutParams(ViewGroup.LayoutParams p) { return new LayoutParams(p); }
+    @Override public LayoutParams generateLayoutParams(ViewGroup.LayoutParams p) { return new LayoutParams(p); }
     public static class LayoutParams extends LinearLayout.LayoutParams {
         public LayoutParams(Context c, AttributeSet a) { super(c, a); width = MATCH_PARENT; }
         public LayoutParams(int w, int h) { super(MATCH_PARENT, h); }
