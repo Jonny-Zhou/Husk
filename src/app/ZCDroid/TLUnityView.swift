@@ -62,12 +62,26 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     var localeTag: String?
     var appearanceOverride: String?
     /// The app wants a landscape surface (its manifest, or a runtime
-    /// setRequestedOrientation). In a ZC window the scene cannot turn, so the
-    /// surface is presented rotated instead of squeezed into portrait.
+    /// setRequestedOrientation). The host owns the scene's orientation; the
+    /// core only turns the surface when the window's shape disagrees with
+    /// the app's, so the two never rotate on top of each other.
     private var wantsLandscape: Bool
-    /// The surface is currently presented rotated 90° (landscape content in a
-    /// portrait window): the layer is turned and touches are mapped through it.
-    private var rotated = false
+    /// The manifest (or a runtime request) actually locked an orientation.
+    /// An unspecified app follows the window's shape upright, as Android
+    /// shows it the way the phone is held.
+    private var orientationLocked: Bool
+    /// How the surface is presented in the window right now.
+    private enum PresentationMode: Equatable {
+        case upright            // surface fills the window, no turn
+        case rotatedTopRight    // landscape surface turned so its top is on the window's right edge
+        case rotatedTopLeft     // landscape surface turned so its top is on the window's left edge
+        case letterboxed        // portrait surface upright, centred in a landscape window
+    }
+    private var presentationMode: PresentationMode = .upright
+    /// The window-space rect the surface occupies (the full bounds except
+    /// when letterboxed), and the surface size in pixels.
+    private var presentationRect: CGRect = .zero
+    private var presentationSurface: (w: Int, h: Int) = (0, 0)
     /// The last surface size told to the engine, in pixels (for resize calls).
     private var toldSurface: (w: Int, h: Int)?
     /// Where the corner statistics go when this view does not draw them itself (a landscape game has its own bar).
@@ -87,6 +101,14 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         self.apk = apk
         self.portrait = portrait
         self.wantsLandscape = !portrait
+        switch engine {
+        case .cocos, .minecraft, .ue4, .gta:
+            self.orientationLocked = true
+        case .gamemaker:
+            self.orientationLocked = husk_gamemaker_orientation(apk) != -1 || husk_apk_orientation(apk) != -1
+        default:
+            self.orientationLocked = husk_apk_orientation(apk) != -1
+        }
         self.dataDir = dataDir
         self.engine = engine
         self.extraApks = extraApks
@@ -117,6 +139,12 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         stats.textAlignment = .center
         stats.isUserInteractionEnabled = false
         stats.text = " "
+        // The phone turning changes which way a rotated surface should face
+        // even when the interface itself is locked; relayout picks the sign.
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        NotificationCenter.default.addObserver(forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.setNeedsLayout()
+        }
         if engine == .unity { addSubview(stats) }
         if engine == .unity {
             TLUnityUIView.cocosView = self
@@ -232,8 +260,27 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private func surfaceInsets() -> (Int32, Int32, Int32, Int32) {
         let s = safeAreaInsets, k = contentScaleFactor
         func px(_ v: CGFloat) -> Int32 { Int32((v * k).rounded()) }
-        if rotated { return (px(s.top), px(s.right), px(s.bottom), px(s.left)) }
-        return (px(s.left), px(s.top), px(s.right), px(s.bottom))
+        switch presentationMode {
+        case .rotatedTopRight:
+            // Surface left = window top, surface top = window right.
+            return (px(s.top), px(s.right), px(s.bottom), px(s.left))
+        case .rotatedTopLeft:
+            // Surface left = window bottom, surface top = window left.
+            return (px(s.bottom), px(s.left), px(s.top), px(s.right))
+        case .letterboxed:
+            // The bars already clear the side insets; what remains of the
+            // top/bottom insets scales with the surface.
+            let r = presentationRect
+            guard r.width > 0, r.height > 0 else { return (0, 0, 0, 0) }
+            let kx = CGFloat(presentationSurface.w) / r.width
+            let ky = CGFloat(presentationSurface.h) / r.height
+            func pxX(_ v: CGFloat) -> Int32 { Int32((max(0, v) * kx).rounded()) }
+            func pxY(_ v: CGFloat) -> Int32 { Int32((max(0, v) * ky).rounded()) }
+            return (pxX(s.left - r.minX), pxY(s.top - r.minY),
+                    pxX(s.right - (bounds.width - r.maxX)), pxY(s.bottom - (bounds.height - r.maxY)))
+        case .upright:
+            return (px(s.left), px(s.top), px(s.right), px(s.bottom))
+        }
     }
 
     private var toldInsets: (Int32, Int32, Int32, Int32)?
@@ -319,42 +366,90 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case 1, 7, 9, 12: landscape = false
         default: return
         }
-        guard landscape != wantsLandscape else { return }
+        guard landscape != wantsLandscape || !orientationLocked else { return }
         wantsLandscape = landscape
+        orientationLocked = true
         HuskLog.log("tl", "app orientation -> \(landscape ? "landscape" : "portrait")")
         setNeedsLayout()
     }
 
-    /// The surface size in pixels for the current bounds and orientation wish,
-    /// and whether the layer presents it rotated. A landscape app in a portrait
-    /// window (ZC's windows do not turn) gets a swapped, rotated surface that
-    /// fills the window instead of a portrait surface it lays out half-width in.
-    private func surfaceSize() -> (w: Int, h: Int, rotated: Bool) {
+    /// Which way a landscape surface faces in a portrait window: the side
+    /// the phone is actually turned to, so turning the phone either way
+    /// makes the content upright (Android's sensorLandscape). The device
+    /// orientation is the signal; the interface orientation is the fallback
+    /// while the device is flat or face down.
+    private func rotatedMode() -> PresentationMode {
+        switch UIDevice.current.orientation {
+        case .landscapeLeft: return .rotatedTopRight
+        case .landscapeRight: return .rotatedTopLeft
+        default: break
+        }
+        switch window?.windowScene?.interfaceOrientation {
+        case .landscapeLeft: return .rotatedTopRight
+        case .landscapeRight: return .rotatedTopLeft
+        default: return .rotatedTopRight
+        }
+    }
+
+    /// The presentation for the current bounds: surface size in pixels, the
+    /// window-space rect it occupies, and how the layer turns it. The host
+    /// owns the scene orientation (the core never requests a geometry
+    /// change), so this only compensates a shape mismatch: a landscape app
+    /// in a portrait window gets a swapped, rotated surface that fills the
+    /// window; in a landscape window the same pixel size stands upright —
+    /// rotation changes the presentation, never the surface size, so no
+    /// engine has to resize across a turn. A portrait-locked app in a
+    /// landscape window is letterboxed upright at its natural aspect.
+    private func presentation() -> (w: Int, h: Int, mode: PresentationMode, rect: CGRect) {
         let bw = Int((bounds.width * contentScaleFactor).rounded())
         let bh = Int((bounds.height * contentScaleFactor).rounded())
-        let rot = wantsLandscape && bh > bw
-        return rot ? (bh, bw, true) : (bw, bh, false)
+        let viewportLandscape = bounds.width > bounds.height
+        if !orientationLocked {
+            return (bw, bh, .upright, bounds)
+        }
+        if wantsLandscape {
+            if viewportLandscape { return (bw, bh, .upright, bounds) }
+            return (bh, bw, rotatedMode(), bounds)
+        }
+        if !viewportLandscape { return (bw, bh, .upright, bounds) }
+        // Letterbox: keep the portrait pixel size the app would have in a
+        // portrait window (short x long), fitted into the window's height.
+        let rectW = bounds.height * bounds.height / bounds.width
+        let rect = CGRect(x: (bounds.width - rectW) / 2, y: 0, width: rectW, height: bounds.height)
+        return (bh, bw, .letterboxed, rect)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         stats.frame = CGRect(x: bounds.width - 148, y: bounds.height - 22, width: 142, height: 16)
-        if let webHost, webHost.frame != frame { webHost.frame = frame }
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let (w, h, rot) = surfaceSize()
-        if rot != rotated {
-            rotated = rot
-            HuskLog.log("tl", "surface presentation \(rot ? "rotated (landscape in a portrait window)" : "upright")")
+        let (w, h, mode, rect) = presentation()
+        if mode != presentationMode || rect != presentationRect || presentationSurface.w != w || presentationSurface.h != h {
+            presentationMode = mode
+            presentationRect = rect
+            presentationSurface = (w, h)
+            let iface = window?.windowScene?.interfaceOrientation.rawValue ?? -1
+            HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
         }
+        // The web host is a sibling: its frame is the presentation rect in
+        // superview coordinates.
+        let webFrame = CGRect(x: frame.minX + rect.minX, y: frame.minY + rect.minY, width: rect.width, height: rect.height)
+        if let webHost, webHost.frame != webFrame { webHost.frame = webFrame }
         if let metal = layer as? CAMetalLayer {
-            if rotated {
+            metal.position = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+            switch mode {
+            case .rotatedTopRight:
                 metal.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
-                metal.position = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
                 metal.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
-            } else {
+            case .rotatedTopLeft:
+                metal.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
+                metal.transform = CATransform3DMakeRotation(-.pi / 2, 0, 0, 1)
+            case .letterboxed:
                 metal.transform = CATransform3DIdentity
-                metal.bounds = bounds
-                metal.position = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+                metal.bounds = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
+            case .upright:
+                metal.transform = CATransform3DIdentity
+                metal.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
             }
             // An Unreal game draws with MoltenVK, which sizes this layer itself to the swapchain it made; sizing it back here on every layout would leave the layer and the
             // swapchain disagreeing from then on.
@@ -378,7 +473,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.1) { [weak self] in self?.setNeedsLayout() }
         }
         let waited = firstLayout.map { Date().timeIntervalSince($0) > 2 } ?? false
-        let ready = (portrait ? h > w : w > h) || waited
+        let ready = !orientationLocked || (wantsLandscape ? w > h : h > w) || waited
         if !launched, window != nil, ready { launch(width: w, height: h) }
     }
 
@@ -858,15 +953,35 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         return next
     }
 
+    /// A window-space point as surface pixels, through the current
+    /// presentation. Rotated modes swap the axes (the surface's top edge
+    /// lies on the window's right or left edge); letterboxed touches clamp
+    /// into the surface rect.
+    private func surfacePoint(_ p: CGPoint) -> (x: CGFloat, y: CGFloat) {
+        let k = contentScaleFactor
+        switch presentationMode {
+        case .rotatedTopRight:
+            return (p.y * k, (bounds.width - p.x) * k)
+        case .rotatedTopLeft:
+            return ((bounds.height - p.y) * k, p.x * k)
+        case .letterboxed:
+            let r = presentationRect
+            guard r.width > 0, r.height > 0 else { return (0, 0) }
+            let cx = min(max(p.x, r.minX), r.maxX)
+            let cy = min(max(p.y, r.minY), r.maxY)
+            return ((cx - r.minX) / r.width * CGFloat(presentationSurface.w),
+                    (cy - r.minY) / r.height * CGFloat(presentationSurface.h))
+        case .upright:
+            return (p.x * k, p.y * k)
+        }
+    }
+
     private func send(_ touches: Set<UITouch>, phase: Int32) {
         for t in touches {
             let p = t.location(in: self)
-            // A rotated surface: view point (x, y) in the portrait window is
-            // surface point (y, width - x) in the landscape surface.
-            let sx = rotated ? p.y : p.x
-            let sy = rotated ? bounds.width - p.x : p.y
+            let s = surfacePoint(p)
             let pid = id(for: t)
-            husk_unity_touch(phase, pid, Float(sx * contentScaleFactor), Float(sy * contentScaleFactor))
+            husk_unity_touch(phase, pid, Float(s.x), Float(s.y))
             if phase == 2 || phase == 3 { pointers[ObjectIdentifier(t)] = nil }
         }
     }

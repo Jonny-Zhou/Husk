@@ -42,6 +42,19 @@ enum HuskOrientation {
     }
     static var mask: UIInterfaceOrientationMask = standard
 
+    /// Follow the host's orientation (1.0.9): ZC owns the guest scene's
+    /// geometry, so the core never requests a turn of its own — requesting
+    /// landscape while also rotating the surface made the two rotations
+    /// stack when the phone turned. The mask stays the standard set and
+    /// the surface presentation compensates any shape mismatch.
+    @MainActor static func followHost() {
+        mask = standard
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            var vc = scene.keyWindow?.rootViewController
+            while let v = vc { v.setNeedsUpdateOfSupportedInterfaceOrientations(); vc = v.presentedViewController }
+        }
+    }
+
     /// Allow only `new`, and turn the screen to it if it is not already there.
     /// A refusal (the window is still being presented) is retried a few times.
     @MainActor static func set(_ new: UIInterfaceOrientationMask, attempt: Int = 0) {

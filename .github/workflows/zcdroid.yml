@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.8.ipa as
-# the zcdroid-1.0.8 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.9.ipa as
+# the zcdroid-1.0.9 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.8.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.9.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.8 build report"
+            echo "## ZC Droid core 1.0.9 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,13 +101,13 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""ZC Droid 安卓转译核心 1.0.8（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""ZC Droid 安卓转译核心 1.0.9（ZC 客体包，com.jonny.zcdroid）。
 
           内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
 
           启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
 
-          本版新增：屏幕边缘返回（双边缘）。左/右边缘向内滑松手（位移 >15pt）即发送安卓 KEYCODE_BACK：Java/Flutter 走原有返回通道，原生引擎（Unity/Cocos/SDL/GameActivity/UE4·NativeActivity/Godot/GameMaker）新增返回入口，统一经各引擎既有的按键注入路径下发 down+up；GTA 的 oswrapper 只有手柄按钮入口、无返回通道，该引擎不装边缘手势（边缘触摸仍归游戏）。浮窗模式下顶部 44pt 拖动条与右下角 68pt 缩放区不触发返回（窗口铬件优先）。launch.json 新增可选 edgeBack 字段（缺省开），ZC 后续可写该字段控制开关。含此前全部修复：ICU 数据裁剪误删 langInfo.res 等补充数据的修复（只删语言代码形态 .res + 必需项门禁）、JIT 区域查找修复（弱直接引用 + -export_dynamic）、JIT 门控只认真正持有的双映射、prewarm 失败不锁死、TXM 不跑 MAP_JIT 探针、日志回环修复、启动屏显示 APK 图标与名称、官方安卓图标、package 校验、运行中切换、launch.json 损坏文案、splits 警告、日志镜像与 4 MB 封顶轮转。
+          本版修复：横屏呈现。1.0.8 里核心一边请求场景横屏、一边手动旋转表面，手机转屏后两层旋转叠加，画面转圈错位。本版方向只由宿主决定：横屏应用在竖屏窗口里旋转填满（按手机实际转向选边），转到横屏窗口后同尺寸表面正立填满，旋转不改变表面像素尺寸；竖屏锁定应用在横屏窗口里居中留黑边正立显示。触摸按当前呈现模式逆映射。另补宿主安卓导航栏返回键入口 zcdroid://back（单次防抖 KEYCODE_BACK，不再误触发重读启动配置）。含此前全部修复：中文语言、跟随系统外观、圆角裁切、安全区上报、快速切换 JIT 串行化、边缘返回手势移除与 Activity 销毁时序、ICU 数据裁剪、JIT 区域查找与门控、日志回环与封顶。
 
           注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
@@ -120,18 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.8
+          name: ZCDroid-1.0.9
           path: |
-            ZCDroid-1.0.8.ipa
+            ZCDroid-1.0.9.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.8
+      - name: Publish GitHub release zcdroid-1.0.9
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.8 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.8 --title "ZC Droid core 1.0.8" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.9 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.9 --title "ZC Droid core 1.0.9" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.8 ZCDroid-1.0.8.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.8 --notes-file notes.md
-          gh release view zcdroid-1.0.8 --json url,assets
+          gh release upload zcdroid-1.0.9 ZCDroid-1.0.9.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.9 --notes-file notes.md
+          gh release view zcdroid-1.0.9 --json url,assets

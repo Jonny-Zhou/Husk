@@ -235,9 +235,28 @@ final class ZCDroidModel: ObservableObject {
         path.hasPrefix("/") ? path : documents.appendingPathComponent(path).path
     }
 
+    /// The host's Android navigation bar sends zcdroid://back for its Back
+    /// key: one debounced KEYCODE_BACK to the running app, never a reload.
+    private var lastHostBack: Date = .distantPast
+    func dispatchHostBack() {
+        guard case .running = phase else {
+            HuskLog.log("zcdroid", "host back ignored: no app running")
+            return
+        }
+        let now = Date()
+        guard now.timeIntervalSince(lastHostBack) > 0.3 else { return }
+        lastHostBack = now
+        HuskLog.log("zcdroid", "host back -> KEYCODE_BACK")
+        husk_native_back()
+    }
+
     func handleOpenURL(_ url: URL) {
         HuskLog.log("zcdroid", "openURL: \(url.absoluteString)")
         guard url.scheme == "zcdroid" else { return }
+        if url.host == "back" {
+            DispatchQueue.main.async { [weak self] in self?.dispatchHostBack() }
+            return
+        }
         let package = URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?.first(where: { $0.name == "package" })?.value
         reload(reason: "openURL package=\(package ?? "-")", expectedPackage: package)
@@ -591,14 +610,16 @@ struct ZCDroidRunView: View {
             }
         }
         .onAppear {
-            HuskOrientation.set(spec.portrait ? .portrait : .landscape)
+            // The host owns the scene orientation; the surface presentation
+            // turns only when the window's shape disagrees with the app's.
+            HuskOrientation.followHost()
             UIApplication.shared.isIdleTimerDisabled = true
             unity.start()
         }
         .onDisappear {
             unity.stop()
             UIApplication.shared.isIdleTimerDisabled = false
-            HuskOrientation.set(HuskOrientation.standard)
+            HuskOrientation.followHost()
         }
     }
 
