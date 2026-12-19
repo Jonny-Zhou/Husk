@@ -61,6 +61,7 @@ static struct {
     void (*share)(const char *utf8);
     void (*orientation)(int android_orientation);
     void (*pick_documents)(const char *mime_types, int multiple);
+    void (*bar_colors)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible);
 } g_java_host;
 
 static unsigned long engine_frames(void);
@@ -358,7 +359,7 @@ static void *launch_thread(void *arg)
                 .density = g_java_density, .metal_layer = A.layer, .angle_egl = A.angle, .angle_gles = NULL,
                 .framework_res = fwres, .show_keyboard = g_java_host.keyboard, .set_clipboard = g_java_host.set_clipboard,
                 .get_clipboard = g_java_host.get_clipboard, .share = g_java_host.share, .set_orientation = g_java_host.orientation,
-                .pick_documents = g_java_host.pick_documents,
+                .pick_documents = g_java_host.pick_documents, .bar_colors = g_java_host.bar_colors,
                 .insets = { g_java_insets[0], g_java_insets[1], g_java_insets[2], g_java_insets[3] }, .night_mode = g_java_night,
                 /* Phone semantics (1.0.11): ZC Droid runs on a phone, so apps
                  * hear UI_MODE_TYPE_NORMAL like on a real phone. Reporting
@@ -575,6 +576,7 @@ void husk_java_insert_text(const char *utf8) { if (java_running()) tl_javaapp_te
 void husk_java_delete_backward(void) { if (java_running()) tl_javaapp_text_delete(); }
 void husk_java_text_action(void) { if (java_running()) tl_javaapp_text_action(); }
 void husk_java_set_document_picker(void (*pick)(const char *mime_types, int multiple)) { g_java_host.pick_documents = pick; }
+void husk_java_set_bar_colors(void (*cb)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible)) { g_java_host.bar_colors = cb; }
 void husk_java_documents_picked(const char *const *paths, int n) { if (java_running()) tl_javaapp_documents_picked(paths, n); }
 void husk_java_keyboard_closed(void) { if (java_running()) tl_javaapp_keyboard_closed(); }
 void husk_java_back(void) { if (atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_JAVA) tl_javaapp_back(); }

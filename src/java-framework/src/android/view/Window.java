@@ -105,7 +105,7 @@ public class Window {
     private void dispatchAttrs() { if (mCallback != null) mCallback.onWindowAttributesChanged(mAttrs); if (mDecor != null) { husk.ViewRoot r = husk.ViewRoot.of(mDecor); if (r != null) r.setLayoutParams(mAttrs); mDecor.requestApplyInsets(); } }
     public void addFlags(int f) { setFlags(f, f); }
     public void clearFlags(int f) { setFlags(0, f); }
-    public void setFlags(int f, int mask) { mAttrs.flags = (mAttrs.flags & ~mask) | (f & mask); dispatchAttrs(); }
+    public void setFlags(int f, int mask) { mAttrs.flags = (mAttrs.flags & ~mask) | (f & mask); dispatchAttrs(); huskReportBarColors(); }
     public void addPrivateFlags(int f) {}
     public void setLayout(int w, int h) { mLayoutSet = true; mAttrs.width = w; mAttrs.height = h; dispatchAttrs(); }
     public void setGravity(int g) { mGravitySet = true; mAttrs.gravity = g; dispatchAttrs(); }
@@ -185,9 +185,9 @@ public class Window {
     public void setTitleColor(int c) {}
     public void setBackgroundDrawable(Drawable d) { mBackgroundSet = true; mBackground = d; if (mDecor != null) mDecor.setWindowBackground(d); }
     public void setBackgroundDrawableResource(int id) { setBackgroundDrawable(mContext.getDrawable(id)); }
-    public void setStatusBarColor(int c) { mStatusBarColorSet = true; mStatusBarColor = c; if (mDecor != null) mDecor.invalidate(); }
+    public void setStatusBarColor(int c) { mStatusBarColorSet = true; mStatusBarColor = c; if (mDecor != null) mDecor.invalidate(); huskReportBarColors(); }
     public int getStatusBarColor() { ensureStyle(); return mStatusBarColor; }
-    public void setNavigationBarColor(int c) { mNavigationBarColorSet = true; mNavigationBarColor = c; if (mDecor != null) mDecor.invalidate(); }
+    public void setNavigationBarColor(int c) { mNavigationBarColorSet = true; mNavigationBarColor = c; if (mDecor != null) mDecor.invalidate(); huskReportBarColors(); }
     public int getNavigationBarColor() { ensureStyle(); return mNavigationBarColor; }
     public void setNavigationBarDividerColor(int c) {}
     public void setStatusBarContrastEnforced(boolean e) {}
@@ -204,6 +204,23 @@ public class Window {
         return true;
     }
     public boolean huskFullscreen() { return (mAttrs.flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0; }
+    /** The app's system-bar colors and visibility, told to the host so its own bars match (immersive tinting). */
+    public void huskReportBarColors() {
+        if (!mIsActivityWindow) return;
+        ensureStyle();
+        int sys = mDecor != null ? mDecor.getSystemUiVisibility() | mAttrs.systemUiVisibility : mAttrs.systemUiVisibility;
+        boolean statusVisible = !huskFullscreen() && (sys & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0;
+        boolean navVisible = (sys & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0;
+        boolean lightStatus = (sys & View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) != 0;
+        boolean lightNav = (sys & View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR) != 0;
+        int key = mStatusBarColor * 31 + mNavigationBarColor;
+        key = key * 31 + (lightStatus ? 1 : 0); key = key * 31 + (lightNav ? 1 : 0);
+        key = key * 31 + (statusVisible ? 1 : 0); key = key * 31 + (navVisible ? 1 : 0);
+        if (key == mBarColorsKey) return;
+        mBarColorsKey = key;
+        husk.Native.reportBarColors(mStatusBarColor, mNavigationBarColor, lightStatus, lightNav, statusVisible, navVisible);
+    }
+    private int mBarColorsKey = Integer.MIN_VALUE;
     public WindowInsetsController getInsetsController() { View d = getDecorView(); WindowInsetsController c = d.getWindowInsetsController(); return c != null ? c : husk.DecorView.fallbackInsetsController(); }
     public void setLocalFocus(boolean f, boolean inTouch) {}
     public void injectInputEvent(InputEvent e) {}

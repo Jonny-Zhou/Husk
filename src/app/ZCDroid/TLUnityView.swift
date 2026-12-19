@@ -422,13 +422,20 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private func surfaceInsets() -> (Int32, Int32, Int32, Int32) {
         let s = safeAreaInsets, k = contentScaleFactor
         func px(_ v: CGFloat) -> Int32 { Int32((v * k).rounded()) }
+        // The host's reduced top safe area: ZC's maximized guest frame already
+        // starts below the status-bar zone and its periphery top is 0, so an
+        // Android app must see a status-bar-height top inset (24dp), not the
+        // full Dynamic Island safe area -- reporting the full 59pt pushed
+        // app content 35dp too low (Jonny 06:25 CST).
+        let topCap: CGFloat = 24
+        func capTop(_ v: CGFloat) -> CGFloat { min(v, topCap) }
         switch presentationMode {
         case .rotatedTopRight:
             // Surface left = window top, surface top = window right.
-            return (px(s.top), px(s.right), px(s.bottom), px(s.left))
+            return (px(s.top), px(capTop(s.right)), px(s.bottom), px(s.left))
         case .rotatedTopLeft:
             // Surface left = window bottom, surface top = window left.
-            return (px(s.bottom), px(s.left), px(s.top), px(s.right))
+            return (px(s.bottom), px(capTop(s.left)), px(s.top), px(s.right))
         case .letterboxed, .stretchedFill:
             // The bars already clear the side insets; what remains of the
             // top/bottom insets scales with the surface (per-axis, so the
@@ -439,10 +446,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             let ky = CGFloat(presentationSurface.h) / r.height
             func pxX(_ v: CGFloat) -> Int32 { Int32((max(0, v) * kx).rounded()) }
             func pxY(_ v: CGFloat) -> Int32 { Int32((max(0, v) * ky).rounded()) }
-            return (pxX(s.left - r.minX), pxY(s.top - r.minY),
+            return (pxX(s.left - r.minX), pxY(min(s.top, 24) - r.minY),
                     pxX(s.right - (bounds.width - r.maxX)), pxY(s.bottom - (bounds.height - r.maxY)))
         case .upright:
-            return (px(s.left), px(s.top), px(s.right), px(s.bottom))
+            return (px(s.left), px(capTop(s.top)), px(s.right), px(s.bottom))
         }
     }
 
@@ -452,6 +459,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let i = surfaceInsets()
         if !force, let t = toldInsets, t == i { return }
         toldInsets = i
+        HuskLog.log("tl", "insets l=\(i.0) t=\(i.1) r=\(i.2) b=\(i.3) (host top \(Int(safeAreaInsets.top))pt, capped at 24)")
         switch engine {
         case .java: husk_java_set_insets(i.0, i.1, i.2, i.3, imeCovered)
         case .flutter: husk_flutter_set_insets(i.1, i.2, i.3, i.0)
@@ -1044,6 +1052,29 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
                 TLUnityUIView.cocosView?.appAskedOrientation(Int(orientation))
             }
         })
+        husk_java_set_bar_colors { statusColor, navColor, lightStatus, lightNav, statusVisible, navVisible in
+            // The app's system-bar colors for the host's immersive bars: a
+            // JSON file beside launch.json (the host reads the guest's
+            // Documents/ZCModules/ZCDroid/), rewritten on every change.
+            let payload: [String: Any] = [
+                "statusBarColor": String(format: "#%08X", UInt32(bitPattern: statusColor)),
+                "navigationBarColor": String(format: "#%08X", UInt32(bitPattern: navColor)),
+                "lightStatusBars": lightStatus != 0,
+                "lightNavigationBars": lightNav != 0,
+                "statusBarVisible": statusVisible != 0,
+                "navigationBarVisible": navVisible != 0,
+                "updatedAt": ISO8601DateFormatter().string(from: Date()),
+            ]
+            HuskLog.log("tl", "bar colors status=\(payload["statusBarColor"]!) nav=\(payload["navigationBarColor"]!) lightStatus=\(lightStatus != 0) lightNav=\(lightNav != 0) statusVisible=\(statusVisible != 0) navVisible=\(navVisible != 0)")
+            DispatchQueue.global(qos: .utility).async {
+                let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("ZCModules/ZCDroid", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+                    try? data.write(to: dir.appendingPathComponent("bar-colors.json"), options: .atomic)
+                }
+            }
+        }
         husk_java_set_document_picker { mimeTypes, multiple in
             let types = TLUnityUIView.contentTypes(mimeTypes.map { String(cString: $0) } ?? "*/*")
             DispatchQueue.main.async {

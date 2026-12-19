@@ -238,6 +238,20 @@ enum HuskLog {
               let text = String(data: data.suffix(8 * 1024), encoding: .utf8)
         else { return }
 
+        // A Go runtime panic (MarcoTV-class apps) prints its reason hundreds of
+        // lines above the goroutine dump's tail; pull those lines out first so
+        // the crash cause is in the log Jonny sends, not cut off.
+        if let big = try? Data(contentsOf: previousNativeLogURL),
+           let bigText = String(data: big.suffix(512 * 1024), encoding: .utf8) {
+            let needles = ["panic:", "fatal error:", "unexpected signal", "SIGSEGV", "SIGABRT", "runtime error:", "throwing", "Abort trap"]
+            var shown = 0
+            for line in bigText.split(separator: "\n", omittingEmptySubsequences: true) where shown < 8 {
+                if needles.contains(where: { line.contains($0) }) {
+                    log("prev", "crash line: \(line.prefix(300))")
+                    shown += 1
+                }
+            }
+        }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true).suffix(40)
         guard !lines.isEmpty else { return }
         log("prev", "---- last \(lines.count) lines from the previous run "

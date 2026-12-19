@@ -94,6 +94,9 @@ void husk_java_keyboard_closed(void);
 /* The system's file picker for a Java app: the app asks with MIME types (comma-separated) and whether several files may be
    picked; the host shows its document picker and answers with the paths of copies it made in the app's folder (n = 0: cancelled). */
 void husk_java_set_document_picker(void (*pick)(const char *mime_types, int multiple));
+/* The app's system-bar colors (window attributes: statusBarColor / navigationBarColor as ARGB ints, light-icon flags,
+   bar visibility), reported whenever the app changes them so the host can tint its own bars immersively. */
+void husk_java_set_bar_colors(void (*cb)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible));
 void husk_java_documents_picked(const char *const *paths, int n);
 void husk_java_key(int android_keycode, int down);
 /* A Java app's WebViews are WKWebViews in a container the host puts right under the app's screen view, the same size, at the screen's

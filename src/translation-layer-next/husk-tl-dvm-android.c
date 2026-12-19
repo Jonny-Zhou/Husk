@@ -454,6 +454,7 @@ NAT(N_getClipboard)
     return true;
 }
 NAT(N_share) { (void)self; (void)ret; const char *t = tl_jni_string(a[0].l); tl_log_line("javaapp: share %.80s", t ? t : ""); if (A.cfg.share && t) A.cfg.share(t); return true; }
+NAT(N_reportBarColors) { (void)self; (void)ret; if (A.cfg.bar_colors) A.cfg.bar_colors(a[0].i, a[1].i, a[2].z, a[3].z, a[4].z, a[5].z); return true; }
 NAT(N_pickDocuments)
 {
     (void)self; (void)ret;
@@ -550,6 +551,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "setClipboard", "(Ljava/lang/String;)V", N_setClipboard },
     { "getClipboard", "()Ljava/lang/String;", N_getClipboard },
     { "share", "(Ljava/lang/String;)V", N_share },
+    { "reportBarColors", "(IIZZZZ)V", N_reportBarColors },
     { "pickDocuments", "(Ljava/lang/String;Z)V", N_pickDocuments },
     { "setOrientation", "(I)V", N_setOrientation },
     { "insets", "()[I", N_insets },
