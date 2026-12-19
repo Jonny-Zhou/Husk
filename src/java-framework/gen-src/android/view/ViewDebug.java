@@ -35,6 +35,39 @@ public class ViewDebug {
     public static void stopRecyclerTracing() {}
     public static void trace(android.view.View p0, android.view.ViewDebug.HierarchyTraceType p1) {}
     public static void trace(android.view.View p0, android.view.ViewDebug.RecyclerTraceType p1, int[] p2) {}
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    @java.lang.annotation.Target({java.lang.annotation.ElementType.FIELD, java.lang.annotation.ElementType.METHOD})
+    public @interface CapturedViewProperty {
+        boolean retrieveReturn() default false;
+    }
+
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    @java.lang.annotation.Target({java.lang.annotation.ElementType.FIELD, java.lang.annotation.ElementType.METHOD})
+    public @interface ExportedProperty {
+        String category() default "";
+        boolean deepExport() default false;
+        boolean formatToHexString() default false;
+        FlagToString[] flagMapping() default {};
+        IntToString[] mapping() default {};
+        boolean resolveId() default false;
+    }
+
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    @java.lang.annotation.Target({})
+    public @interface FlagToString {
+        int equals();
+        int mask();
+        String name();
+        boolean outputIf() default true;
+    }
+
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    @java.lang.annotation.Target({})
+    public @interface IntToString {
+        int from();
+        String to();
+    }
+
     public interface CanvasProvider {
         android.graphics.Bitmap createBitmap();
         android.graphics.Canvas getCanvas(android.view.View p0, int p1, int p2);

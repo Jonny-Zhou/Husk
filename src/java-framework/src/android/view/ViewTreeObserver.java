@@ -3,6 +3,53 @@ package android.view;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class ViewTreeObserver {
+    /** Copy-on-write listener list with the platform's access pattern (getArray snapshot). */
+    public static class CopyOnWriteArray<T> {
+        private volatile Object[] mData = new Object[0];
+
+        public void add(T item) {
+            Object[] old = mData;
+            Object[] next = new Object[old.length + 1];
+            System.arraycopy(old, 0, next, 0, old.length);
+            next[old.length] = item;
+            mData = next;
+        }
+
+        public void addAll(CopyOnWriteArray<T> array) {
+            Object[] other = array.mData;
+            Object[] old = mData;
+            Object[] next = new Object[old.length + other.length];
+            System.arraycopy(old, 0, next, 0, old.length);
+            System.arraycopy(other, 0, next, old.length, other.length);
+            mData = next;
+        }
+
+        public void remove(T item) {
+            Object[] old = mData;
+            int idx = -1;
+            for (int i = 0; i < old.length; i++) if (old[i] == item) { idx = i; break; }
+            if (idx < 0) return;
+            Object[] next = new Object[old.length - 1];
+            System.arraycopy(old, 0, next, 0, idx);
+            System.arraycopy(old, idx + 1, next, idx, old.length - idx - 1);
+            mData = next;
+        }
+
+        @SuppressWarnings("unchecked")
+        public T get(int index) { return (T) mData[index]; }
+
+        public int size() { return mData.length; }
+
+        public Object[] getArray() { return mData; }
+
+        public void clear() { mData = new Object[0]; }
+
+        public boolean contains(T item) {
+            for (Object o : mData) if (o == item) return true;
+            return false;
+        }
+    }
+
     public interface OnGlobalLayoutListener { void onGlobalLayout(); }
     public interface OnPreDrawListener { boolean onPreDraw(); }
     public interface OnDrawListener { void onDraw(); }

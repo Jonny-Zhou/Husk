@@ -1,0 +1,48 @@
+package android.icu.util;
+
+import java.util.Locale;
+
+/** Minimal ULocale over java.util.Locale: the calls apps make (language tags, defaults, display names). */
+public final class ULocale {
+    private final Locale locale;
+
+    public ULocale(String languageTag) { locale = Locale.forLanguageTag(languageTag.replace('_', '-')); }
+    public ULocale(String language, String country) { locale = new Locale(language, country); }
+    public ULocale(String language, String country, String variant) { locale = new Locale(language, country, variant); }
+    ULocale(Locale l) { locale = l; }
+
+    public Locale toLocale() { return locale; }
+    public String getLanguage() { return locale.getLanguage(); }
+    public String getCountry() { return locale.getCountry(); }
+    public String getVariant() { return locale.getVariant(); }
+    public String getScript() { return locale.getScript(); }
+    public String getBaseName() { return locale.toLanguageTag(); }
+    public String toLanguageTag() { return locale.toLanguageTag(); }
+    public String getDisplayName() { return locale.getDisplayName(); }
+    public String getDisplayName(ULocale inLocale) { return locale.getDisplayName(inLocale.locale); }
+    public String getDisplayLanguage() { return locale.getDisplayLanguage(); }
+    public String getDisplayLanguage(ULocale inLocale) { return locale.getDisplayLanguage(inLocale.locale); }
+    public String getDisplayCountry() { return locale.getDisplayCountry(); }
+    public String getDisplayCountry(ULocale inLocale) { return locale.getDisplayCountry(inLocale.locale); }
+    public boolean isRightToLeft() { return false; }
+
+    public static ULocale getDefault() { return new ULocale(Locale.getDefault()); }
+    public static ULocale forLanguageTag(String tag) { return new ULocale(Locale.forLanguageTag(tag)); }
+    public static ULocale forLocale(Locale l) { return new ULocale(l); }
+    public static ULocale[] getAvailableLocales() {
+        Locale[] ls = Locale.getAvailableLocales();
+        ULocale[] out = new ULocale[ls.length];
+        for (int i = 0; i < ls.length; i++) out[i] = new ULocale(ls[i]);
+        return out;
+    }
+
+    public static final ULocale ROOT = new ULocale(Locale.ROOT);
+    public static final ULocale ENGLISH = new ULocale(Locale.ENGLISH);
+    public static final ULocale CHINESE = new ULocale(Locale.CHINESE);
+    public static final ULocale SIMPLIFIED_CHINESE = new ULocale(Locale.SIMPLIFIED_CHINESE);
+    public static final ULocale TRADITIONAL_CHINESE = new ULocale(Locale.TRADITIONAL_CHINESE);
+
+    @Override public boolean equals(Object o) { return o instanceof ULocale && locale.equals(((ULocale) o).locale); }
+    @Override public int hashCode() { return locale.hashCode(); }
+    @Override public String toString() { return locale.toString(); }
+}

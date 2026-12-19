@@ -68,5 +68,34 @@ public final class PlaybackState implements android.os.Parcelable {
     }
     public static abstract class CustomAction implements android.os.Parcelable {
         protected CustomAction() {}
+
+        public String getAction() { return null; }
+        public CharSequence getName() { return null; }
+        public int getIcon() { return 0; }
+        public android.os.Bundle getExtras() { return null; }
+
+        public static final class Builder {
+            private final String mAction;
+            private final CharSequence mName;
+            private final int mIcon;
+            private android.os.Bundle mExtras;
+
+            public Builder(String action, CharSequence name, int icon) {
+                mAction = action; mName = name; mIcon = icon;
+            }
+
+            public Builder setExtras(android.os.Bundle extras) { mExtras = extras; return this; }
+
+            public CustomAction build() {
+                return new CustomAction() {
+                    @Override public String getAction() { return mAction; }
+                    @Override public CharSequence getName() { return mName; }
+                    @Override public int getIcon() { return mIcon; }
+                    @Override public android.os.Bundle getExtras() { return mExtras; }
+                    @Override public int describeContents() { return 0; }
+                    @Override public void writeToParcel(android.os.Parcel dest, int flags) {}
+                };
+            }
+        }
     }
 }
