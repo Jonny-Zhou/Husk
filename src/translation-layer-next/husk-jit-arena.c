@@ -84,8 +84,14 @@ bool husk_jit_arena_open(size_t region_bytes, size_t ceiling_bytes, char *err, s
     if (husk_jit_arena_is_open()) return true;
 #if defined(__APPLE__) && !TARGET_OS_OSX
     (void)region_bytes;
-    arena_dual_mapping *(*get)(void) = (arena_dual_mapping *(*)(void))dlsym(RTLD_DEFAULT, "husk_ios_jit_get_mapping");
-    arena_dual_mapping *m = get ? get() : NULL;
+    /* Weak direct reference first (see tl_find_stikdebug_prewarmed): in a
+     * single-binary build the dlsym-only lookup finds nothing. */
+    extern arena_dual_mapping *husk_ios_jit_get_mapping(void) __attribute__((weak));
+    arena_dual_mapping *m = husk_ios_jit_get_mapping ? husk_ios_jit_get_mapping() : NULL;
+    if (!m) {
+        arena_dual_mapping *(*get)(void) = (arena_dual_mapping *(*)(void))dlsym(RTLD_DEFAULT, "husk_ios_jit_get_mapping");
+        m = get ? get() : NULL;
+    }
     if (!m || !m->rw_addr || !m->rx_addr || !m->size) {
         snprintf(err, errlen, "no JIT region: Husk was not given one by StikDebug at launch");
         return false;

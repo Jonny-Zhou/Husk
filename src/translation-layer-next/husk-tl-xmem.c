@@ -190,10 +190,13 @@ static void near_alias(void)
     tl_log_line("xmem: the writable view is %td MiB from the executable one and no address near it is free", d >> 20);
 }
 
+extern tl_dual_mapping *husk_ios_jit_get_mapping(void) __attribute__((weak));
+
 /* The phone: StikDebug's region if a debugger granted one, otherwise one the process makes for itself where the device allows that (before TXM). */
 static bool open_platform(size_t host_bytes, char *err, size_t errlen)
 {
     tl_dual_mapping *m = tl_find_stikdebug_prewarmed();
+    if (!m) tl_log_line("xmem: no prewarmed JIT mapping found (get_mapping weak=%p)", (void *)husk_ios_jit_get_mapping);
     if (m && m->rw_addr && m->rx_addr) {
         g_x.rx = m->rx_addr;
         g_x.rw = m->rw_addr;
@@ -289,7 +292,14 @@ bool tl_xmem_open(size_t host_bytes, char *err, size_t errlen)
 }
 
 static bool (*g_reserve)(size_t);
-static void find_reserve(void) { g_reserve = (bool (*)(size_t))dlsym(RTLD_DEFAULT, "husk_ios_jit_reserve_bottom"); }
+/* Weak direct reference first: dlsym alone cannot see the main
+ * executable's own symbols in a single-binary build (ZC Droid). */
+extern bool husk_ios_jit_reserve_bottom(size_t end) __attribute__((weak));
+static void find_reserve(void)
+{
+    g_reserve = husk_ios_jit_reserve_bottom ? husk_ios_jit_reserve_bottom
+                                            : (bool (*)(size_t))dlsym(RTLD_DEFAULT, "husk_ios_jit_reserve_bottom");
+}
 
 /* Takes the region up to `end` from the bottom, unless QEMU holds that part of it (husk-ios-jit.c). No QEMU, no limit. */
 bool tl_jit_reserve_bottom(size_t end)

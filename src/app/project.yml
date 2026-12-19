@@ -352,6 +352,11 @@ targets:
         # Husk's link line without -lhusk_rppairing (no on-device pairing in the core).
         OTHER_LDFLAGS:
           - "$(inherited)"
+          # The translation layer looks the ios-jit substrate up by name
+          # (dlsym) at runtime; in Husk those symbols are exported from the
+          # QEMU dylib. Single binary here, so export the executable's own
+          # symbols the same way or every such lookup returns NULL.
+          - "-Wl,-export_dynamic"
           - "-lz"
           - "-lresolv"
           - "-lsqlite3"

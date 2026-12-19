@@ -517,8 +517,25 @@ static bool is_valid_dual_mapping(const tl_dual_mapping *m)
     return true;
 }
 
+/* Weak direct references to the ios-jit substrate. In Husk the substrate
+ * lives in the QEMU dylib and exports these by name, so dlsym finds them.
+ * In ZC Droid everything is one binary: a dlsym-only reference lets the
+ * linker dead-strip husk_ios_jit_get_mapping outright and the main
+ * executable's symbols are not in the dynamic symbol table, so dlsym
+ * returned NULL even with a live dual mapping held — the loader then
+ * reported "no executable memory" on a process whose JIT self-test had
+ * just passed. A weak direct reference keeps the symbol alive, binds to
+ * the same binary in ZC Droid and to the QEMU dylib in Husk, and is NULL
+ * where the substrate is genuinely absent. */
+extern tl_dual_mapping *husk_ios_jit_get_mapping(void) __attribute__((weak));
+extern bool husk_ios_jit_prewarm(size_t bytes) __attribute__((weak));
+
 tl_dual_mapping *tl_find_stikdebug_prewarmed(void)
 {
+    if (husk_ios_jit_get_mapping) {
+        tl_dual_mapping *m = husk_ios_jit_get_mapping();
+        if (is_valid_dual_mapping(m)) return m;
+    }
     tl_dual_mapping *(*get_fn)(void) = (tl_dual_mapping *(*)(void))dlsym(RTLD_DEFAULT, "husk_ios_jit_get_mapping");
     if (get_fn) {
         tl_dual_mapping *m = get_fn();
@@ -526,7 +543,8 @@ tl_dual_mapping *tl_find_stikdebug_prewarmed(void)
     }
 
     /* Ensure prewarm has been called in case this attempt ran before QEMU. */
-    bool (*prewarm_fn)(size_t) = (bool (*)(size_t))dlsym(RTLD_DEFAULT, "husk_ios_jit_prewarm");
+    bool (*prewarm_fn)(size_t) = husk_ios_jit_prewarm ? husk_ios_jit_prewarm
+                                 : (bool (*)(size_t))dlsym(RTLD_DEFAULT, "husk_ios_jit_prewarm");
     if (prewarm_fn) {
         prewarm_fn(256 * 1024 * 1024);
     }
