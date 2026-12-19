@@ -311,3 +311,98 @@ targets:
         CODE_SIGN_STYLE: Automatic
         OTHER_LDFLAGS: ["$(inherited)", "-weak_framework", "ActivityKit"]
         TARGETED_DEVICE_FAMILY: "1"
+
+  # ZC Droid: the translation layer alone, as a minimal ZC guest (ZC owns the desktop,
+  # the APK library and the window). No QEMU, no PS4 layer, no StikJIT helper, no
+  # widget, no pairing: ANGLE and MoltenVK are embedded, the Java runtime and system
+  # files are staged from the official Husk IPA by scripts/zcdroid_stage.sh, and the
+  # JIT region is claimed from ZCJIT's debugger attach through Husk's own substrate
+  # (src/ios-jit), which the translation layer looks up by name at runtime.
+  ZCDroid:
+    type: application
+    platform: iOS
+    sources:
+      - path: ZCDroid
+        excludes:
+          - "shim/**"
+      - path: ../translation-layer
+      - path: ../translation-layer-next
+        excludes:
+          - "husk-tl-unity-app.h"
+      - path: ../ios-jit/husk-ios-jit.c
+      - path: ../ios-jit/husk-brk.S
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jonny.zcdroid
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
+        INFOPLIST_FILE: ZCDroid/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Husk/Husk.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: ZCDroid/ZCDroidBridge.h
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/ZCDroid/shim"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Frameworks"
+        # Husk's link line without -lhusk_rppairing (no on-device pairing in the core).
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lz"
+          - "-lresolv"
+          - "-lsqlite3"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "ImageIO"
+          - "-framework"
+          - "WebKit"
+          - "-framework"
+          - "VideoToolbox"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
+          - "CoreVideo"
+          - "-framework"
+          - "Accelerate"
+          - "-framework"
+          - "Security"
+    dependencies:
+      # ANGLE (OpenGL over Metal), staged from the official Husk IPA. Embedded, not
+      # linked: the runtime dlopens it by path at GL start-up, as in Husk.
+      - framework: ../../build/zcdroid-assets/libANGLE-shared.dylib
+        embed: true
+        codeSign: true
+        link: false
+      # MoltenVK (Vulkan over Metal, for Unreal Engine games), staged the same way.
+      - framework: ../../build/zcdroid-assets/MoltenVK.framework
+        embed: true
+        codeSign: true
+        link: false
+    preBuildScripts:
+      - name: Stage ZC Droid assets
+        # java-runtime (with the rebuilt framework dex), android-system and cacert.pem,
+        # staged and slimmed by scripts/zcdroid_stage.sh into build/zcdroid-assets.
+        script: |
+          set -e
+          ASSETS="$SRCROOT/../../build/zcdroid-assets"
+          DEST="$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          if [ ! -f "$ASSETS/java-runtime/husk-framework.dex" ]; then
+            echo "error: build/zcdroid-assets missing. Run ./scripts/zcdroid_stage.sh" >&2
+            exit 1
+          fi
+          mkdir -p "$DEST"
+          rsync -a --delete "$ASSETS/java-runtime/" "$DEST/java-runtime/"
+          rsync -a --delete "$ASSETS/android-system/" "$DEST/android-system/"
+          cp "$ASSETS/cacert.pem" "$DEST/cacert.pem"
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - "$(BUILT_PRODUCTS_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/cacert.pem"

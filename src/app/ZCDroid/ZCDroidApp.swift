@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// ZC Droid: Husk's translation-layer core as a minimal ZC guest. ZC owns the desktop,
+// the APK library and the window; this app owns one Metal surface and the engines.
+//
+// Launch contract (ZC writes, the core reads):
+//   Documents/zcdroid-launch.json
+//     { "package": "com.example.app",
+//       "apkFiles": ["APKs/com.example.app/base.apk", ...],   // relative to Documents
+//       "dataDir": "ZCDroidData/com.example.app" }            // relative to Documents
+//   zcdroid://run?package=com.example.app   (re-reads the JSON above)
+// The JSON is read on appear and on openURL. Paths that are already absolute are
+// used as they are. One process runs one app (the native runtime is a process
+// singleton, as in Husk): a different app needs a fresh core process, which is
+// what a new ZC window gives it.
+import SwiftUI
+import UIKit
+
+/// `csops(2)`: reading CS_DEBUGGED asks "is a debugger attached right now" without
+/// executing anything (Husk's JITBootstrap does the same).
+@_silgen_name("csops")
+private func zcdroid_csops(_ pid: Int32, _ ops: Int32,
+                           _ useraddr: UnsafeMutableRawPointer?, _ usersize: Int) -> Int32
+
+/// Claiming the JIT region from ZCJIT, Husk's way (JITBootstrap.prewarm): install the
+/// brk trap guard first, then — only while a debugger is actually attached, because
+/// husk_ios_jit_prewarm is one-shot — claim the region the translation layer will
+/// carve its executable memory from, and let the debugger go once it is held.
+enum ZCDroidJIT {
+    /// 512 MiB, Husk's size: Minecraft's main library alone is a 354 MiB image.
+    static let jitBytes: UInt = 512 * 1024 * 1024
+    private static var claimed = false
+    private static var pollTimer: Timer?
+    private static var polls = 0
+
+    static var isDebuggerAttached: Bool {
+        var flags: UInt32 = 0
+        return zcdroid_csops(getpid(), 0, &flags, MemoryLayout<UInt32>.size) == 0
+            && flags & 0x1000_0000 != 0   // CS_DEBUGGED
+    }
+
+    static func installTrapGuard() {
+        HuskLog.log("jit", "installing brk trap guard")
+        husk_ios_jit_install_trap_handler()
+        HuskLog.log("jit", "trap guard installed -- an unserviced brk will return 0 instead of killing the process")
+    }
+
+    /// Claim the region if it can be claimed now. Safe to call repeatedly: it does
+    /// nothing once the region is held, and it never spends the one-shot prewarm
+    /// while no debugger is attached (ZCJIT may attach a moment after spawn).
+    static func claimIfNeeded() {
+        if claimed || husk_ios_jit_is_available() { claimed = true; return }
+        if isDebuggerAttached {
+            HuskLog.log("jit", "debugger attached; claiming \(jitBytes / (1024 * 1024)) MiB of JIT memory")
+            if husk_ios_jit_prewarm(jitBytes) {
+                claimed = true
+                HuskLog.log("jit", "JIT region secured")
+                // RX pages stay valid after detach (Husk does this too): a suspended
+                // debugger left attached would stall the process on its next stop event.
+                husk_ios_jit_detach()
+                HuskLog.log("jit", "debugger detached; the region persists")
+                stopPolling()
+            } else if husk_ios_jit_mapjit_works() {
+                claimed = true
+                HuskLog.log("jit", "no trap servicer answered, but MAP_JIT executes here; the runtime will map its own region")
+                stopPolling()
+            } else {
+                HuskLog.log("jit", "JIT prewarm failed: the debugger is attached but is not servicing traps, and MAP_JIT does not execute here")
+            }
+            return
+        }
+        // No debugger. Before TXM (pre-iOS 26) the process can make the region itself
+        // where the device allows it; on TXM devices only ZCJIT's attach can grant it.
+        if !HuskLog.expectsTXM(model: HuskLog.deviceModel) {
+            if husk_ios_jit_prewarm_self(jitBytes) {
+                claimed = true
+                HuskLog.log("jit", "JIT region made by the core itself (no debugger)")
+                stopPolling()
+            }
+        }
+    }
+
+    /// ZCJIT attaches around spawn; poll briefly so a late attach still claims the
+    /// region before an engine asks for executable memory.
+    static func startPolling() {
+        guard pollTimer == nil, !claimed else { return }
+        polls = 0
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+            polls += 1
+            claimIfNeeded()
+            if claimed || polls >= 40 { stopPolling() }   // 20 s is plenty for an attach
+        }
+    }
+
+    private static func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+}
+
+/// The launch JSON ZC writes into the core's Documents.
+struct ZCDroidLaunch: Decodable {
+    var package: String?
+    var apkFiles: [String]?
+    var dataDir: String?
+}
+
+/// One app ready to run: resolved paths, its engine, and which way up it draws.
+struct ZCDroidRunSpec {
+    var package: String
+    var apkPaths: [String]
+    var dataDir: String
+    var engine: TLNativeEngine
+    var portrait: Bool
+}
+
+@MainActor
+final class ZCDroidModel: ObservableObject {
+    enum Phase {
+        case waiting(String)
+        case scanning(String)
+        case running(ZCDroidRunSpec)
+        case failed(String)
+    }
+
+    @Published var phase: Phase = .waiting("等待 ZC 启动安卓应用…")
+    /// The log tail shown with a failure, captured when the failure happened.
+    @Published var failureLog = ""
+    private var scanning = false
+
+    init() {
+        NotificationCenter.default.addObserver(forName: TLUnityUIView.appClosedItself, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.fail("应用已自行退出。关闭窗口后可重新打开。") }
+        }
+    }
+
+    static var documents: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    /// A launch-JSON path: absolute paths stand, relative ones hang off Documents.
+    static func resolve(_ path: String) -> String {
+        path.hasPrefix("/") ? path : documents.appendingPathComponent(path).path
+    }
+
+    func handleOpenURL(_ url: URL) {
+        HuskLog.log("zcdroid", "openURL: \(url.absoluteString)")
+        guard url.scheme == "zcdroid" else { return }
+        let package = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "package" })?.value
+        reload(reason: "openURL package=\(package ?? "-")")
+    }
+
+    /// Read Documents/zcdroid-launch.json, scan its APKs, and start the engine.
+    func reload(reason: String) {
+        HuskLog.log("zcdroid", "reload (\(reason))")
+        ZCDroidJIT.claimIfNeeded()
+        ZCDroidJIT.startPolling()
+
+        if case .running(let spec) = phase {
+            // A running engine owns the process (Husk: "close Husk to start X"). A
+            // re-read for the same app is a no-op; a different app needs a new window.
+            if let launch = readLaunch(), let first = launch.apkFiles?.first,
+               Self.resolve(first) == spec.apkPaths.first {
+                HuskLog.log("zcdroid", "already running \(spec.package); ignoring reload")
+                return
+            }
+            fail("核心进程正在运行另一个应用（\(spec.package)）。请关闭这个窗口，再从 ZC 重新打开。")
+            return
+        }
+        guard !scanning else { return }
+
+        guard let launch = readLaunch() else {
+            phase = .waiting("未找到启动配置（Documents/zcdroid-launch.json）。\n请从 ZC 桌面打开一个安卓应用。")
+            return
+        }
+        let package = launch.package ?? ""
+        guard let apkFiles = launch.apkFiles, !apkFiles.isEmpty else {
+            fail("启动配置里没有 APK 文件（apkFiles 为空）。")
+            return
+        }
+        let apkPaths = apkFiles.map(Self.resolve)
+        for path in apkPaths where !FileManager.default.fileExists(atPath: path) {
+            fail("找不到 APK 文件：\n\(path)\n请确认 ZC 已把应用文件放进核心的 Documents。")
+            return
+        }
+        HuskLog.log("zcdroid", "launch: package=\(package) apks=\(apkPaths) dataDir=\(launch.dataDir ?? "-")")
+
+        scanning = true
+        phase = .scanning("正在识别应用…")
+        let dataDirRel = launch.dataDir
+        Task.detached(priority: .userInitiated) {
+            let json = TranslationLayer.scan(apkPaths)
+            HuskLog.log("zcdroid", "scan report: \(json)")
+            let report = try? JSONDecoder().decode(TLReport.self, from: Data(json.utf8))
+            await MainActor.run {
+                self.scanning = false
+                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel)
+            }
+        }
+    }
+
+    private func readLaunch() -> ZCDroidLaunch? {
+        let url = Self.documents.appendingPathComponent("zcdroid-launch.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        do {
+            return try JSONDecoder().decode(ZCDroidLaunch.self, from: data)
+        } catch {
+            HuskLog.log("zcdroid", "zcdroid-launch.json does not parse: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?) {
+        guard let report else {
+            fail("应用识别失败：扫描结果无法解析。详情见日志。")
+            return
+        }
+        guard report.ok else {
+            fail("应用识别失败：\(report.error ?? report.summary)")
+            return
+        }
+        if let web = report.webKind {
+            fail("这是 \(web.name) 网页应用，ZC Droid 核心暂不支持网页应用。")
+            return
+        }
+        guard let engine = report.nativeEngine else {
+            let abis = report.abis.isEmpty ? "无原生库" : report.abis.joined(separator: "、")
+            fail("ZC Droid 暂不支持这个应用。\n\(report.summary)\n引擎：\(report.engine ?? "未知")，架构：\(abis)。")
+            return
+        }
+        let firstApk = apkPaths[0]
+        let portrait = tlDrawsPortrait(engine: engine, apk: firstApk)
+        let dataDir: String
+        if let dataDirRel, !dataDirRel.isEmpty {
+            dataDir = Self.resolve(dataDirRel)
+        } else {
+            let safe = package.isEmpty ? "app" : package
+            dataDir = Self.documents.appendingPathComponent("ZCDroidData/\(safe)/\(tlDataFolder(engine))", isDirectory: true).path
+        }
+        try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) dataDir=\(dataDir)")
+        ZCDroidJIT.claimIfNeeded()
+        phase = .running(ZCDroidRunSpec(package: package, apkPaths: apkPaths,
+                                        dataDir: dataDir, engine: engine, portrait: portrait))
+    }
+
+    func fail(_ message: String) {
+        HuskLog.log("zcdroid", "FAILED: \(message)")
+        failureLog = Self.logTail()
+        phase = .failed(message)
+    }
+
+    /// The last lines of the core log plus the runtime's own log, for the error screen.
+    static func logTail() -> String {
+        var parts = HuskLog.recentLines(80)
+        if let c = husk_tl_attempt_log() {
+            let text = String(cString: c)
+            free(c)
+            let lines = text.split(separator: "\n").suffix(40).map(String.init)
+            if !lines.isEmpty { parts += ["---- runtime log ----"] + lines }
+        }
+        return parts.joined(separator: "\n")
+    }
+}
+
+final class ZCDroidAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        HuskOrientation.mask
+    }
+}
+
+@main
+struct ZCDroidApp: App {
+    @UIApplicationDelegateAdaptor(ZCDroidAppDelegate.self) private var appDelegate
+    @StateObject private var model = ZCDroidModel()
+
+    init() {
+        // Log first (it redirects stderr), then the trap guard, then claim JIT while
+        // ZCJIT's attach is fresh. Nothing may execute a brk before the guard is in.
+        HuskLog.start()
+        HuskLog.logFootprint("app-launch")
+        ZCDroidJIT.installTrapGuard()
+        ZCDroidJIT.claimIfNeeded()
+        ZCDroidJIT.startPolling()
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ZCDroidRootView(model: model)
+                .onOpenURL { model.handleOpenURL($0) }
+                .onAppear { model.reload(reason: "appear") }
+        }
+    }
+}
+
+struct ZCDroidRootView: View {
+    @ObservedObject var model: ZCDroidModel
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            switch model.phase {
+            case .waiting(let text):
+                messageView(title: "ZC Droid", text: text, busy: false)
+            case .scanning(let text):
+                messageView(title: "ZC Droid", text: text, busy: true)
+            case .running(let spec):
+                ZCDroidRunView(spec: spec, model: model)
+            case .failed(let text):
+                failureView(text: text)
+            }
+        }
+        .statusBarHidden(true)
+    }
+
+    private func messageView(title: String, text: String, busy: Bool) -> some View {
+        VStack(spacing: 16) {
+            Text(title).font(.title2.bold()).foregroundStyle(.white)
+            if busy { ProgressView().tint(.white) }
+            Text(text)
+                .font(.subheadline).foregroundStyle(.white.opacity(0.75))
+                .multilineTextAlignment(.center)
+            Button("重新读取启动配置") { model.reload(reason: "retry") }
+                .buttonStyle(.bordered)
+                .tint(.white)
+        }
+        .padding(24)
+    }
+
+    private func failureView(text: String) -> some View {
+        VStack(spacing: 12) {
+            Text("启动失败").font(.title3.bold()).foregroundStyle(.white)
+            Text(text)
+                .font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                .multilineTextAlignment(.center)
+            ScrollView {
+                Text(model.failureLog.isEmpty ? "（暂无日志）" : model.failureLog)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .frame(maxHeight: 320)
+            Text("完整日志：Documents/zcdroid.log")
+                .font(.caption).foregroundStyle(.white.opacity(0.5))
+            Button("重新读取启动配置") { model.reload(reason: "retry") }
+                .buttonStyle(.bordered)
+                .tint(.white)
+        }
+        .padding(20)
+    }
+}
+
+/// The running app: one full-screen Metal surface in the ZC window (windowed, so no
+/// notch insets), with a status pill while the engine loads and the error screen
+/// if it fails or exits.
+struct ZCDroidRunView: View {
+    let spec: ZCDroidRunSpec
+    @ObservedObject var model: ZCDroidModel
+    @StateObject private var unity = TLUnityModel()
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            TLUnityScreen(apk: spec.apkPaths[0], extraApks: Array(spec.apkPaths.dropFirst()),
+                          dataDir: spec.dataDir, engine: spec.engine, portrait: spec.portrait,
+                          scale: 2, windowed: true)
+                .ignoresSafeArea()
+            if unity.state == Int32(HUSK_UNITY_FAILED) {
+                failureOverlay(title: "应用启动失败",
+                               text: "引擎未能启动。常见原因：JIT 未就绪（ZC 设置里安卓核心的 JIT 未开）、应用用了核心还不支持的功能。详情见下方日志。")
+            } else if unity.state == Int32(HUSK_UNITY_ENDED) {
+                failureOverlay(title: "应用已退出", text: "应用结束了运行。关闭窗口后可重新打开。")
+            } else if unity.state != Int32(HUSK_UNITY_RUNNING) {
+                VStack {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        Text("正在启动 \(spec.package.isEmpty ? "应用" : spec.package)…")
+                            .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.black.opacity(0.65), in: Capsule())
+                    Spacer()
+                }
+                .padding(.top, 14)
+                .allowsHitTesting(false)
+            }
+        }
+        .onAppear {
+            HuskOrientation.set(spec.portrait ? .portrait : .landscape)
+            UIApplication.shared.isIdleTimerDisabled = true
+            unity.start()
+        }
+        .onDisappear {
+            unity.stop()
+            UIApplication.shared.isIdleTimerDisabled = false
+            HuskOrientation.set(HuskOrientation.standard)
+        }
+    }
+
+    private func failureOverlay(title: String, text: String) -> some View {
+        VStack(spacing: 12) {
+            Text(title).font(.title3.bold()).foregroundStyle(.white)
+            Text(text)
+                .font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                .multilineTextAlignment(.center)
+            ScrollView {
+                Text(logText)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .frame(maxHeight: 320)
+            Text("完整日志：Documents/zcdroid.log")
+                .font(.caption).foregroundStyle(.white.opacity(0.5))
+        }
+        .padding(20)
+        .background(Color.black.opacity(0.88).ignoresSafeArea())
+    }
+
+    private var logText: String {
+        let runtime = unity.logText.split(separator: "\n").suffix(40).joined(separator: "\n")
+        let core = HuskLog.recentLines(40).joined(separator: "\n")
+        return runtime.isEmpty ? core : core + "\n---- runtime log ----\n" + runtime
+    }
+}

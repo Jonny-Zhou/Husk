@@ -1,0 +1,114 @@
+# ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.0.ipa as
+# the zcdroid-1.0.0 release. See scripts/zcdroid_stage.sh and
+# scripts/zcdroid_package.sh for the steps and the build report.
+name: ZC Droid core
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/app/ZCDroid/**"
+      - "src/app/project.yml"
+      - "src/java-framework/**"
+      - "src/translation-layer/**"
+      - "src/translation-layer-next/**"
+      - "src/ios-jit/**"
+      - "scripts/zcdroid_stage.sh"
+      - "scripts/zcdroid_package.sh"
+      - ".github/workflows/zcdroid.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zcdroid
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools (xcodegen, icu4c)
+        run: |
+          brew install xcodegen icu4c
+          echo "$(brew --prefix icu4c)/bin" >> "$GITHUB_PATH"
+          xcodegen --version
+          xcodebuild -version
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Stage assets, rebuild dex, slim ICU and fonts
+        run: bash scripts/zcdroid_stage.sh
+
+      - name: Generate Xcode project
+        run: cd src/app && xcodegen generate
+
+      - name: Build ZCDroid (Release)
+        run: |
+          set -o pipefail
+          xcodebuild -project src/app/Husk.xcodeproj -scheme ZCDroid \
+            -sdk iphoneos -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/zcdroid_dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$RUNNER_TEMP/zcdroid_build.log" | tail -n 60 || true
+          if ! grep -q "BUILD SUCCEEDED" "$RUNNER_TEMP/zcdroid_build.log"; then
+            echo "---- errors ----"
+            grep -E "error:" "$RUNNER_TEMP/zcdroid_build.log" | head -n 80 || true
+            exit 1
+          fi
+
+      - name: Package IPA
+        run: bash scripts/zcdroid_package.sh "$RUNNER_TEMP/zcdroid_dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.0.ipa"
+
+      - name: Build report summary
+        run: |
+          {
+            echo "## ZC Droid core 1.0.0 build report"
+            echo '```'
+            cat build/zcdroid-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Release notes
+        run: |
+          python3 - <<'PY'
+          report = open("build/zcdroid-report.txt").read()
+          notes = f"""ZC Droid 安卓转译核心 1.0.0（ZC 客体包，com.jonny.zcdroid）。
+
+          内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
+
+          启动契约：ZC 写入 Documents/zcdroid-launch.json（package / apkFiles / dataDir，路径相对 Documents），再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。
+
+          注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
+
+          构建报告：
+          ```
+          {report}```
+          """
+          open("notes.md", "w").write(notes)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZCDroid-1.0.0
+          path: |
+            ZCDroid-1.0.0.ipa
+            build/zcdroid-report.txt
+
+      - name: Publish GitHub release zcdroid-1.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view zcdroid-1.0.0 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.0 --title "ZC Droid core 1.0.0" --notes-file notes.md
+          fi
+          gh release upload zcdroid-1.0.0 ZCDroid-1.0.0.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.0 --notes-file notes.md
+          gh release view zcdroid-1.0.0 --json url,assets
