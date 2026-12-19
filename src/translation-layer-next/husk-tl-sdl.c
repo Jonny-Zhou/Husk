@@ -719,7 +719,7 @@ static int tl_orientation_class(int v)
     if (v == 1 || v == 7 || v == 9 || v == 12) return 1;   /* portrait, sensorPortrait, reversePortrait, userPortrait */
     if (v == 0 || v == 6 || v == 8 || v == 11) return 0;   /* landscape, sensorLandscape, reverseLandscape, userLandscape */
     if (v == 4 || v == 10 || v == 13 || v == 2) return 2;   /* sensor, fullSensor, fullUser, user: rotates with the device */
-    return -1;                                              /* unspecified, behind, nosensor, locked: fixed at launch */
+    return -1;                                              /* unspecified, behind, nosensor, locked: declared nothing, follows the window */
 }
 
 int tl_manifest_orientation(const char *apk)

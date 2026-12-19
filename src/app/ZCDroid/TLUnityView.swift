@@ -97,19 +97,23 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// and system appearance). Read at launch; appearance also follows trait flips.
     var localeTag: String?
     var appearanceOverride: String?
-    /// The app's orientation class (1.0.14, one rule): an app keeps the
+    /// The app's orientation class (1.0.15, one rule): an app keeps the
     /// orientation it supports. Portrait-only apps are never forced
-    /// landscape, landscape-only apps are never forced portrait; only
+    /// landscape, landscape-only apps are never forced portrait;
     /// sensor-class apps rotate with the device. Apps that declared
-    /// nothing (unspecified and friends) stay fixed at their launch
-    /// orientation. The host owns the scene's orientation; when the
-    /// window's shape disagrees with the class, the surface is presented
+    /// nothing (unspecified and friends) follow the window's shape, as
+    /// on Android: the system decides, the surface resizes to the
+    /// window and the app re-lays out (MarcoTV's home is full-width
+    /// landscape in a landscape window, portrait in a portrait one).
+    /// The host owns the scene's orientation; when the window's shape
+    /// disagrees with a declared class, the surface is presented
     /// upright in the window (letterboxed or stretch-filled), never
     /// turned sideways and never resized into the wrong shape.
     private enum OrientationClass: Equatable {
         case portraitOnly
         case landscapeOnly
         case sensor
+        case followWindow
         case fixed(landscape: Bool)
     }
     private var orientationClass: OrientationClass
@@ -508,14 +512,14 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     /// The manifest's orientation class (husk_apk_orientation: 1 portrait-only,
     /// 0 landscape-only, 2 sensor, -1 declared nothing). A declared-nothing
-    /// app is fixed at its launch orientation: the launch hint stands in
-    /// until the first layout captures the interface orientation.
+    /// app follows the window's shape (Android's unspecified: the system
+    /// decides and the app re-lays out on the configuration change).
     private static func manifestClass(_ apk: String, portrait: Bool) -> OrientationClass {
         switch husk_apk_orientation(apk) {
         case 1: return .portraitOnly
         case 0: return .landscapeOnly
         case 2: return .sensor
-        default: return .fixed(landscape: !portrait)
+        default: return .followWindow
         }
     }
 
@@ -532,12 +536,15 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     /// Whether the surface must be landscape-shaped right now, per class.
     /// Sensor apps take the interface's shape (the device's, as Android
-    /// shows them); every other class is constant.
+    /// shows them); declared-nothing apps take the window's shape, so
+    /// the surface always matches the window and the app re-lays out;
+    /// declared classes are constant.
     private func demandedLandscape(windowLandscape: Bool) -> Bool {
         switch orientationClass {
         case .portraitOnly: return false
         case .landscapeOnly: return true
         case .fixed(let landscape): return landscape
+        case .followWindow: return windowLandscape
         case .sensor:
             if let iface = window?.windowScene?.interfaceOrientation, iface != .unknown {
                 return iface.isLandscape
@@ -580,15 +587,15 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// One rotation authority: the scene mask mirrors the app's class.
     /// Portrait-only, landscape-only and fixed apps pin the scene (the host
     /// turns the window when it can; the upright presentation covers the
-    /// cases it cannot). Sensor apps leave the mask standard so the window
-    /// rotates with the phone and the surface resizes with a real
-    /// configuration change, as on Android.
+    /// cases it cannot). Sensor and declared-nothing apps leave the mask
+    /// standard so the window rotates with the phone and the surface
+    /// resizes with a real configuration change, as on Android.
     private func applyOrientationMask() {
         switch orientationClass {
         case .portraitOnly: HuskOrientation.set(.portrait)
         case .landscapeOnly: HuskOrientation.set(.landscape)
         case .fixed(let landscape): HuskOrientation.set(landscape ? .landscape : .portrait)
-        case .sensor: HuskOrientation.followHost()
+        case .sensor, .followWindow: HuskOrientation.followHost()
         }
     }
 
@@ -599,18 +606,19 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// while the device is flat or face down.
     /// The presentation for the current bounds: surface size in pixels, the
     /// window-space rect it occupies, and how the layer turns it.
-    /// 1.0.14, one rule: the app's class decides the surface shape, the
-    /// window never does. The surface keeps one pixel pair (short x long)
-    /// in both window shapes, so turning the phone never resizes the
-    /// engine for a non-sensor app. When the window's shape disagrees:
-    /// a portrait surface is letterboxed upright — aspect-fit, fills the
-    /// height, side bars, NEVER stretched; a landscape surface in a
-    /// portrait window stretch-fills the whole window (the fallback for
-    /// a window that cannot turn; the user normally rotates the device
-    /// and gets the true landscape surface). Sensor apps take the
-    /// interface's shape and resize with a real configuration change
-    /// when the interface turns, as on Android. The surface is never
-    /// turned sideways.
+    /// 1.0.15, one rule: a declared class decides the surface shape; the
+    /// window never overrides it. A declared surface keeps one pixel
+    /// pair (short x long) in both window shapes, so turning the phone
+    /// never resizes the engine for a declared app. When the window's
+    /// shape disagrees: a portrait surface is letterboxed upright —
+    /// aspect-fit, fills the height, side bars, NEVER stretched; a
+    /// landscape surface in a portrait window stretch-fills the whole
+    /// window (the fallback for a window that cannot turn; the user
+    /// normally rotates the device and gets the true landscape
+    /// surface). Sensor apps take the interface's shape and
+    /// declared-nothing apps take the window's shape; both resize with
+    /// a real configuration change and the app re-lays out, as on
+    /// Android. The surface is never turned sideways.
     private func presentation() -> (w: Int, h: Int, mode: PresentationMode, rect: CGRect) {
         let bw = Int((bounds.width * contentScaleFactor).rounded())
         let bh = Int((bounds.height * contentScaleFactor).rounded())

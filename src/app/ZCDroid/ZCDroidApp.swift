@@ -610,22 +610,20 @@ struct ZCDroidRunView: View {
             }
         }
         .onAppear {
-            // The scene mask mirrors the app's orientation class (1.0.14):
-            // portrait-only, landscape-only and fixed-at-launch apps pin
-            // the scene to their orientation; sensor apps leave the mask
-            // standard so the window rotates with the phone and the
-            // surface resizes with a real configuration change, as on
-            // Android. TLUnityView re-applies this on window attach and
-            // on every runtime setRequestedOrientation.
+            // The scene mask mirrors the app's orientation class (1.0.15):
+            // portrait-only and landscape-only apps pin the scene to
+            // their orientation; sensor apps and apps that declared
+            // nothing leave the mask standard so the window rotates
+            // with the phone and the surface resizes with a real
+            // configuration change, as on Android. TLUnityView
+            // re-applies this on window attach and on every runtime
+            // setRequestedOrientation.
             let manifestClass = husk_apk_orientation(spec.apkPaths[0])
             if !spec.portrait || manifestClass == 0 {
                 HuskOrientation.set(.landscape)
-            } else if manifestClass == 2 {
+            } else if manifestClass == 2 || manifestClass == -1 {
                 HuskOrientation.followHost()
             } else {
-                // Portrait-only, or declared nothing (fixed at launch:
-                // the phone is held portrait here in practice; the view
-                // captures the true launch orientation at first layout).
                 HuskOrientation.set(.portrait)
             }
             HuskLog.log("zcdroid", "orientation: manifestClass=\(manifestClass) portrait=\(spec.portrait)")
