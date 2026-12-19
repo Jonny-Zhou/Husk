@@ -49,6 +49,10 @@ enum HuskOrientation {
     /// the surface presentation compensates any shape mismatch.
     @MainActor static func followHost() {
         mask = standard
+        guard #available(iOS 16, *) else {
+            UIViewController.attemptRotationToDeviceOrientation()
+            return
+        }
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             var vc = scene.keyWindow?.rootViewController
             while let v = vc { v.setNeedsUpdateOfSupportedInterfaceOrientations(); vc = v.presentedViewController }

@@ -94,6 +94,18 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private let stats = UILabel()
     private var statsTimer: Timer?
 
+    /// Foreground-recovery bookkeeping (1.0.9): an APK left in the background
+    /// for a while sometimes came back frozen. On return the core re-claims
+    /// JIT, resumes the engine, forces a surface re-tell, and then watches
+    /// the frame counter: a healthy app draws again within seconds (resume
+    /// schedules a traversal), so no advance at all means the surface or the
+    /// pause state is stale and a pause/resume cycle is attempted.
+    private var backgroundedAt: Date?
+    private var framesAtForeground: UInt = 0
+    private var lastFramesSample: UInt = 0
+    private var foregroundChecks: [DispatchWorkItem] = []
+    private var recoveryAttempts = 0
+
     /// Called when three fingers tap at once: the way back to the interface while it is hidden.
     var onThreeFingerTap: (() -> Void)?
 
@@ -186,11 +198,96 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // timer re-checks too, so a host theme override on this view cannot
         // hide a system flip.
         // The GPU is not the app's while it is in the background: stop drawing, and carry on when it returns.
+        // Coming back is more than unpausing: after a long background the JIT
+        // mapping may need re-claiming (a restarted process), the pause flag
+        // may have been set while this view had no window, and the surface
+        // may be stale. foregroundRecovery handles all three and then
+        // verifies frames actually advance again.
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
             husk_unity_set_paused(true)
         }
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.backgroundedAt = Date()
+            self.cancelForegroundChecks()
+            husk_unity_set_paused(true)
+            HuskLog.log("surface", "entered background; engine paused (frames=\(husk_unity_frames()) state=\(husk_unity_state()) jitHeld=\(husk_ios_jit_mapping_held()))")
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            let away = self.backgroundedAt.map { String(format: "%.0fs", Date().timeIntervalSince($0)) } ?? "unknown"
+            HuskLog.log("surface", "returning to foreground after \(away) in background (frames=\(husk_unity_frames()) state=\(husk_unity_state()) jitHeld=\(husk_ios_jit_mapping_held()))")
+            ZCDroidJIT.claimIfNeeded()
+            ZCDroidJIT.startPolling()
+        }
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            if self?.window != nil { husk_unity_set_paused(false) }
+            guard let self, self.window != nil else { return }
+            if self.launched { self.foregroundRecovery(reason: "didBecomeActive") }
+            else { husk_unity_set_paused(false) }
+        }
+    }
+
+    /// Resume after a background spell: re-claim JIT, unpause, force the
+    /// surface size and insets to be told again (Java answers with
+    /// onSurfaceChanged and a fresh traversal; Flutter with a metrics
+    /// change), then verify frames advance.
+    private func foregroundRecovery(reason: String) {
+        ZCDroidJIT.claimIfNeeded()
+        ZCDroidJIT.startPolling()
+        husk_unity_set_paused(false)
+        framesAtForeground = husk_unity_frames()
+        recoveryAttempts = 0
+        forceSurfaceRefresh()
+        HuskLog.log("surface", "foreground recovery (\(reason)): unpaused, surface re-told (frames=\(framesAtForeground) state=\(husk_unity_state()) jitHeld=\(husk_ios_jit_mapping_held()))")
+        scheduleForegroundChecks()
+    }
+
+    private func forceSurfaceRefresh() {
+        toldSurface = nil
+        setNeedsLayout()
+        layoutIfNeeded()
+        applyInsets(force: true)
+    }
+
+    private func cancelForegroundChecks() {
+        foregroundChecks.forEach { $0.cancel() }
+        foregroundChecks = []
+    }
+
+    private func scheduleForegroundChecks() {
+        cancelForegroundChecks()
+        for delay in [2.5, 6.0, 12.0] {
+            let item = DispatchWorkItem { [weak self] in self?.foregroundCheck(final: delay >= 12.0) }
+            foregroundChecks.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    private func foregroundCheck(final: Bool) {
+        guard launched, window != nil, UIApplication.shared.applicationState == .active else { return }
+        let frames = husk_unity_frames()
+        if frames > framesAtForeground {
+            HuskLog.log("surface", "frames advancing after foreground (\(framesAtForeground) -> \(frames)); recovery complete")
+            cancelForegroundChecks()
+            return
+        }
+        guard husk_unity_state() == Int32(HUSK_UNITY_RUNNING) else {
+            HuskLog.log("surface", "no frames after foreground but engine state=\(husk_unity_state()); leaving to the exit path")
+            cancelForegroundChecks()
+            return
+        }
+        if final {
+            HuskLog.log("surface", "foreground stall unrecovered after \(recoveryAttempts) attempt(s) (frames=\(frames) jitHeld=\(husk_ios_jit_mapping_held())); closing and reopening the window relaunches the same APK")
+            return
+        }
+        recoveryAttempts += 1
+        HuskLog.log("surface", "no frames since foreground (frames=\(frames)); recovery attempt \(recoveryAttempts): JIT re-claim + pause/resume cycle + surface re-tell")
+        ZCDroidJIT.claimIfNeeded()
+        husk_unity_set_paused(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.window != nil, UIApplication.shared.applicationState == .active else { return }
+            husk_unity_set_paused(false)
+            self.forceSurfaceRefresh()
         }
     }
 
@@ -316,7 +413,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         husk_flutter_set_keyboard_inset(Int32((covered * contentScaleFactor).rounded()))
     }
 
-    deinit { statsTimer?.invalidate(); NotificationCenter.default.removeObserver(self) }
+    deinit { statsTimer?.invalidate(); foregroundChecks.forEach { $0.cancel() }; NotificationCenter.default.removeObserver(self) }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
@@ -325,6 +422,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     private func updateStats() {
         applyAppearance()
+        lastFramesSample = husk_unity_frames()
         var p = husk_unity_perf()
         husk_unity_perf_snapshot(&p)
         let text = p.fps > 0
@@ -486,7 +584,16 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         if window != nil {
             husk_unity_set_paused(false)
             statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.updateStats() }
+            // A window return after a background spell (minimized in ZC, or
+            // didBecomeActive fired before the window was reattached) gets
+            // the same recovery as an app-level foreground.
+            if launched, backgroundedAt != nil {
+                backgroundedAt = nil
+                foregroundRecovery(reason: "window-return")
+            }
         } else {
+            backgroundedAt = Date()
+            cancelForegroundChecks()
             husk_unity_set_paused(true)
             if isFirstResponder { resignFirstResponder() }
         }
