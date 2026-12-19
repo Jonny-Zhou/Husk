@@ -186,7 +186,7 @@ final class ZCDroidModel: ObservableObject {
             // share this process, so exit cleanly — ZC's next open spawns a
             // fresh core process that reads the new launch.json. (The old
             // behavior parked the user on a dead-end error screen.)
-            if let launch = readLaunch(), let first = launch.apkFiles?.first,
+            if case .ok(let launch) = readLaunch(), let first = launch.apkFiles?.first,
                Self.resolve(first) == spec.apkPaths.first {
                 HuskLog.log("zcdroid", "already running \(spec.package); ignoring reload")
                 return
