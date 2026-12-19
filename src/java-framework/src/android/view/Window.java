@@ -216,9 +216,10 @@ public class Window {
         int key = mStatusBarColor * 31 + mNavigationBarColor;
         key = key * 31 + (lightStatus ? 1 : 0); key = key * 31 + (lightNav ? 1 : 0);
         key = key * 31 + (statusVisible ? 1 : 0); key = key * 31 + (navVisible ? 1 : 0);
+        key = key * 31 + (mStatusBarColorSet ? 1 : 0); key = key * 31 + (mNavigationBarColorSet ? 1 : 0);
         if (key == mBarColorsKey) return;
         mBarColorsKey = key;
-        husk.Native.reportBarColors(mStatusBarColor, mNavigationBarColor, lightStatus, lightNav, statusVisible, navVisible);
+        husk.Native.reportBarColors(mStatusBarColor, mNavigationBarColor, lightStatus, lightNav, statusVisible, navVisible, mStatusBarColorSet, mNavigationBarColorSet);
     }
     private int mBarColorsKey = Integer.MIN_VALUE;
     public WindowInsetsController getInsetsController() { View d = getDecorView(); WindowInsetsController c = d.getWindowInsetsController(); return c != null ? c : husk.DecorView.fallbackInsetsController(); }

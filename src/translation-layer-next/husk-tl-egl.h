@@ -36,6 +36,20 @@ void *tl_egl_resolve(const char *name);
 
 unsigned long tl_egl_frames_presented(void);
 
+/*
+ * Bar-color sampling for the host's immersive bars (ZC Droid 1.0.18): at most
+ * twice a second, the swap of the real window surface reads back two thin
+ * strips of the frame it is about to present -- the first rows of app content
+ * below the top (status-bar) inset and the last rows above the bottom
+ * (navigation-bar) inset -- and averages each into an ARGB color. The host
+ * tints its bars with the app's declared bar colors when it set any, and with
+ * these sampled edge colors otherwise. Insets are surface pixels, told by the
+ * host whenever they change; the sample getter returns 0 until a frame has
+ * been sampled, and its sequence number advances on every new sample.
+ */
+void tl_egl_set_bar_sample_insets(int top_px, int bottom_px);
+int tl_egl_bar_sample(unsigned *top_argb, unsigned *bottom_argb, unsigned long *seq);
+
 #ifdef __cplusplus
 }
 #endif

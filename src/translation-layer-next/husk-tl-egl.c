@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-ld.h"
@@ -303,6 +304,71 @@ static const uint8_t *read_back(EGLDisplay d, EGLSurface s, EGLint *pw, EGLint *
     *pw = w; *ph = h;
     return buf;
 }
+/* Bar-color sampling (see husk-tl-egl.h): the frame's edge strips, averaged at swap time. */
+static atomic_int g_bar_top_inset, g_bar_bottom_inset;
+static atomic_uint g_bar_sample_top, g_bar_sample_bottom;
+static atomic_ulong g_bar_sample_seq;
+static atomic_int g_bar_sample_valid;
+void tl_egl_set_bar_sample_insets(int top_px, int bottom_px)
+{
+    atomic_store(&g_bar_top_inset, top_px > 0 ? top_px : 0);
+    atomic_store(&g_bar_bottom_inset, bottom_px > 0 ? bottom_px : 0);
+}
+int tl_egl_bar_sample(unsigned *top_argb, unsigned *bottom_argb, unsigned long *seq)
+{
+    if (!atomic_load(&g_bar_sample_valid)) return 0;
+    if (top_argb) *top_argb = atomic_load(&g_bar_sample_top);
+    if (bottom_argb) *bottom_argb = atomic_load(&g_bar_sample_bottom);
+    if (seq) *seq = atomic_load(&g_bar_sample_seq);
+    return 1;
+}
+static unsigned bar_strip_average(EGLint w, EGLint y0, EGLint rows, uint8_t *buf)
+{
+    a_glReadPixels(0, y0, w, rows, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, buf);
+    unsigned long r = 0, g = 0, b = 0, n = 0;
+    int step = w / 256 > 0 ? w / 256 : 1;
+    for (EGLint y = 0; y < rows; y++)
+        for (EGLint x = 0; x < w; x += step) {
+            const uint8_t *px = buf + ((size_t)y * w + x) * 4;
+            r += px[0]; g += px[1]; b += px[2]; n++;
+        }
+    if (!n) return 0xFF000000u;
+    return 0xFF000000u | (unsigned)(r / n) << 16 | (unsigned)(g / n) << 8 | (unsigned)(b / n);
+}
+static void bar_sample_maybe(EGLDisplay d, EGLSurface s)
+{
+    static struct timespec last;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double dt = (double)(now.tv_sec - last.tv_sec) + (double)(now.tv_nsec - last.tv_nsec) / 1e9;
+    if (last.tv_sec && dt < 0.5) return;
+    last = now;
+    EGLint w = 0, h = 0;
+    a_eglQuerySurface(d, s, EGL_WIDTH, &w); a_eglQuerySurface(d, s, EGL_HEIGHT, &h);
+    const EGLint rows = 8;
+    if (w <= 0 || h < rows * 4 || !a_glReadPixels) return;
+    EGLint top = atomic_load(&g_bar_top_inset), bottom = atomic_load(&g_bar_bottom_inset);
+    if (top < 0) top = 0; if (top > h - rows) top = h - rows;
+    if (bottom < 0) bottom = 0; if (bottom > h - rows) bottom = h - rows;
+    static __thread uint8_t *buf; static __thread size_t cap;
+    size_t need = (size_t)w * rows * 4;
+    if (need > cap) { free(buf); buf = malloc(need); cap = buf ? need : 0; }
+    if (!buf) return;
+    int old_fb = 0, old_pack = 0;
+    a_glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &old_fb);
+    a_glGetIntegerv(0x0D05 /* GL_PACK_ALIGNMENT */, &old_pack);
+    a_glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
+    a_glPixelStorei(0x0D05, 1);
+    /* GL rows count from the bottom: the content's first rows sit just under the top inset. */
+    unsigned top_argb = bar_strip_average(w, h - top - rows, rows, buf);
+    unsigned bottom_argb = bar_strip_average(w, bottom, rows, buf);
+    a_glPixelStorei(0x0D05, old_pack);
+    a_glBindFramebuffer(0x8CA8, (unsigned)old_fb);
+    atomic_store(&g_bar_sample_top, top_argb);
+    atomic_store(&g_bar_sample_bottom, bottom_argb);
+    atomic_fetch_add(&g_bar_sample_seq, 1);
+    atomic_store(&g_bar_sample_valid, 1);
+}
 static EGLSurface w_eglCreateWindowSurface(EGLDisplay d, EGLConfig cfg, void *win, const EGLint *at)
 {
     cfg = cfg_real(cfg);
@@ -450,6 +516,7 @@ static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
         fprintf(stderr, "egl: calls so far, by function: %s\n", hist);
     }
     if (E.frame_dir[0] && (n % (unsigned long)E.frame_every == 0 || n <= 3)) save_frame(d, s, n);
+    bar_sample_maybe(d, s);
     return E.frame_dir[0] ? EGL_TRUE : a_eglSwapBuffers(d, s);
 }
 

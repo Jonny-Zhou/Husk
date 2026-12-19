@@ -37,7 +37,7 @@ public final class Native {
     public static native void setClipboard(String text);
     public static native String getClipboard();
     public static native void share(String text);
-    public static native void reportBarColors(int statusBarColor, int navigationBarColor, boolean lightStatusBars, boolean lightNavigationBars, boolean statusBarVisible, boolean navigationBarVisible);
+    public static native void reportBarColors(int statusBarColor, int navigationBarColor, boolean lightStatusBars, boolean lightNavigationBars, boolean statusBarVisible, boolean navigationBarVisible, boolean statusBarColorSet, boolean navigationBarColorSet);
     public static native void pickDocuments(String mimeTypes, boolean multiple);   // the answer arrives through pollText ("f<path>", "F")
     public static native void setOrientation(int androidOrientation);
     public static native int[] insets();

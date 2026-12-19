@@ -61,7 +61,7 @@ static struct {
     void (*share)(const char *utf8);
     void (*orientation)(int android_orientation);
     void (*pick_documents)(const char *mime_types, int multiple);
-    void (*bar_colors)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible);
+    void (*bar_colors)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible, int status_set, int nav_set);
 } g_java_host;
 
 static unsigned long engine_frames(void);
@@ -558,10 +558,13 @@ void husk_java_set_host(void (*keyboard)(int show, int input_type, int ime_optio
     g_java_host.keyboard = keyboard; g_java_host.set_clipboard = set_clipboard; g_java_host.get_clipboard = get_clipboard;
     g_java_host.share = share; g_java_host.orientation = orientation;
 }
+void tl_egl_set_bar_sample_insets(int top_px, int bottom_px);
+int tl_egl_bar_sample(unsigned *top_argb, unsigned *bottom_argb, unsigned long *seq);
 static bool java_running(void) { return atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_JAVA; }
 void husk_java_set_insets(int left, int top, int right, int bottom, int keyboard)
 {
     g_java_insets[0] = left; g_java_insets[1] = top; g_java_insets[2] = right; g_java_insets[3] = bottom;
+    tl_egl_set_bar_sample_insets(top, bottom);
     if (java_running()) tl_javaapp_set_insets(left, top, right, bottom, keyboard);
 }
 void husk_java_set_night_mode(int night)
@@ -576,7 +579,15 @@ void husk_java_insert_text(const char *utf8) { if (java_running()) tl_javaapp_te
 void husk_java_delete_backward(void) { if (java_running()) tl_javaapp_text_delete(); }
 void husk_java_text_action(void) { if (java_running()) tl_javaapp_text_action(); }
 void husk_java_set_document_picker(void (*pick)(const char *mime_types, int multiple)) { g_java_host.pick_documents = pick; }
-void husk_java_set_bar_colors(void (*cb)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible)) { g_java_host.bar_colors = cb; }
+void husk_java_set_bar_colors(void (*cb)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible, int status_set, int nav_set)) { g_java_host.bar_colors = cb; }
+int husk_bar_sample(int *top_argb, int *bottom_argb, unsigned long *seq)
+{
+    unsigned t = 0, b = 0;
+    int ok = tl_egl_bar_sample(&t, &b, seq);
+    if (top_argb) *top_argb = (int)t;
+    if (bottom_argb) *bottom_argb = (int)b;
+    return ok;
+}
 void husk_java_documents_picked(const char *const *paths, int n) { if (java_running()) tl_javaapp_documents_picked(paths, n); }
 void husk_java_keyboard_closed(void) { if (java_running()) tl_javaapp_keyboard_closed(); }
 void husk_java_back(void) { if (atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_JAVA) tl_javaapp_back(); }

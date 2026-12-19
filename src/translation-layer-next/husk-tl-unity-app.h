@@ -95,8 +95,13 @@ void husk_java_keyboard_closed(void);
    picked; the host shows its document picker and answers with the paths of copies it made in the app's folder (n = 0: cancelled). */
 void husk_java_set_document_picker(void (*pick)(const char *mime_types, int multiple));
 /* The app's system-bar colors (window attributes: statusBarColor / navigationBarColor as ARGB ints, light-icon flags,
-   bar visibility), reported whenever the app changes them so the host can tint its own bars immersively. */
-void husk_java_set_bar_colors(void (*cb)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible));
+   bar visibility, and whether the app explicitly set each color), reported whenever the app changes them so the host
+   can tint its own bars immersively. */
+void husk_java_set_bar_colors(void (*cb)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible, int status_set, int nav_set));
+/* The rendered frame's edge colors (ARGB, opaque), sampled from the surface at swap time: the content's first rows
+   below the top inset and its last rows above the bottom inset, for bars the app set no color for. Returns 0 until
+   a frame has been sampled; seq advances on every new sample (at most twice a second). */
+int husk_bar_sample(int *top_argb, int *bottom_argb, unsigned long *seq);
 void husk_java_documents_picked(const char *const *paths, int n);
 void husk_java_key(int android_keycode, int down);
 /* A Java app's WebViews are WKWebViews in a container the host puts right under the app's screen view, the same size, at the screen's

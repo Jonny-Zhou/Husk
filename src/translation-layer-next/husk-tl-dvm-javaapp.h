@@ -34,7 +34,7 @@ typedef struct tl_javaapp_config {
     /* the system's file picker: MIME types comma-separated, as the intent gives them (any type, images, "application/pdf"); the host shows its document
        picker, copies what was picked into the app's folder and answers with tl_javaapp_documents_picked */
     void (*pick_documents)(const char *mime_types, int multiple);
-    void (*bar_colors)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible);
+    void (*bar_colors)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible, int status_set, int nav_set);
     int insets[4];                   /* left, top, right, bottom: the screen's notch and home indicator, in pixels */
     bool night_mode;                 /* the phone is in dark mode: the app's configuration says UI_MODE_NIGHT_YES */
     int ui_mode_type;                /* Configuration UI_MODE_TYPE_*: 1 normal, 4 television (a leanback app) */

@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.17.ipa as
-# the zcdroid-1.0.17 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.18.ipa as
+# the zcdroid-1.0.18 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.17.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.18.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.17 build report"
+            echo "## ZC Droid core 1.0.18 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,13 +101,13 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""ZC Droid 安卓转译核心 1.0.17（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""ZC Droid 安卓转译核心 1.0.18（ZC 客体包，com.jonny.zcdroid）。
 
           内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
 
           启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
 
-          本版修复：横屏画面偏移（MarcoTV 横屏上半黑屏、内容沉底）——Metal 图层改为子图层且尺寸恒为画面形状，帧缓冲与 EGL 表面尺寸全模式一致，横屏内容从顶部铺满窗口；信箱模式不再改动窗口尺寸。热门应用基准轮（微信/QQ/支付宝/抖音/微博/淘宝/京东/拼多多 + OneApp）：逐包静态差集补齐共享框架缺口——ICU 日期/数字格式补全（DateTimePatternGenerator、HourCycle、MeasureUnit、Gregorian/BuddhistCalendar、骨架格式化）、RenderNode 隐藏方法、SSLSockets 签名修正、NinePatchDrawable/Typeface.Builder/DisplayCutout 构造、Gnss 回调抽象方法、Os.getxattr/inet_pton/mmap/poll、隐藏 API 反射面占位（IActivityManager、PackageParser、servertransaction、WebViewProvider 等）、HwTelephonyManager、BatteryStats、SIP 占位、注解占位。微信 8.0.81 arm64 类覆盖缺口为 0。沉浸栏：应用的状态栏/导航栏颜色与可见性上报宿主（bar-colors.json），宿主栏随应用配色。顶部安全区与宿主对齐：上报的顶部内边距按安卓状态栏高度（24dp），应用内容不再被灵动岛安全区压低。崩溃诊断增强：上次运行的 panic/fatal 原因行在开机日志中单独列出。含此前全部修复：没声明方向的应用跟随窗口形状、转屏原生窗口同步缩放、崩溃上报库无操作、权限假授权、中文语言、跟随系统外观、圆角裁切、安全区上报、后台恢复、安卓导航栏返回入口。
+          本版修复：顶部安全区与灵动岛对齐——上报给应用的顶部内边距不再封顶 24pt，宿主（ZC .36）送来的设备安全区原样上报（iPhone 15 Pro Max 为 59pt），应用标题不再与灵动岛重叠；宿主内边距更小时保留 24pt 下限。沉浸栏取色补全：bar-colors.json 新增 statusBarColorSet/navigationBarColorSet（应用是否显式设置栏颜色）与 sampledTopColor/sampledBottomColor（核心从渲染帧上下边缘采样，至多每秒两次、变化明显才重写），宿主显式颜色优先、未设置时用采样色。含 1.0.17 全部内容：横屏画面偏移修复（Metal 图层改为子图层且尺寸恒为画面形状，帧缓冲与 EGL 表面尺寸全模式一致）；信箱模式不再改动窗口尺寸。热门应用基准轮（微信/QQ/支付宝/抖音/微博/淘宝/京东/拼多多 + OneApp）：逐包静态差集补齐共享框架缺口——ICU 日期/数字格式补全（DateTimePatternGenerator、HourCycle、MeasureUnit、Gregorian/BuddhistCalendar、骨架格式化）、RenderNode 隐藏方法、SSLSockets 签名修正、NinePatchDrawable/Typeface.Builder/DisplayCutout 构造、Gnss 回调抽象方法、Os.getxattr/inet_pton/mmap/poll、隐藏 API 反射面占位（IActivityManager、PackageParser、servertransaction、WebViewProvider 等）、HwTelephonyManager、BatteryStats、SIP 占位、注解占位。微信 8.0.81 arm64 类覆盖缺口为 0。沉浸栏：应用的状态栏/导航栏颜色与可见性上报宿主（bar-colors.json），宿主栏随应用配色。崩溃诊断增强：上次运行的 panic/fatal 原因行在开机日志中单独列出。含此前全部修复：没声明方向的应用跟随窗口形状、转屏原生窗口同步缩放、崩溃上报库无操作、权限假授权、中文语言、跟随系统外观、圆角裁切、安全区上报、后台恢复、安卓导航栏返回入口。
 
           注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
@@ -120,18 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.17
+          name: ZCDroid-1.0.18
           path: |
-            ZCDroid-1.0.17.ipa
+            ZCDroid-1.0.18.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.17
+      - name: Publish GitHub release zcdroid-1.0.18
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.17 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.17 --title "ZC Droid core 1.0.17" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.18 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.18 --title "ZC Droid core 1.0.18" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.17 ZCDroid-1.0.17.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.17 --notes-file notes.md
-          gh release view zcdroid-1.0.17 --json url,assets
+          gh release upload zcdroid-1.0.18 ZCDroid-1.0.18.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.18 --notes-file notes.md
+          gh release view zcdroid-1.0.18 --json url,assets

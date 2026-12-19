@@ -31,7 +31,7 @@ done
 BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")"
 [ "$BID" = "com.jonny.zcdroid" ] || { echo "  WRONG    bundle id $BID" >&2; rc=1; }
 VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")"
-[ "$VER" = "1.0.17" ] || { echo "  WRONG    version $VER" >&2; rc=1; }
+[ "$VER" = "1.0.18" ] || { echo "  WRONG    version $VER" >&2; rc=1; }
 EXE="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")"
 [ -f "$APP/$EXE" ] || { echo "  MISSING  executable $EXE" >&2; rc=1; }
 for f in "Frameworks/libANGLE-shared.dylib" "Frameworks/MoltenVK.framework/MoltenVK" \
@@ -75,7 +75,7 @@ for rel in paths:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     files.append({"path": rel, "sha256": h.hexdigest(), "size": os.path.getsize(p)})
-manifest = {"version": "1.0.17", "files": files}
+manifest = {"version": "1.0.18", "files": files}
 with open(os.path.join(app, "core-manifest.json"), "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
@@ -129,9 +129,9 @@ with zipfile.ZipFile(ipa) as z:
     info = plistlib.loads(z.read(APP + "Info.plist"))
     if info.get("CFBundleIdentifier") != "com.jonny.zcdroid":
         fail(f"bundle id {info.get('CFBundleIdentifier')}")
-    if info.get("CFBundleShortVersionString") != "1.0.17":
+    if info.get("CFBundleShortVersionString") != "1.0.18":
         fail(f"version {info.get('CFBundleShortVersionString')}")
-    if info.get("CFBundleVersion") != "18":
+    if info.get("CFBundleVersion") != "19":
         fail(f"build {info.get('CFBundleVersion')}")
     if info.get("CFBundleExecutable") != "ZCDroid":
         fail(f"executable {info.get('CFBundleExecutable')}")
@@ -146,7 +146,7 @@ with zipfile.ZipFile(ipa) as z:
         if APP + required not in names:
             fail(f"missing {required}")
     manifest = json.loads(z.read(APP + "core-manifest.json"))
-    if manifest.get("version") != "1.0.17":
+    if manifest.get("version") != "1.0.18":
         fail(f"manifest version {manifest.get('version')}")
     entries = {e["path"]: e for e in manifest["files"]}
     DATA_FILES = ("java-runtime/husk-framework.dex",
