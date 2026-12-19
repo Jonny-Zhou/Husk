@@ -153,10 +153,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // KEYCODE_BACK (husk_native_back). GTA's wrapper has no back entry, so no
         // recognizers there: its edge touches stay the game's.
         if engine != .gta { installEdgeBack(on: self) }
-        // The phone flipping light/dark reaches the app's configuration.
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: TLUnityUIView, _) in
-            view.applyAppearance()
-        }
+        // The phone flipping light/dark reaches the app's configuration:
+        // traitCollectionDidChange re-checks the screen's style, and the stats
+        // timer re-checks too, so a host theme override on this view cannot
+        // hide a system flip.
         // The GPU is not the app's while it is in the background: stop drawing, and carry on when it returns.
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
             husk_unity_set_paused(true)
@@ -271,7 +271,13 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     deinit { statsTimer?.invalidate(); NotificationCenter.default.removeObserver(self) }
 
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        applyAppearance()
+    }
+
     private func updateStats() {
+        applyAppearance()
         var p = husk_unity_perf()
         husk_unity_perf_snapshot(&p)
         let text = p.fps > 0
@@ -295,8 +301,12 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         return screen.traitCollection.userInterfaceStyle == .dark
     }
 
+    private var toldNight: Bool?
     private func applyAppearance() {
-        if engine == .java { husk_java_set_night_mode(effectiveNight ? 1 : 0) }
+        let night = effectiveNight
+        if toldNight == night { return }
+        toldNight = night
+        if engine == .java { husk_java_set_night_mode(night ? 1 : 0) }
     }
 
     /// The app called setRequestedOrientation (Android values: 0/6/8/11 landscape,
