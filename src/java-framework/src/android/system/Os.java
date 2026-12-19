@@ -245,6 +245,11 @@ public final class Os {
     public static void munmap(long address, long byteCount) throws ErrnoException {}
     public static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException { return 0; }
     public static int pread(java.io.FileDescriptor fd, java.nio.ByteBuffer buffer, long offset) throws ErrnoException, java.io.InterruptedIOException { return -1; }
+    public static java.io.FileDescriptor memfd_create(String name, int flags) throws ErrnoException { throw new ErrnoException("memfd_create", OsConstants.ENOTSUP); }
+    public static int recvfrom(java.io.FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount, int flags, java.net.InetSocketAddress srcAddress) throws ErrnoException, java.net.SocketException { return -1; }
+    public static int sendto(java.io.FileDescriptor fd, java.nio.ByteBuffer buffer, int flags, java.net.InetAddress inetAddress, int port) throws ErrnoException, java.net.SocketException { return -1; }
+    public static int sendto(java.io.FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount, int flags, java.net.InetAddress inetAddress, int port) throws ErrnoException, java.net.SocketException { return -1; }
+    public static void setsockoptInt(java.io.FileDescriptor fd, int level, int option, int value) throws ErrnoException {}
     public static java.net.InetAddress inet_pton(int family, String address) { return null; }
     public static void posix_fallocate(FileDescriptor fd, long offset, long len) throws ErrnoException {
         Entry e = entry("posix_fallocate", fd);

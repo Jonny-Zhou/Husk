@@ -12,6 +12,8 @@ import java.util.Locale;
 /** Minimal icu DateFormat delegating to java.text.SimpleDateFormat. */
 public class DateFormat extends Format {
     public enum HourCycle { HOUR_CYCLE_11, HOUR_CYCLE_12, HOUR_CYCLE_23, HOUR_CYCLE_24 }
+    public void setContext(DisplayContext context) {}
+    public DisplayContext getContext(int type) { return DisplayContext.CAPITALIZATION_NONE; }
     public static DateFormat getDateTimeInstance(int dateStyle, int timeStyle, java.util.Locale locale) { return getDateTimeInstance(dateStyle, timeStyle, ULocale.forLocale(locale)); }
     public static DateFormat getTimeInstance(int style, java.util.Locale locale) { return getTimeInstance(style, ULocale.forLocale(locale)); }
     public static DateFormat getInstanceForSkeleton(String skeleton, java.util.Locale locale) { return getInstanceForSkeleton(skeleton, ULocale.forLocale(locale)); }
