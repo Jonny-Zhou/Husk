@@ -1173,13 +1173,44 @@ static bool native_platform_ok_to_stub(const char *n)
         || strncmp(n, "libcore/", 8) == 0;
 }
 
+/* Crash-reporting libraries (WeChat's NativeCrash, Bugly, xCrash): their
+ * natives only install signal handlers and upload reports, so a missing
+ * one is safe to no-op — the app runs on without crash reporting instead
+ * of dying at startup. WeChat's libwechatcrash is 32-bit; its JNI_OnLoad
+ * hits a thumb32 instruction the a32 translator does not implement yet,
+ * so RegisterNatives never completes and nativeInit has no binding
+ * (1.0.12 startup crash). Stubbing the call is the honest workaround
+ * until the translator covers that instruction. */
+static bool name_has_ci(const char *hay, const char *needle)
+{
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && (p[i] | 32) == (needle[i] | 32)) i++;
+        if (i == nl) return true;
+    }
+    return false;
+}
+static bool native_crashreport_ok_to_stub(const char *cls)
+{
+    if (!cls) return false;
+    return strncmp(cls, "com/tencent/nativecrash/", 24) == 0
+        || strncmp(cls, "com/tencent/bugly/", 18) == 0
+        || strncmp(cls, "xcrash/", 7) == 0
+        || name_has_ci(cls, "nativecrash")
+        || name_has_ci(cls, "crashreport")
+        || name_has_ci(cls, "xcrash")
+        || name_has_ci(cls, "bugly");
+}
+
 static bool call_native(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
     if (m->intrinsic) return m->intrinsic(self, params, ret);
     void *fn = find_jni(m);
     if (!fn) {
-        if (native_platform_ok_to_stub(m->cls->name)) {
-            tl_log_line("dvm: missing native %s.%s%s (zero)", m->cls->name, m->name, m->sig);
+        if (native_platform_ok_to_stub(m->cls->name) || native_crashreport_ok_to_stub(m->cls->name)) {
+            tl_log_line("dvm: missing native %s.%s%s (zero%s)", m->cls->name, m->name, m->sig,
+                        native_crashreport_ok_to_stub(m->cls->name) ? ", crash-report stub" : "");
             if (ret) memset(ret, 0, sizeof(*ret));
             return true;
         }
