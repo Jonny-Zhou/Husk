@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.2.ipa as
-# the zcdroid-1.0.2 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.3.ipa as
+# the zcdroid-1.0.3 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.2.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.3.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.2 build report"
+            echo "## ZC Droid core 1.0.3 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,13 +101,13 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""ZC Droid 安卓转译核心 1.0.2（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""ZC Droid 安卓转译核心 1.0.3（ZC 客体包，com.jonny.zcdroid）。
 
           内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
 
           启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
 
-          本版修复：恢复 JIT 门控——引擎启动前等待 JIT 区域就绪（最多约 20 秒，等待期显示「正在等待 JIT…」，超时走失败屏不再抢跑崩溃），启动日志带 jitClaimed 标记；URL 的 package 与 launch.json 不一致时明确报错、不再静默开错应用；运行中收到另一个应用的打开请求时干净退出核心进程，下次打开由新进程启动新应用；launch.json 损坏与未找到分开提示；splits 超过 16 个时记日志警告被丢弃的文件。
+          本版修复：日志封顶——zcdroid.log、镜像日志与 zcdroid-native.log 各上限 4 MB 自动轮转，连续重复行折叠为重复计数，旧版遗留的百 MB 级 prev 日志启动时裁到尾部 1 MB。含 1.0.2 全部修复：恢复 JIT 门控（引擎启动前等待 JIT 区域就绪，超时走失败屏），启动日志带 jitClaimed 标记；package 校验、运行中切换、launch.json 损坏文案、splits 警告；日志镜像到 ZCModules/ZCDroid/Logs。
 
           注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
@@ -120,18 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.2
+          name: ZCDroid-1.0.3
           path: |
-            ZCDroid-1.0.2.ipa
+            ZCDroid-1.0.3.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.2
+      - name: Publish GitHub release zcdroid-1.0.3
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.2 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.2 --title "ZC Droid core 1.0.2" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.3 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.3 --title "ZC Droid core 1.0.3" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.2 ZCDroid-1.0.2.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.2 --notes-file notes.md
-          gh release view zcdroid-1.0.2 --json url,assets
+          gh release upload zcdroid-1.0.3 ZCDroid-1.0.3.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.3 --notes-file notes.md
+          gh release view zcdroid-1.0.3 --json url,assets

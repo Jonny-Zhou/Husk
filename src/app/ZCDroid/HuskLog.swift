@@ -71,6 +71,14 @@ enum HuskLog {
             .appendingPathComponent("zcdroid.log")
     }
 
+    /// Per-file size cap. A runaway retry loop once grew these logs past
+    /// 100 MB each; every log (main, mirrors, native) rotates at this size
+    /// and consecutive duplicate lines collapse into a repeat count.
+    static let logCapBytes = 4 * 1024 * 1024
+    private static var bytesWritten = 0
+    private static var lastDedupeKey = ""
+    private static var repeatCount = 0
+
     static func recentLines(_ n: Int = 400) -> [String] {
         ringLock.lock(); defer { ringLock.unlock() }
         return Array(ring.suffix(n))
@@ -97,6 +105,7 @@ enum HuskLog {
         let prev = url.deletingLastPathComponent().appendingPathComponent("zcdroid-prev.log")
         try? FileManager.default.removeItem(at: prev)
         try? FileManager.default.moveItem(at: url, to: prev)
+        capFileTail(prev)
         logFD = open(url.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
 
         // Open the mirrors with the same rotation: previous run kept beside
@@ -107,6 +116,7 @@ enum HuskLog {
             let mprev = dir.appendingPathComponent("zcdroid-prev.log")
             try? FileManager.default.removeItem(at: mprev)
             try? FileManager.default.moveItem(at: mirror, to: mprev)
+            capFileTail(mprev)
             let fd = open(mirror.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
             if fd >= 0 { mirrorFDs.append(fd) }
         }
@@ -153,6 +163,64 @@ enum HuskLog {
         if logFD >= 0 { fsync(logFD) }
     }
 
+    /// Trim an oversized rotated file to its last megabyte (the tail is
+    /// where the crash context lives). Pre-cap versions left 100 MB+
+    /// prev files behind; this shrinks them at the next launch.
+    private static func capFileTail(_ url: URL, keep: Int = 1024 * 1024) {
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int,
+              size > logCapBytes,
+              let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        try? handle.seek(toOffset: UInt64(size - keep))
+        guard let tail = try? handle.readToEnd(), !tail.isEmpty else { return }
+        try? tail.write(to: url)
+    }
+
+    /// Rotate main + mirrors when the cap is hit: current becomes prev,
+    /// fresh files start with a rotation note. Caller holds writeLock.
+    private static func rotateLogsLocked() {
+        func rotate(_ url: URL, _ fd: Int32) -> Int32 {
+            if fd >= 0 { close(fd) }
+            let prev = url.deletingLastPathComponent().appendingPathComponent("zcdroid-prev.log")
+            try? FileManager.default.removeItem(at: prev)
+            try? FileManager.default.moveItem(at: url, to: prev)
+            return open(url.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+        }
+        logFD = rotate(logFileURL, logFD)
+        mirrorFDs = zip(mirrorLogURLs, mirrorFDs).map { rotate($0.0, $0.1) }
+        bytesWritten = 0
+        lastDedupeKey = ""
+        repeatCount = 0
+        writeRawLocked("[log] rotated at \(logCapBytes / (1024 * 1024)) MB cap; previous segment in zcdroid-prev.log")
+    }
+
+    /// Write one already-formatted line to every log fd. Caller holds writeLock.
+    private static func writeRawLocked(_ line: String) {
+        guard let data = (line + "\n").data(using: .utf8) else { return }
+        data.withUnsafeBytes { raw in
+            for fd in [logFD] + mirrorFDs where fd >= 0 {
+                var off = 0
+                while off < raw.count {
+                    let n = write(fd, raw.baseAddress!.advanced(by: off), raw.count - off)
+                    if n <= 0 { break }
+                    off += n
+                }
+            }
+        }
+        bytesWritten += data.count
+    }
+
+    /// Dedupe key: the line without its "[…ms][category] " prefix, so a
+    /// retry loop printing the same message with fresh timestamps still
+    /// collapses.
+    private static func dedupeKey(_ line: String) -> String {
+        if line.hasPrefix("["), let close = line.range(of: "] "),
+           line[..<close.lowerBound].contains("ms][") {
+            return String(line[close.upperBound...])
+        }
+        return line
+    }
+
     /// Point stdout and stderr at a pipe we drain ourselves.
     ///
     /// Uses raw pipe(2) descriptors held in statics rather than Foundation's Pipe.
@@ -178,6 +246,7 @@ enum HuskLog {
         let prevURL = dir.appendingPathComponent("zcdroid-native-prev.log")
         try? FileManager.default.removeItem(at: prevURL)
         try? FileManager.default.moveItem(at: cURL, to: prevURL)
+        capFileTail(prevURL)
 
         pipeWriteFD = open(cURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
         pipeReadFD = open(cURL.path, O_RDONLY)
@@ -196,7 +265,24 @@ enum HuskLog {
         let t = Thread {
             var pending = Data()
             var buf = [UInt8](repeating: 0, count: 16 * 1024)
+            var sinceCapCheck = 0
             while true {
+                // Cap the native file too: stdout/stderr share pipeWriteFD's
+                // offset, so truncating and reseeking both fds restarts the
+                // file in place. A few bytes written mid-truncate may be
+                // lost; the mirrored zcdroid.log keeps the deduped record.
+                sinceCapCheck += 1
+                if sinceCapCheck >= 25 {   // ~1 s of tail polls
+                    sinceCapCheck = 0
+                    var st = stat()
+                    if fstat(pipeWriteFD, &st) == 0, st.st_size > off_t(logCapBytes) {
+                        ftruncate(pipeWriteFD, 0)
+                        lseek(pipeWriteFD, 0, SEEK_SET)
+                        lseek(pipeReadFD, 0, SEEK_SET)
+                        pending.removeAll()
+                        emit("[log] zcdroid-native.log truncated at \(logCapBytes / (1024 * 1024)) MB cap", fromStream: false)
+                    }
+                }
                 let n = read(pipeReadFD, &buf, buf.count)
                 if n < 0 {
                     if errno == EINTR { continue }
@@ -315,6 +401,28 @@ enum HuskLog {
     /// - Parameter fromStream: true when the line came out of the captured pipe,
     ///   meaning the C side already sent it to os_log itself.
     private static func emit(_ line: String, fromStream: Bool) {
+        // Dedupe first: a duplicate line goes nowhere (no ring, no os_log,
+        // no file) except into the repeat counter, flushed as one summary
+        // line when the content changes or every 1000 repeats.
+        writeLock.lock()
+        let key = dedupeKey(line)
+        if key == lastDedupeKey {
+            repeatCount += 1
+            if repeatCount >= 1000 {
+                writeRawLocked("[log] previous line repeated \(repeatCount) times (still repeating)")
+                if bytesWritten >= logCapBytes { rotateLogsLocked() }
+                repeatCount = 0
+            }
+            writeLock.unlock()
+            return
+        }
+        if repeatCount > 0 {
+            writeRawLocked("[log] previous line repeated \(repeatCount) times")
+            repeatCount = 0
+        }
+        lastDedupeKey = key
+        writeLock.unlock()
+
         ringLock.lock()
         ring.append(line)
         if ring.count > ringLimit { ring.removeFirst(ring.count - ringLimit) }
@@ -335,18 +443,10 @@ enum HuskLog {
         // can still be pending when the process dies, which loses exactly the
         // lines that explain why it died -- and those are the whole point of this
         // file. write(2) to a file lands in the page cache and is cheap.
-        guard logFD >= 0, let data = (line + "\n").data(using: .utf8) else { return }
+        guard logFD >= 0 else { return }
         writeLock.lock()
-        data.withUnsafeBytes { raw in
-            for fd in [logFD] + mirrorFDs {
-                var off = 0
-                while off < raw.count {
-                    let n = write(fd, raw.baseAddress!.advanced(by: off), raw.count - off)
-                    if n <= 0 { break }
-                    off += n
-                }
-            }
-        }
+        writeRawLocked(line)
+        if bytesWritten >= logCapBytes { rotateLogsLocked() }
         writeLock.unlock()
     }
 
