@@ -85,8 +85,11 @@ import os, re, shutil, subprocess, sys
 dat = sys.argv[1]
 icupkg = shutil.which("icupkg")
 if not icupkg:
-    # icupkg installs under sbin, not bin (Homebrew icu4c included).
-    for cand in ("/opt/homebrew/opt/icu4c/sbin/icupkg", "/opt/homebrew/opt/icu4c/bin/icupkg",
+    # icupkg installs under sbin, not bin (Homebrew icu4c included). The dat is
+    # icudt76l, so ICU 76's icupkg is preferred: ICU 79's silently removed nothing.
+    for cand in ("/opt/homebrew/opt/icu4c@76/sbin/icupkg", "/opt/homebrew/opt/icu4c@76/bin/icupkg",
+                 "/usr/local/opt/icu4c@76/sbin/icupkg", "/usr/local/opt/icu4c@76/bin/icupkg",
+                 "/opt/homebrew/opt/icu4c/sbin/icupkg", "/opt/homebrew/opt/icu4c/bin/icupkg",
                  "/usr/local/opt/icu4c/sbin/icupkg", "/usr/local/opt/icu4c/bin/icupkg",
                  "/usr/sbin/icupkg"):
         if os.path.exists(cand):
@@ -131,6 +134,10 @@ try:
 
     kept = subprocess.run([icupkg, "-l", tmp], capture_output=True, text=True, check=True).stdout
     kept_count = len([l for l in kept.splitlines() if l.strip()])
+    remove_count = len(items) - kept_count
+    print(f"icu_trim_detail: icupkg={icupkg} items={len(items)} removed={remove_count}")
+    if remove_count == 0:
+        raise RuntimeError("icupkg removed nothing (list format or ICU version mismatch)")
     os.replace(tmp, dat)
     after = os.path.getsize(dat)
     print(f"icu_trim: ok (kept {kept_count} of {len(items)} items; dependency closure kept: {sorted(extra) or 'none'})")

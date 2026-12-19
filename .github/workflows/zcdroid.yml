@@ -34,10 +34,10 @@ jobs:
 
       - name: Tools (xcodegen, icu4c)
         run: |
-          brew install xcodegen icu4c
-          echo "$(brew --prefix icu4c)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix icu4c)/sbin" >> "$GITHUB_PATH"
-          ls "$(brew --prefix icu4c)/sbin" | head -n 20 || true
+          brew install xcodegen icu4c@76
+          echo "$(brew --prefix icu4c@76)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix icu4c@76)/sbin" >> "$GITHUB_PATH"
+          ls "$(brew --prefix icu4c@76)/sbin" | head -n 20 || true
           xcodegen --version
           xcodebuild -version
 
