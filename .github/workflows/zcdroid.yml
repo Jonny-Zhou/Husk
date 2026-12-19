@@ -34,10 +34,10 @@ jobs:
 
       - name: Tools (xcodegen, icu4c)
         run: |
-          brew install xcodegen icu4c
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          [ -x "$(brew --prefix icu4c)/sbin/icupkg" ] || brew install icu4c
           echo "$(brew --prefix icu4c)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix icu4c)/sbin" >> "$GITHUB_PATH"
-          ls "$(brew --prefix icu4c)/sbin" | head -n 20 || true
           xcodegen --version
           xcodebuild -version
 
@@ -45,6 +45,23 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      # The two downloads the stage step needs (official Husk IPA, R8 jar) are
+      # version-pinned, so they cache safely across runs.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/zcdroid-ipa/Husk.ipa
+            build/r8.jar
+          key: zcdroid-deps-husk3.4-r8-8.5.35-v1
+
+      # Reuse the previous build's DerivedData where sources are unchanged.
+      - uses: actions/cache@v4
+        with:
+          path: build/zcdroid-dd
+          key: zcdroid-dd-${{ hashFiles('src/app/ZCDroid/**', 'src/app/project.yml', 'src/translation-layer/**', 'src/translation-layer-next/**', 'src/ios-jit/**') }}
+          restore-keys: |
+            zcdroid-dd-
 
       - name: Stage assets, rebuild dex, slim ICU and fonts
         run: bash scripts/zcdroid_stage.sh
@@ -57,8 +74,10 @@ jobs:
           set -o pipefail
           xcodebuild -project src/app/Husk.xcodeproj -scheme ZCDroid \
             -sdk iphoneos -configuration Release \
-            -derivedDataPath "$RUNNER_TEMP/zcdroid_dd" \
+            -derivedDataPath "$GITHUB_WORKSPACE/build/zcdroid-dd" \
+            -jobs "$(sysctl -n hw.logicalcpu)" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             build 2>&1 | tee "$RUNNER_TEMP/zcdroid_build.log" | tail -n 60 || true
           if ! grep -q "BUILD SUCCEEDED" "$RUNNER_TEMP/zcdroid_build.log"; then
             echo "---- errors ----"
@@ -67,7 +86,7 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$RUNNER_TEMP/zcdroid_dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.0.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.0.ipa"
 
       - name: Build report summary
         run: |

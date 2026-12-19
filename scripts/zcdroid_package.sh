@@ -99,6 +99,60 @@ TMP_OUT="$STAGE/package.tmp"
 mkdir -p "$(dirname "$OUT")"
 mv -f "$TMP_OUT" "$OUT"
 
+# Publish gate: verify the packaged IPA itself (not just the staged bundle).
+# The release step only runs if this passes: bundle identity/version, ANGLE
+# present, packaged dex identical to the rebuilt dex, and the stable
+# core-manifest hashes (dex, ICU) matching the packaged files.
+echo "==> verifying packaged IPA (publish gate)"
+python3 - "$OUT" "$ASSETS/java-runtime/husk-framework.dex" <<'PY'
+import hashlib, json, plistlib, sys, zipfile
+
+ipa, rebuilt_dex = sys.argv[1], sys.argv[2]
+APP = "Payload/ZCDroid.app/"
+
+def fail(msg):
+    print(f"publish gate FAILED: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+with zipfile.ZipFile(ipa) as z:
+    names = set(z.namelist())
+    info = plistlib.loads(z.read(APP + "Info.plist"))
+    if info.get("CFBundleIdentifier") != "com.jonny.zcdroid":
+        fail(f"bundle id {info.get('CFBundleIdentifier')}")
+    if info.get("CFBundleShortVersionString") != "1.0.0":
+        fail(f"version {info.get('CFBundleShortVersionString')}")
+    if info.get("CFBundleExecutable") != "ZCDroid":
+        fail(f"executable {info.get('CFBundleExecutable')}")
+    for required in ("ZCDroid", "Frameworks/libANGLE-shared.dylib",
+                     "Frameworks/MoltenVK.framework/MoltenVK",
+                     "core-manifest.json",
+                     "java-runtime/husk-framework.dex",
+                     "java-runtime/husk-framework-core.dex",
+                     "java-runtime/com.android.i18n/etc/icu/icudt76l.dat",
+                     "cacert.pem"):
+        if APP + required not in names:
+            fail(f"missing {required}")
+    manifest = json.loads(z.read(APP + "core-manifest.json"))
+    if manifest.get("version") != "1.0.0":
+        fail(f"manifest version {manifest.get('version')}")
+    entries = {e["path"]: e for e in manifest["files"]}
+    dex = z.read(APP + "java-runtime/husk-framework.dex")
+    if sha(dex) != entries["java-runtime/husk-framework.dex"]["sha256"]:
+        fail("packaged dex hash != core-manifest dex hash")
+    with open(rebuilt_dex, "rb") as f:
+        if dex != f.read():
+            fail("packaged dex != rebuilt dex")
+    icu = z.read(APP + "java-runtime/com.android.i18n/etc/icu/icudt76l.dat")
+    if sha(icu) != entries["java-runtime/com.android.i18n/etc/icu/icudt76l.dat"]["sha256"]:
+        fail("packaged ICU hash != core-manifest ICU hash")
+    if any(n.startswith(APP + "PlugIns/") for n in names):
+        fail("unexpected PlugIns in core bundle")
+print("publish gate OK: bundle identity, ANGLE/MoltenVK, dex match, manifest hashes")
+PY
+
 echo "==> report"
 python3 - "$SAPP" "$OUT" "$EXE" >> "$REPORT" <<'PY'
 import hashlib, os, sys

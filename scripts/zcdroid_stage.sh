@@ -32,10 +32,35 @@ for dp,_,fs in os.walk(sys.argv[1]):
 print(total)" "$1"; }
 sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 
-echo "==> downloading official Husk 3.4 IPA"
-rm -rf "$WORK"
+# The Husk IPA and the R8 jar are version-pinned downloads; CI caches them
+# under build/, so skip whichever is already present and fetch the rest in
+# parallel.
+R8_JAR="$ROOT/build/r8.jar"
+R8_URL="https://dl.google.com/android/maven2/com/android/tools/r8/8.5.35/r8-8.5.35.jar"
+R8_FALLBACK="https://storage.googleapis.com/r8-releases/raw/8.5.35/r8.jar"
+rm -rf "$WORK/extract"
 mkdir -p "$WORK/extract"
-curl -L --fail --retry 3 -o "$WORK/Husk.ipa" "$HUSK_IPA_URL"
+download_ipa() {
+  if [ -f "$WORK/Husk.ipa" ]; then
+    echo "==> Husk 3.4 IPA already present (cache)"
+  else
+    echo "==> downloading official Husk 3.4 IPA"
+    curl -L --fail --retry 3 -o "$WORK/Husk.ipa" "$HUSK_IPA_URL"
+  fi
+}
+download_r8() {
+  if [ -f "$R8_JAR" ]; then
+    echo "==> R8 jar already present (cache)"
+  else
+    echo "==> downloading R8 8.5.35"
+    curl -L --fail --retry 3 -o "$R8_JAR" "$R8_URL" \
+      || curl -L --fail --retry 3 -o "$R8_JAR" "$R8_FALLBACK"
+  fi
+}
+download_ipa & DL_IPA_PID=$!
+download_r8 & DL_R8_PID=$!
+wait $DL_IPA_PID
+wait $DL_R8_PID
 unzip -q "$WORK/Husk.ipa" -d "$WORK/extract"
 APP="$(find "$WORK/extract/Payload" -maxdepth 1 -name '*.app' | head -1)"
 [ -d "$APP" ] || { echo "no .app in Husk IPA" >&2; exit 1; }
@@ -63,13 +88,7 @@ report "fonts_before_count: $(find "$ASSETS/android-system/fonts" -type f | wc -
 
 echo "==> rebuilding Java framework dex (src/java-framework/build.sh)"
 : "${JAVA_HOME:?setup-java must provide JAVA_HOME}"
-R8_JAR="$ROOT/build/r8.jar"
-if [ ! -f "$R8_JAR" ]; then
-  curl -L --fail --retry 3 -o "$R8_JAR" \
-    "https://dl.google.com/android/maven2/com/android/tools/r8/8.5.35/r8-8.5.35.jar" \
-  || curl -L --fail --retry 3 -o "$R8_JAR" \
-    "https://storage.googleapis.com/r8-releases/raw/8.5.35/r8.jar"
-fi
+[ -f "$R8_JAR" ] || { echo "R8 jar missing after download step: $R8_JAR" >&2; exit 1; }
 HUSK_JDK="$JAVA_HOME" HUSK_D8="$R8_JAR" \
   bash "$ROOT/src/java-framework/build.sh" "$ASSETS/java-runtime/husk-framework.dex"
 [ -f "$ASSETS/java-runtime/husk-framework-core.dex" ] || { echo "core dex missing after rebuild" >&2; exit 1; }
