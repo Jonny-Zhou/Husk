@@ -45,4 +45,6 @@ public final class ULocale {
     @Override public boolean equals(Object o) { return o instanceof ULocale && locale.equals(((ULocale) o).locale); }
     @Override public int hashCode() { return locale.hashCode(); }
     @Override public String toString() { return locale.toString(); }
+    public static ULocale addLikelySubtags(ULocale locale) { return locale; }
+    public static ULocale minimizeSubtags(ULocale locale) { return locale; }
 }

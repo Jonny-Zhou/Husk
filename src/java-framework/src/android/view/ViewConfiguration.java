@@ -3,6 +3,7 @@ package android.view;
 public class ViewConfiguration {
     private final float d;
     private ViewConfiguration(float density) { d = density; }
+    public ViewConfiguration() { d = husk.Native.density(); }
     public static ViewConfiguration get(android.content.Context c) { return new ViewConfiguration(husk.Native.density()); }
     public static int getScrollBarSize() { return 4; }
     public int getScaledScrollBarSize() { return (int) (4 * d + 0.5f); }

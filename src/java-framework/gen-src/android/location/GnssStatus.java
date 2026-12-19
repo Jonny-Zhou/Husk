@@ -41,5 +41,9 @@ public final class GnssStatus implements android.os.Parcelable {
     }
     public static abstract class Callback {
         protected Callback() {}
+        public abstract void onStarted();
+        public abstract void onStopped();
+        public abstract void onFirstFix(int ttffMillis);
+        public abstract void onSatelliteStatusChanged(GnssStatus status);
     }
 }

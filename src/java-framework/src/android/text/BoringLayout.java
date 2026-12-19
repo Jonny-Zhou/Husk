@@ -8,6 +8,7 @@ public class BoringLayout extends Layout implements TextUtils.EllipsizeCallback 
         super(source, paint, outerwidth, align, mult, add);
         mInner = new StaticLayout(source, paint, outerwidth, align, mult, add, includePad);
     }
+    public BoringLayout(CharSequence source, TextPaint paint, int outerwidth, Alignment align, float mult, float add, Metrics metrics, boolean includePad, TextUtils.TruncateAt ellipsize, int ellipsizedWidth, boolean isFallbackLineSpacing) { this(source, paint, outerwidth, align, mult, add, metrics, includePad, ellipsize, ellipsizedWidth); }
     public BoringLayout(CharSequence source, TextPaint paint, int outerwidth, Alignment align, float mult, float add, Metrics metrics, boolean includePad, TextUtils.TruncateAt ellipsize, int ellipsizedWidth) {
         super(source, paint, outerwidth, align, mult, add);
         mInner = new StaticLayout(source, 0, source.length(), paint, outerwidth, align, mult, add, includePad, ellipsize, ellipsizedWidth);

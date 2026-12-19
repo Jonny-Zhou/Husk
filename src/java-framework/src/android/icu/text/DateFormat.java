@@ -11,6 +11,11 @@ import java.util.Locale;
 
 /** Minimal icu DateFormat delegating to java.text.SimpleDateFormat. */
 public class DateFormat extends Format {
+    public enum HourCycle { HOUR_CYCLE_11, HOUR_CYCLE_12, HOUR_CYCLE_23, HOUR_CYCLE_24 }
+    public static DateFormat getDateTimeInstance(int dateStyle, int timeStyle, java.util.Locale locale) { return getDateTimeInstance(dateStyle, timeStyle, ULocale.forLocale(locale)); }
+    public static DateFormat getTimeInstance(int style, java.util.Locale locale) { return getTimeInstance(style, ULocale.forLocale(locale)); }
+    public static DateFormat getInstanceForSkeleton(String skeleton, java.util.Locale locale) { return getInstanceForSkeleton(skeleton, ULocale.forLocale(locale)); }
+    public static DateFormat getInstanceForSkeleton(String skeleton, ULocale locale) { return new SimpleDateFormat(DateTimePatternGenerator.getInstance(locale).getBestPattern(skeleton), locale); }
     public static final int FULL = 0, LONG = 1, MEDIUM = 2, SHORT = 3, DEFAULT = 2;
     public static final int DATE_FIELD = 0, YEAR_FIELD = 1, MONTH_FIELD = 2, DATE_OF_MONTH_FIELD = 3,
         HOUR_OF_DAY1_FIELD = 4, HOUR_OF_DAY0_FIELD = 5, MINUTE_FIELD = 6, SECOND_FIELD = 7,

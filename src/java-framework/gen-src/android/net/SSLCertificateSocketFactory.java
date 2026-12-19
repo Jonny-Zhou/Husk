@@ -9,6 +9,7 @@ public class SSLCertificateSocketFactory extends javax.net.ssl.SSLSocketFactory 
     public static javax.net.ssl.SSLSocketFactory getDefault(int p0, android.net.SSLSessionCache p1) { return null; }
     public static javax.net.ssl.SSLSocketFactory getInsecure(int p0, android.net.SSLSessionCache p1) { return null; }
     public static byte[] toLengthPrefixedList(byte[][] p0) { return null; }
+    public static org.apache.http.conn.ssl.SSLSocketFactory getHttpSocketFactory(int p0, android.net.SSLSessionCache p1) { return null; }
     public static void verifyHostname(java.net.Socket p0, java.lang.String p1) {}
     public java.net.Socket createSocket() { return null; }
     public java.net.Socket createSocket(java.lang.String p0, int p1) { return null; }

@@ -13,6 +13,7 @@ import android.graphics.SurfaceTexture;
  * by setTransform, as Android composites the layer.
  */
 public class TextureView extends View {
+    public void destroyHardwareResources() {}
     public interface SurfaceTextureListener {
         void onSurfaceTextureAvailable(SurfaceTexture t, int w, int h);
         void onSurfaceTextureSizeChanged(SurfaceTexture t, int w, int h);

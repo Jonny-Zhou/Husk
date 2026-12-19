@@ -37,5 +37,6 @@ public class SurfaceControlViewHost {
     }
     public static abstract class SurfacePackage implements android.os.Parcelable {
         protected SurfacePackage() {}
+        public void release() {}
     }
 }

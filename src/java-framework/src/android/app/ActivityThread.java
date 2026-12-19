@@ -45,6 +45,8 @@ public final class ActivityThread {
 
     public static ActivityThread currentActivityThread() { return sCurrent; }
     public static Application currentApplication() { return husk.AppRunner.application(); }
+    public static android.content.IContentProvider acquireProvider(android.content.Context c, String auth, int userId, boolean stable) { return null; }
+    public static android.content.IContentProvider acquireExistingProvider(android.content.Context c, String auth, int userId, boolean stable) { return null; }
     public Instrumentation getInstrumentation() { return mInstrumentation; }
     public static String currentPackageName() { Application a = currentApplication(); return a != null ? a.getPackageName() : null; }
     public static String currentOpPackageName() { return currentPackageName(); }

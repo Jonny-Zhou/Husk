@@ -52,6 +52,7 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
         private final ParcelFileDescriptor mPfd;
         public AutoCloseInputStream(ParcelFileDescriptor p) { super(p.getFileDescriptor()); mPfd = p; }
         @Override public void close() throws IOException { try { super.close(); } finally { mPfd.close(); } }
+        @Override public int read(byte[] b) throws IOException { return super.read(b); }
     }
     public static class AutoCloseOutputStream extends FileOutputStream {
         private final ParcelFileDescriptor mPfd;

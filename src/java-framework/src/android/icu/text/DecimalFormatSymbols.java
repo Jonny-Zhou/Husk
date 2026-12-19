@@ -42,4 +42,5 @@ public class DecimalFormatSymbols {
     @Override public boolean equals(Object o) { return o instanceof DecimalFormatSymbols && syms.equals(((DecimalFormatSymbols) o).syms); }
     @Override public int hashCode() { return syms.hashCode(); }
     @Override public Object clone() { return new DecimalFormatSymbols((java.text.DecimalFormatSymbols) syms.clone()); }
+    public String[] getDigitStrings() { String[] d = new String[10]; for (int i = 0; i < 10; i++) d[i] = String.valueOf(i); return d; }
 }

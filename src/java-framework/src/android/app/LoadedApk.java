@@ -57,6 +57,8 @@ public final class LoadedApk {
     public String[] getSplitAppDirs() { return mSplitAppDirs; }
     public String[] getSplitResDirs() { return mSplitResDirs; }
     public android.content.res.Resources getResources() { return mResources != null ? mResources : husk.ContextImpl.app().getResources(); }
+    public android.content.res.CompatibilityInfo getCompatibilityInfo() { return android.content.res.CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO; }
+    public android.content.res.Resources getResources(android.app.ActivityThread mainThread) { return getResources(); }
     public android.content.res.AssetManager getAssets() { return getResources().getAssets(); }
     public boolean isSecurityViolation() { return false; }
     public java.io.File getDataDirFile() { return new java.io.File(mDataDir); }

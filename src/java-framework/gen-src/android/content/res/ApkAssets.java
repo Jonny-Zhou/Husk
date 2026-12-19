@@ -3,5 +3,6 @@ package android.content.res;
 
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public abstract class ApkAssets {
+    public String getAssetPath() { return ""; }
     protected ApkAssets() {}
 }

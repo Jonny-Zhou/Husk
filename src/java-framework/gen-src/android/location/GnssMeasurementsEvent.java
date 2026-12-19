@@ -28,5 +28,7 @@ public final class GnssMeasurementsEvent implements android.os.Parcelable {
     }
     public static abstract class Callback {
         protected Callback() {}
+        public abstract void onGnssMeasurementsReceived(GnssMeasurementsEvent event);
+        public abstract void onStatusChanged(int status);
     }
 }

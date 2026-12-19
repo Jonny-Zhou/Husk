@@ -44,5 +44,7 @@ public final class GnssNavigationMessage implements android.os.Parcelable {
     public void writeToParcel(android.os.Parcel p0, int p1) {}
     public static abstract class Callback {
         protected Callback() {}
+        public abstract void onGnssNavigationMessageReceived(GnssNavigationMessage event);
+        public abstract void onStatusChanged(int status);
     }
 }

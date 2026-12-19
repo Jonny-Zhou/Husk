@@ -1,6 +1,7 @@
 package android.icu.number;
 
 public final class FormattedNumber {
+    public android.icu.util.MeasureUnit getOutputUnit() { return android.icu.util.MeasureUnit.METER; }
     private final String text;
     private final Number number;
 

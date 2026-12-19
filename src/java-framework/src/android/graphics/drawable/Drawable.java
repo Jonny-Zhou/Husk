@@ -5,6 +5,7 @@ import android.content.res.Resources;
 import android.graphics.*;
 
 public abstract class Drawable {
+    public boolean isProjected() { return false; }
     public interface Callback {
         void invalidateDrawable(Drawable who);
         void scheduleDrawable(Drawable who, Runnable what, long when);

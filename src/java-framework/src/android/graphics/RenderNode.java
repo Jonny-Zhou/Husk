@@ -133,6 +133,8 @@ public final class RenderNode {
     public boolean setAnimationMatrix(Matrix m) { mAnimation = m == null ? null : new Matrix(m); return true; }
     public Matrix getAnimationMatrix() { return mAnimation; }
     public boolean setStaticMatrix(Matrix m) { mStatic = m == null ? null : new Matrix(m); return true; }
+    public void destroyDisplayListData() {}
+    public void setLayerPaint(android.graphics.Paint paint) {}
     public boolean setTranslationX(float v) { boolean c = v != mTx; mTx = v; return c; }
     public boolean setTranslationY(float v) { boolean c = v != mTy; mTy = v; return c; }
     public boolean setTranslationZ(float v) { boolean c = v != mTz; mTz = v; return c; }

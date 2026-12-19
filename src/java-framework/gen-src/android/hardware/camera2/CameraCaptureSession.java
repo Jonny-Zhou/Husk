@@ -43,5 +43,12 @@ public abstract class CameraCaptureSession implements java.lang.AutoCloseable {
     }
     public static abstract class StateCallback {
         protected StateCallback() {}
+        public abstract void onConfigured(android.hardware.camera2.CameraCaptureSession session);
+        public abstract void onConfigureFailed(android.hardware.camera2.CameraCaptureSession session);
+        public void onReady(android.hardware.camera2.CameraCaptureSession session) {}
+        public void onActive(android.hardware.camera2.CameraCaptureSession session) {}
+        public void onCaptureQueueEmpty(android.hardware.camera2.CameraCaptureSession session) {}
+        public void onClosed(android.hardware.camera2.CameraCaptureSession session) {}
+        public void onSurfacePrepared(android.hardware.camera2.CameraCaptureSession session, android.view.Surface surface) {}
     }
 }

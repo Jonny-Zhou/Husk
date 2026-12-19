@@ -21,5 +21,15 @@ public final class EncoderProfiles {
     }
     public static abstract class VideoProfile {
         protected VideoProfile() {}
+        public abstract int getWidth();
+        public abstract int getHeight();
+        public abstract int getFrameRate();
+        public abstract int getBitrate();
+        public abstract int getCodec();
+        public abstract int getProfile();
+        public abstract int getBitDepth();
+        public abstract int getChromaSubsampling();
+        public abstract int getHdrFormat();
+        public abstract java.lang.String getMediaType();
     }
 }

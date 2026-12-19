@@ -2,6 +2,7 @@ package android.system;
 
 /** Linux (arm64) constants for {@link Os}: the values apps compare against. */
 public final class OsConstants {
+    public static String errnoName(int errno) { return "E" + errno; }
     private OsConstants() {}
 
     public static final int F_OK = 0, X_OK = 1, W_OK = 2, R_OK = 4;

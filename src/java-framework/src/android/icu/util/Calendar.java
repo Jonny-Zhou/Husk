@@ -1,11 +1,11 @@
 package android.icu.util;
 
 import java.util.Date;
-import java.util.GregorianCalendar;
 import java.util.Locale;
 
 /** Minimal icu Calendar over java.util.GregorianCalendar: field access, arithmetic, time conversion. */
 public class Calendar implements Comparable<Calendar> {
+    public String getType() { return "gregory"; }
     public static final int ERA = 0, YEAR = 1, MONTH = 2, WEEK_OF_YEAR = 3, WEEK_OF_MONTH = 4,
         DAY_OF_MONTH = 5, DATE = 5, DAY_OF_YEAR = 6, DAY_OF_WEEK = 7, DAY_OF_WEEK_IN_MONTH = 8,
         AM_PM = 9, HOUR = 10, HOUR_OF_DAY = 11, MINUTE = 12, SECOND = 13, MILLISECOND = 14,
@@ -18,24 +18,24 @@ public class Calendar implements Comparable<Calendar> {
     public static final int AM = 0, PM = 1;
     public static final int FIELD_COUNT = 23;
 
-    protected final GregorianCalendar cal;
+    protected final java.util.GregorianCalendar cal;
 
-    protected Calendar() { cal = new GregorianCalendar(); }
-    protected Calendar(GregorianCalendar c) { cal = c; }
+    protected Calendar() { cal = new java.util.GregorianCalendar(); }
+    protected Calendar(java.util.GregorianCalendar c) { cal = c; }
 
-    public static Calendar getInstance() { return new Calendar(); }
-    public static Calendar getInstance(ULocale locale) { return new Calendar(new GregorianCalendar(locale.toLocale())); }
+    public static Calendar getInstance() { return new GregorianCalendar(); }
+    public static Calendar getInstance(ULocale locale) { return new GregorianCalendar(new java.util.GregorianCalendar(locale.toLocale())); }
     public static Calendar getInstance(TimeZone zone) {
-        GregorianCalendar c = new GregorianCalendar();
+        java.util.GregorianCalendar c = new java.util.GregorianCalendar();
         c.setTimeZone(zone.toJavaTimeZone());
-        return new Calendar(c);
+        return new GregorianCalendar(c);
     }
     public static Calendar getInstance(TimeZone zone, ULocale locale) {
-        GregorianCalendar c = new GregorianCalendar(locale.toLocale());
+        java.util.GregorianCalendar c = new java.util.GregorianCalendar(locale.toLocale());
         c.setTimeZone(zone.toJavaTimeZone());
-        return new Calendar(c);
+        return new GregorianCalendar(c);
     }
-    public static Calendar getInstance(Locale locale) { return new Calendar(new GregorianCalendar(locale)); }
+    public static Calendar getInstance(Locale locale) { return new GregorianCalendar(new java.util.GregorianCalendar(locale)); }
 
     public int get(int field) { return cal.get(field); }
     public void set(int field, int value) { cal.set(field, value); }
@@ -71,5 +71,5 @@ public class Calendar implements Comparable<Calendar> {
     @Override public boolean equals(Object o) { return o instanceof Calendar && cal.equals(((Calendar) o).cal); }
     @Override public int hashCode() { return cal.hashCode(); }
     @Override public String toString() { return cal.toString(); }
-    @Override public Object clone() { return new Calendar((GregorianCalendar) cal.clone()); }
+    @Override public Object clone() { return new GregorianCalendar((java.util.GregorianCalendar) cal.clone()); }
 }

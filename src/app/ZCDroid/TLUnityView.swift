@@ -67,7 +67,19 @@ enum TLNativeEngine {
 /// game draws and presents on its own thread. This view's jobs are the layer's size, the pause that
 /// goes with leaving the screen, and turning touches into the pixel coordinates Android reports.
 final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
-    override class var layerClass: AnyClass { CAMetalLayer.self }
+    /// The Metal surface the engines draw into. A sublayer, not the view's
+    /// backing layer (1.0.17): the presentation keeps this layer's bounds
+    /// surface-shaped (bounds x contentsScale == drawableSize == the EGL
+    /// surface size ANGLE builds its framebuffer from) and stretches or
+    /// turns it onto the presentation rect with a transform. On the
+    /// backing layer that bounds change would rewrite the view's own
+    /// bounds and frame mid-layout and fight UIKit's frame management;
+    /// as a sublayer the geometry is the presentation's alone. With
+    /// window-shaped bounds under a transposed drawable (the old
+    /// stretchedFill), ANGLE rendered the landscape viewport into a
+    /// portrait framebuffer, GL-anchored at the bottom: picture sunk
+    /// to the bottom half, black above (MarcoTV, 2026-12-20).
+    private let metalLayer = CAMetalLayer()
 
     /// A touch on a Java app's web page goes to the WKWebView under this view.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -184,12 +196,11 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // Two pixels per point unless the game's settings say otherwise: sharp enough, and a third of the pixels a 3x phone would
         // ask the game for -- a 3D game is limited by fill rate, and ANGLE's translation costs on top.
         contentScaleFactor = scale
-        if let metal = layer as? CAMetalLayer {
-            metal.pixelFormat = .bgra8Unorm
-            metal.framebufferOnly = true
-            metal.contentsScale = scale
-            metal.isOpaque = true
-        }
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.framebufferOnly = true
+        metalLayer.contentsScale = scale
+        metalLayer.isOpaque = true
+        layer.addSublayer(metalLayer)
         let threeFingers = UITapGestureRecognizer(target: self, action: #selector(threeFingerTapped))
         threeFingers.numberOfTouchesRequired = 3
         threeFingers.cancelsTouchesInView = false
@@ -657,30 +668,30 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // superview coordinates.
         let webFrame = CGRect(x: frame.minX + rect.minX, y: frame.minY + rect.minY, width: rect.width, height: rect.height)
         if let webHost, webHost.frame != webFrame { webHost.frame = webFrame }
-        if let metal = layer as? CAMetalLayer {
-            // The layer's position lives in superview coordinates: centre it
-            // on the presentation rect within the FRAME, not the bounds —
-            // centring on the bounds shifts the picture by the frame origin
-            // whenever the host window is offset (1.0.13).
-            metal.position = CGPoint(x: frame.minX + rect.midX, y: frame.minY + rect.midY)
-            switch mode {
-            case .rotatedTopRight:
-                metal.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
-                metal.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
-            case .rotatedTopLeft:
-                metal.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
-                metal.transform = CATransform3DMakeRotation(-.pi / 2, 0, 0, 1)
-            case .letterboxed, .stretchedFill:
-                metal.transform = CATransform3DIdentity
-                metal.bounds = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
-            case .upright:
-                metal.transform = CATransform3DIdentity
-                metal.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
-            }
-            // An Unreal game draws with MoltenVK, which sizes this layer itself to the swapchain it made; sizing it back here on every layout would leave the layer and the
-            // swapchain disagreeing from then on.
-            if !(engine == .ue4 && launched) { metal.drawableSize = CGSize(width: w, height: h) }
+        // The metal sublayer: bounds always surface-shaped (points), so
+        // bounds x contentsScale == drawableSize == the EGL surface size
+        // in every mode; the transform maps that onto the presentation
+        // rect (a stretch for stretchedFill, a uniform scale for
+        // letterboxed, identity for upright, a turn for the rotated
+        // modes). Position is the rect's centre in bounds coordinates —
+        // a sublayer's position lives in its superlayer's (this view's
+        // bounds) space, so no frame-origin term belongs here.
+        let k = contentScaleFactor
+        let surfacePt = CGSize(width: CGFloat(w) / k, height: CGFloat(h) / k)
+        metalLayer.position = CGPoint(x: bounds.minX + rect.midX, y: bounds.minY + rect.midY)
+        metalLayer.bounds = CGRect(origin: .zero, size: surfacePt)
+        switch mode {
+        case .rotatedTopRight:
+            metalLayer.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
+        case .rotatedTopLeft:
+            metalLayer.transform = CATransform3DMakeRotation(-.pi / 2, 0, 0, 1)
+        case .upright, .letterboxed, .stretchedFill:
+            metalLayer.transform = CATransform3DMakeScale(rect.width / surfacePt.width,
+                                                          rect.height / surfacePt.height, 1)
         }
+        // An Unreal game draws with MoltenVK, which sizes this layer itself to the swapchain it made; sizing it back here on every layout would leave the layer and the
+        // swapchain disagreeing from then on.
+        if !(engine == .ue4 && launched) { metalLayer.drawableSize = CGSize(width: w, height: h) }
         // Flutter and Java lay themselves out again at any size, as an Android view does when its window changes: a window
         // being resized, the screen turning, the app asking for landscape.
         if launched, toldSurface == nil || toldSurface!.w != w || toldSurface!.h != h {
@@ -738,7 +749,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let angle = (Bundle.main.privateFrameworksPath ?? "") + "/libANGLE-shared.dylib"
         let ca = Bundle.main.path(forResource: "cacert", ofType: "pem") ?? ""
         try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
-        let layerPtr = Unmanaged.passUnretained(layer).toOpaque()
+        let layerPtr = Unmanaged.passUnretained(metalLayer).toOpaque()
         let loaded = husk_native_loaded_apk().map { String(cString: $0) }
         let st = husk_unity_state()
         if st != Int32(HUSK_UNITY_IDLE) {

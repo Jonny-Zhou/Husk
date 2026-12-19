@@ -11,6 +11,14 @@ import android.view.animation.LayoutAnimationController;
 import java.util.ArrayList;
 
 public abstract class ViewGroup extends View implements ViewParent, ViewManager {
+    public void detachViewsFromParent(int start, int count) { detachViewsFromParent(start, count, false); }
+    protected void detachViewsFromParent(int start, int count, boolean invalidate) {
+        for (int i = start + count - 1; i >= start; i--) { View v = getChildAt(i); if (v != null) detachViewFromParent(v); }
+    }
+    protected void detachViewFromParent(View child) { removeView(child); }
+    protected void detachViewFromParent(int index) { View v = getChildAt(index); if (v != null) detachViewFromParent(v); }
+    protected void detachAllViewsFromParent() { removeAllViews(); }
+    public int getVerticalScrollbarWidth() { return 0; }
     public static final int FOCUS_BEFORE_DESCENDANTS = 0x20000, FOCUS_AFTER_DESCENDANTS = 0x40000, FOCUS_BLOCK_DESCENDANTS = 0x60000;
     public static final int PERSISTENT_NO_CACHE = 0, PERSISTENT_ANIMATION_CACHE = 1, PERSISTENT_SCROLLING_CACHE = 2, PERSISTENT_ALL_CACHES = 3,
         LAYOUT_MODE_CLIP_BOUNDS = 0, LAYOUT_MODE_OPTICAL_BOUNDS = 1;

@@ -74,10 +74,30 @@ public class RenderNode {
     public boolean setLayerType(int layerType) { return false; }
     public void setStaticMatrix(android.graphics.Matrix matrix) {}
     public void setAnimationMatrix(android.graphics.Matrix matrix) {}
-    public void setCameraDistance(float distance) {}
-    public float getCameraDistance() { return 0f; }
-    public void setSpotShadowColor(int color) {}
-    public void setAmbientShadowColor(int color) {}
+    public boolean setCameraDistance(float distance) { boolean c = cameraDistance != distance; cameraDistance = distance; return c; }
+    public float getCameraDistance() { return cameraDistance; }
+    private float cameraDistance;
+    public boolean setSpotShadowColor(int color) { boolean c = spotShadowColor != color; spotShadowColor = color; return c; }
+    public boolean setAmbientShadowColor(int color) { boolean c = ambientShadowColor != color; ambientShadowColor = color; return c; }
+    private int spotShadowColor, ambientShadowColor;
+    public boolean setRotation(float value) { return setRotationZ(value); }
+    public float getRotation() { return rotationZ; }
+    public void getMatrix(android.graphics.Matrix matrix) {
+        if (matrix == null) return;
+        matrix.reset();
+        matrix.setTranslate(pivotX, pivotY);
+        matrix.preRotate(rotationZ);
+        matrix.preScale(scaleX, scaleY);
+        matrix.preTranslate(-pivotX, -pivotY);
+        matrix.postTranslate(translationX, translationY);
+    }
+    public static RenderNode create(String name, android.view.View owningView) { return new RenderNode(name); }
+    public DisplayListCanvas start(int width, int height) { return new DisplayListCanvas(); }
+    public void end(DisplayListCanvas canvas) { hasDisplayList = true; }
+    public void end(HardwareCanvas canvas) { hasDisplayList = true; }
+    public void destroyDisplayListData() { hasDisplayList = false; }
+    public boolean setLayerPaint(android.graphics.Paint paint) { boolean c = layerPaint != paint; layerPaint = paint; return c; }
+    private android.graphics.Paint layerPaint;
     public int getSpotShadowColor() { return 0; }
     public int getAmbientShadowColor() { return 0; }
     public void addAnimation(Object animator) {}

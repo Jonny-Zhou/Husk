@@ -49,6 +49,7 @@ public class NumberFormat extends Format {
     public static NumberFormat getInstance(Locale locale) { return new DecimalFormat("#,##0.###", DecimalFormatSymbols.getInstance(locale)); }
     public static NumberFormat getNumberInstance() { return getInstance(); }
     public static NumberFormat getNumberInstance(ULocale locale) { return getInstance(locale); }
+    public static NumberFormat getNumberInstance(java.util.Locale locale) { return getInstance(ULocale.forLocale(locale)); }
     public static NumberFormat getIntegerInstance() { DecimalFormat f = new DecimalFormat("#,##0"); return f; }
     public static NumberFormat getIntegerInstance(ULocale locale) { return new DecimalFormat("#,##0", DecimalFormatSymbols.getInstance(locale)); }
     public static NumberFormat getPercentInstance() { return new DecimalFormat("0%"); }
