@@ -38,7 +38,7 @@ static struct {
     pthread_mutex_t q_lock;
     int32_t q[4096]; int qn;                    /* packed input events: phase, id, x bits, y bits */
     atomic_ulong frames;
-    atomic_bool ended, paused, render_requested;
+    atomic_bool ended, paused, render_requested, force_present, gl_surface_recreated;
     jobj *gl_view, *gl_renderer;
     int gl_version;
     pthread_t gl_thread, app_thread;
@@ -509,7 +509,7 @@ NAT(N_startGL)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
     (void)self; (void)ret;
-    if (A.gl_started) return true;
+    if (A.gl_started) { atomic_store(&A.gl_surface_recreated, true); return true; }   /* surface back after a host background spell */
     A.gl_version = a[2].i; A.gl_view = a[0].l;
     A.gl_started = true;
     /* the render thread picks it up; released after the version and view, so it never sees the renderer without them */
@@ -953,6 +953,9 @@ static void *gl_main(void *arg)
     unsigned (*makeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = tl_egl_resolve("eglMakeCurrent");
     unsigned (*swapBuffers)(EGLDisplay, EGLSurface) = tl_egl_resolve("eglSwapBuffers");
     unsigned (*swapInterval)(EGLDisplay, EGLint) = tl_egl_resolve("eglSwapInterval");
+    unsigned (*destroySurface)(EGLDisplay, EGLSurface) = tl_egl_resolve("eglDestroySurface");
+    unsigned (*destroyContext)(EGLDisplay, EGLContext) = tl_egl_resolve("eglDestroyContext");
+    EGLint (*getError)(void) = tl_egl_resolve("eglGetError");
     if (!getDisplay || !createWindowSurface || !swapBuffers) { tl_log_line("javaapp: EGL is not available"); return NULL; }
     EGLDisplay dpy = getDisplay(NULL);
     EGLint major = 0, minor = 0;
@@ -1046,15 +1049,47 @@ static void *gl_main(void *arg)
                 drew = true;
             }
         }
+        if (app && atomic_exchange(&A.gl_surface_recreated, false)) {
+            /* the surface came back after a host background spell: the renderer rebuilds, as on Android */
+            makeCurrent(dpy, surf, surf, app);
+            jvalue p2[2] = { L(gl10), NULL };
+            tl_jclass *cfgc = dvm_class_named("javax/microedition/khronos/egl/HuskEGL$Config");
+            jobj *eglcfg = cfgc ? dvm_new_object(cfgc) : NULL;
+            if (eglcfg) dvm_slots(eglcfg);
+            p2[1] = L(eglcfg);
+            tl_jni_call(A.gl_renderer, "onSurfaceCreated", "(Ljavax/microedition/khronos/opengles/GL10;Ljavax/microedition/khronos/egl/EGLConfig;)V", p2);
+            if (tl_jni_pending()) log_pending("onSurfaceCreated (recreated)");
+            jvalue p3[3] = { L(gl10), I(A.cfg.width), I(A.cfg.height) };
+            tl_jni_call(A.gl_renderer, "onSurfaceChanged", "(Ljavax/microedition/khronos/opengles/GL10;II)V", p3);
+            if (tl_jni_pending()) log_pending("onSurfaceChanged (recreated)");
+            atomic_store(&A.force_present, true);
+            tl_log_line("javaapp: GL surface recreated; renderer told");
+        }
         uint64_t q = app_frame_seq();
         bool app_fresh = q != app_seq;
         app_seq = q;
-        if (drew || fresh || app_fresh) {
+        if (drew || fresh || app_fresh || atomic_exchange(&A.force_present, false)) {
             makeCurrent(dpy, surf, surf, ui);
             if (!app) { clearColor(0, 0, 0, tl_web_any_visible() && !app_frame_on() ? 0 : 1); clear(0x4000); }     /* web views show through from under the screen */
             if (!app) app_frame_draw(&appov, &appup, A.cfg.width, A.cfg.height);
             if (tl_ui_has_frame()) ov_draw(&ov, A.cfg.width, A.cfg.height);
-            swapBuffers(dpy, surf);
+            if (!swapBuffers(dpy, surf)) {
+                /* a stale EGL surface (backgrounding took the drawable): rebuild it, and the app context if it went too */
+                tl_log_line("javaapp: swap failed (egl error 0x%x); recreating the EGL surface", getError ? (unsigned)getError() : 0);
+                makeCurrent(dpy, NULL, NULL, NULL);
+                if (destroySurface) destroySurface(dpy, surf);
+                surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
+                if (!surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: EGL surface recreation failed; render thread ends"); break; }
+                if (app && !makeCurrent(dpy, surf, surf, app)) {
+                    tl_log_line("javaapp: app GL context lost; recreating it");
+                    if (destroyContext) destroyContext(dpy, app);
+                    app = NULL;
+                    atomic_store(&A.gl_surface_recreated, true);
+                }
+                makeCurrent(dpy, surf, surf, ui);
+                if (tl_ui_has_frame()) ov_draw(&ov, A.cfg.width, A.cfg.height);
+                swapBuffers(dpy, surf);
+            }
             atomic_fetch_add(&A.frames, 1);
         }
         next += 1000000000ll / 60;
@@ -1261,11 +1296,19 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     return A.app_started;
 }
 
-void tl_javaapp_stop(void)
+static bool join_bounded(pthread_t t, const char *what)
+{
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 3;
+    if (pthread_timedjoin_np(t, NULL, &ts) == 0) return true;
+    tl_log_line("javaapp: %s thread did not stop in 3s (stuck guest code); the session cannot be reused", what);
+    return false;
+}
+bool tl_javaapp_stop(void)
 {
     atomic_store(&A.ended, true);
-    if (A.app_started) { pthread_join(A.app_thread, NULL); A.app_started = false; }
-    if (A.gl_thread_started) { pthread_join(A.gl_thread, NULL); A.gl_thread_started = false; }
+    bool ok = true;
+    if (A.app_started) { ok = join_bounded(A.app_thread, "app") && ok; A.app_started = false; }
+    if (A.gl_thread_started) { ok = join_bounded(A.gl_thread, "GL") && ok; A.gl_thread_started = false; }
     A.gl_started = false;
     A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL;
     pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
@@ -1274,6 +1317,7 @@ void tl_javaapp_stop(void)
     atomic_store(&A.ended, false);
     atomic_store(&A.paused, false);
     atomic_store(&A.frames, 0);
+    return ok;
 }
 
 void tl_javaapp_touch(int phase, int id, float x, float y)
@@ -1288,6 +1332,7 @@ void tl_javaapp_back(void) { tl_javaapp_touch(5, 0, 0, 0); }
 void tl_javaapp_set_paused(bool p)
 {
     if (atomic_exchange(&A.paused, p) != p) tl_javaapp_touch(6, p ? 1 : 0, 0, 0);     /* the activity pauses and resumes with the host */
+    if (!p) { atomic_store(&A.force_present, true); atomic_store(&A.render_requested, true); }   /* the Metal drawable does not survive backgrounding: present again at once */
 }
 unsigned long tl_javaapp_frames(void) { return atomic_load(&A.frames); }
 bool tl_javaapp_ended(void) { return atomic_load(&A.ended); }

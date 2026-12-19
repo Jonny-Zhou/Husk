@@ -416,8 +416,34 @@ public final class AppRunner {
         sPausedByHost = pause;
         Activity a = top();
         if (a == null) return;
-        if (pause) { if (a.isResumedHusk()) a.huskPause(); }
-        else if (!a.isResumedHusk()) a.huskResume();
+        if (pause) {
+            if (a.isResumedHusk()) a.huskPause();
+            // Android takes SurfaceView surfaces away when the window hides;
+            // apps rebuild on the matching surfaceCreated when it returns.
+            surfaceCycle(a, false);
+        } else {
+            if (!a.isResumedHusk()) a.huskResume();
+            surfaceCycle(a, true);
+            // The Metal drawable does not survive backgrounding: without a
+            // fresh traversal the returned window stays black.
+            android.view.View decor = a.getWindow() != null ? a.getWindow().getDecorView() : null;
+            if (decor != null) { decor.requestLayout(); decor.invalidate(); }
+        }
+    }
+    private static void surfaceCycle(Activity a, boolean created) {
+        if (a.getWindow() == null) return;
+        walkSurfaceViews(a.getWindow().getDecorView(), created);
+    }
+    private static void walkSurfaceViews(android.view.View v, boolean created) {
+        if (v == null) return;
+        if (v instanceof android.view.SurfaceView) {
+            if (created) ((android.view.SurfaceView) v).huskHostSurfaceCreated();
+            else ((android.view.SurfaceView) v).huskHostSurfaceDestroyed();
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) walkSurfaceViews(g.getChildAt(i), created);
+        }
     }
     private static void touch(int phase, int id, float x, float y) {
         long now = SystemClock.uptimeMillis();

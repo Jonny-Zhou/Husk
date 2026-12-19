@@ -179,7 +179,7 @@ void husk_gamepad_update(int slot, unsigned buttons, float lx, float ly, float r
 /* The APK of the game started this session, or NULL when none is loaded. */
 const char *husk_native_loaded_apk(void);
 /* Stop the current app and forget its libraries. User-facing Play does not switch games this way. */
-void husk_native_unload(void);
+bool husk_native_unload(void);   /* false: the session could not be cleared (stuck guest thread); restart the process */
 
 /* Whether the running game has no touch controls of its own and wants the on-screen controller (a PC game through DXVK). */
 bool husk_native_wants_controller(void);

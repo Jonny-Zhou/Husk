@@ -4,6 +4,10 @@ import android.graphics.drawable.Icon;
 import android.os.Bundle;
 
 public class Notification implements android.os.Parcelable {
+    public static final android.os.Parcelable.Creator<Notification> CREATOR = new android.os.Parcelable.Creator<Notification>() {
+        @Override public Notification createFromParcel(android.os.Parcel source) { return new Notification(); }
+        @Override public Notification[] newArray(int size) { return new Notification[size]; }
+    };
     @Deprecated public void setLatestEventInfo(android.content.Context context, CharSequence contentTitle, CharSequence contentText, PendingIntent contentIntent) {}
     public static final int DEFAULT_ALL = -1, DEFAULT_SOUND = 1, DEFAULT_VIBRATE = 2, DEFAULT_LIGHTS = 4, FLAG_SHOW_LIGHTS = 1, FLAG_ONGOING_EVENT = 2, FLAG_INSISTENT = 4,
         FLAG_ONLY_ALERT_ONCE = 8, FLAG_AUTO_CANCEL = 16, FLAG_NO_CLEAR = 32, FLAG_FOREGROUND_SERVICE = 64, FLAG_HIGH_PRIORITY = 128, FLAG_LOCAL_ONLY = 256, FLAG_GROUP_SUMMARY = 512,

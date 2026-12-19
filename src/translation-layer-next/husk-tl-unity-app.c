@@ -433,24 +433,27 @@ static void *launch_thread(void *arg)
     for (;;) pause();
 }
 
-void husk_native_unload(void)
+bool husk_native_unload(void)
 {
     int st = atomic_load(&A.state);
-    if (st == HUSK_UNITY_IDLE) return;
+    if (st == HUSK_UNITY_IDLE) return true;
     for (int i = 0; i < 200 && atomic_load(&A.state) == HUSK_UNITY_STARTING; i++) usleep(50000);
     st = atomic_load(&A.state);
-    if (st == HUSK_UNITY_IDLE) return;
+    if (st == HUSK_UNITY_IDLE) return true;
     husk_unity_set_paused(true);
-    if (A.engine == ENGINE_JAVA) tl_javaapp_stop();
+    bool ok = true;
+    if (A.engine == ENGINE_JAVA) ok = tl_javaapp_stop();
     else if (A.engine == ENGINE_COCOS) tl_cocos_stop();
     else if (A.engine == ENGINE_GODOT) tl_godot_stop();
     else if (A.engine == ENGINE_UNITY) tl_unity_stop();
+    if (!ok) { atomic_store(&A.state, HUSK_UNITY_FAILED); return false; }
     if (tl_dvm_running()) tl_dvm_drop_app();
     tl_ld_reset_session();
     A.nextra = 0;
     A.apk[0] = 0;
     atomic_store(&A.state, HUSK_UNITY_IDLE);
     tl_log_line("native: session cleared; another app can start");
+    return true;
 }
 
 static bool launch(int engine, const char *apk, const char *data_dir, void *metal_layer, int width, int height,
@@ -462,11 +465,8 @@ static bool launch(int engine, const char *apk, const char *data_dir, void *meta
     if (st == HUSK_UNITY_STARTING) return false;
     if (st != HUSK_UNITY_IDLE) {
         if (st == HUSK_UNITY_RUNNING && A.apk[0] && !strcmp(A.apk, apk)) return false;
-        if (A.apk[0] && strcmp(A.apk, apk) != 0) {
-            tl_log_line("native: %s is still loaded; close Husk to start %s", A.apk, apk);
-            return false;
-        }
-        husk_native_unload();
+        if (A.apk[0] && strcmp(A.apk, apk) != 0) tl_log_line("native: switching apps: unloading %s to start %s", A.apk, apk);
+        if (!husk_native_unload()) { tl_log_line("native: the old session is stuck; a fresh process is needed"); return false; }
     }
     if (!atomic_compare_exchange_strong(&A.state, &expected, HUSK_UNITY_STARTING)) return false;
     A.engine = engine;

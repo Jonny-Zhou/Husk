@@ -7,7 +7,10 @@ import java.util.Locale;
 public class TextUtils {
     public static final int CAP_MODE_CHARACTERS = InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS, CAP_MODE_WORDS = InputType.TYPE_TEXT_FLAG_CAP_WORDS,
         CAP_MODE_SENTENCES = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, SAFE_STRING_FLAG_TRIM = 1, SAFE_STRING_FLAG_SINGLE_LINE = 2, SAFE_STRING_FLAG_FIRST_LINE = 4;
-    public static final Parcelable_ CHAR_SEQUENCE_CREATOR = null;
+    public static final android.os.Parcelable.Creator<CharSequence> CHAR_SEQUENCE_CREATOR = new android.os.Parcelable.Creator<CharSequence>() {
+        @Override public CharSequence createFromParcel(android.os.Parcel source) { return source.readString(); }
+        @Override public CharSequence[] newArray(int size) { return new CharSequence[size]; }
+    };
     public interface Parcelable_ {}
     public enum TruncateAt { START, MIDDLE, END, MARQUEE, END_SMALL }
     public interface EllipsizeCallback { void ellipsized(int start, int end); }

@@ -89,6 +89,10 @@ public class SurfaceView extends View {
             for (SurfaceHolder.Callback c : callbacks()) if (c instanceof SurfaceHolder.Callback2) ((SurfaceHolder.Callback2) c).surfaceRedrawNeeded(mHolder);
         }
     }
+    /** @hide The host backgrounded the app: the surface goes away, as Android's does when the window hides. */
+    public void huskHostSurfaceDestroyed() { destroy(); }
+    /** @hide The host foregrounded the app: the surface comes back (created + changed + redraw). */
+    public void huskHostSurfaceCreated() { if (getWidth() > 0 && getHeight() > 0) post(this::sizeChanged); }
     private void destroy() {
         if (!mCreated) return;
         for (SurfaceHolder.Callback c : callbacks()) c.surfaceDestroyed(mHolder);

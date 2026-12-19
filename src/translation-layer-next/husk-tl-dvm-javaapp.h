@@ -65,6 +65,6 @@ void tl_javaapp_set_night_mode(bool night);
 unsigned long tl_javaapp_frames(void);
 bool tl_javaapp_ended(void);
 /* End the current Java app: the looper returns, the GL thread joins. Call before loading another. */
-void tl_javaapp_stop(void);
+bool tl_javaapp_stop(void);   /* false: a thread is stuck in guest code; the process must restart for a fresh session */
 
 #endif

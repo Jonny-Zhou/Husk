@@ -84,6 +84,13 @@ check("bar colors native", has("src/java-framework/src/husk/Native.java", "repor
 check("bar colors window report", has("src/java-framework/src/android/view/Window.java", "huskReportBarColors"))
 check("bar colors dvm native", has("src/translation-layer-next/husk-tl-dvm-android.c", "N_reportBarColors"))
 check("panic line extraction", has("src/app/ZCDroid/HuskLog.swift", "crash line:"))
+check("apk switch unload", "husk_native_unload()" in swift and "switching" in swift)
+check("egl surface recreation", has("src/translation-layer-next/husk-tl-dvm-android.c", "recreating the EGL surface"))
+check("force present on resume", has("src/translation-layer-next/husk-tl-dvm-android.c", "force_present"))
+check("bounded stop join", has("src/translation-layer-next/husk-tl-dvm-android.c", "join_bounded"))
+check("surface cycle on host pause", has("src/java-framework/src/husk/AppRunner.java", "surfaceCycle"))
+check("RecentTaskInfo fields", has("src/java-framework/src/android/app/ActivityManager.java", "topActivity, baseActivity, origActivity"))
+check("CHAR_SEQUENCE_CREATOR typed", has("src/java-framework/src/android/text/TextUtils.java", "Parcelable.Creator<CharSequence> CHAR_SEQUENCE_CREATOR"))
 
 print(f"\nfails: {len(fails)}")
 sys.exit(1 if fails else 0)

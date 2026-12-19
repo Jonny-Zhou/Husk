@@ -98,6 +98,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// A portrait game is told its size when the screen is taller than wide, as a landscape one is when it is wider.
     private let portrait: Bool
     private(set) var launched = false
+    private var switching = false
     /// The size, in points, the game was told it has as it started. Every engine but Flutter keeps it for good, so a window
     /// that is resized later scales the picture instead (TLWindowHost).
     private(set) var launchedSize: CGSize?
@@ -766,7 +767,30 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
                 if engine == .java { attachWebHost(fresh: false) }
                 return
             }
-            HuskLog.log("tl", "native: \(loaded ?? "another app") is still loaded; close ZC Droid to start \(apk)")
+            // APK switch (or a relaunch after the engine ended): clear the
+            // old session first so the new app starts fresh. Unloading
+            // joins engine threads, so it runs off the main thread; a
+            // session stuck in guest code cannot be reused -- exit cleanly
+            // and let the host relaunch a fresh core process.
+            guard !switching else { return }
+            switching = true
+            HuskLog.log("tl", "native: switching from \(loaded ?? "ended session") to \(apk); unloading the old session")
+            let w = width, h = height
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let cleared = husk_native_unload()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.switching = false
+                    if cleared {
+                        self.launched = false
+                        self.launch(width: w, height: h)
+                    } else {
+                        HuskLog.log("tl", "native: old session stuck; exiting cleanly for a fresh core process")
+                        HuskLog.markCleanExit("apk switch: stuck engine")
+                        exit(0)
+                    }
+                }
+            }
             return
         }
         // The game plays through the silent switch, like the guest's own audio, and mixes with other audio. Unity games too:
