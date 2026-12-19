@@ -9,8 +9,32 @@
     {
       "idiom": "iphone",
       "size": "20x20",
+      "scale": "2x",
+      "filename": "icon-40-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "idiom": "iphone",
+      "size": "20x20",
       "scale": "3x",
       "filename": "icon-60.png"
+    },
+    {
+      "idiom": "iphone",
+      "size": "20x20",
+      "scale": "3x",
+      "filename": "icon-60-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     },
     {
       "idiom": "iphone",
@@ -21,8 +45,32 @@
     {
       "idiom": "iphone",
       "size": "29x29",
+      "scale": "2x",
+      "filename": "icon-58-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "idiom": "iphone",
+      "size": "29x29",
       "scale": "3x",
       "filename": "icon-87.png"
+    },
+    {
+      "idiom": "iphone",
+      "size": "29x29",
+      "scale": "3x",
+      "filename": "icon-87-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     },
     {
       "idiom": "iphone",
@@ -33,8 +81,32 @@
     {
       "idiom": "iphone",
       "size": "40x40",
+      "scale": "2x",
+      "filename": "icon-80-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "idiom": "iphone",
+      "size": "40x40",
       "scale": "3x",
       "filename": "icon-120.png"
+    },
+    {
+      "idiom": "iphone",
+      "size": "40x40",
+      "scale": "3x",
+      "filename": "icon-120-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     },
     {
       "idiom": "iphone",
@@ -45,8 +117,32 @@
     {
       "idiom": "iphone",
       "size": "60x60",
+      "scale": "2x",
+      "filename": "icon-120-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "idiom": "iphone",
+      "size": "60x60",
       "scale": "3x",
       "filename": "icon-180.png"
+    },
+    {
+      "idiom": "iphone",
+      "size": "60x60",
+      "scale": "3x",
+      "filename": "icon-180-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     },
     {
       "idiom": "ipad",
@@ -57,8 +153,32 @@
     {
       "idiom": "ipad",
       "size": "20x20",
+      "scale": "1x",
+      "filename": "icon-20-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "idiom": "ipad",
+      "size": "20x20",
       "scale": "2x",
       "filename": "icon-40.png"
+    },
+    {
+      "idiom": "ipad",
+      "size": "20x20",
+      "scale": "2x",
+      "filename": "icon-40-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     },
     {
       "idiom": "ipad",
@@ -69,8 +189,32 @@
     {
       "idiom": "ipad",
       "size": "29x29",
+      "scale": "1x",
+      "filename": "icon-29-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "idiom": "ipad",
+      "size": "29x29",
       "scale": "2x",
       "filename": "icon-58.png"
+    },
+    {
+      "idiom": "ipad",
+      "size": "29x29",
+      "scale": "2x",
+      "filename": "icon-58-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     },
     {
       "idiom": "ipad",
@@ -81,8 +225,32 @@
     {
       "idiom": "ipad",
       "size": "40x40",
+      "scale": "1x",
+      "filename": "icon-40-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "idiom": "ipad",
+      "size": "40x40",
       "scale": "2x",
       "filename": "icon-80.png"
+    },
+    {
+      "idiom": "ipad",
+      "size": "40x40",
+      "scale": "2x",
+      "filename": "icon-80-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     },
     {
       "idiom": "ipad",
@@ -93,8 +261,32 @@
     {
       "idiom": "ipad",
       "size": "76x76",
+      "scale": "1x",
+      "filename": "icon-76-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "idiom": "ipad",
+      "size": "76x76",
       "scale": "2x",
       "filename": "icon-152.png"
+    },
+    {
+      "idiom": "ipad",
+      "size": "76x76",
+      "scale": "2x",
+      "filename": "icon-152-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     },
     {
       "idiom": "ipad",
@@ -103,10 +295,34 @@
       "filename": "icon-167.png"
     },
     {
+      "idiom": "ipad",
+      "size": "83.5x83.5",
+      "scale": "2x",
+      "filename": "icon-167-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
       "idiom": "ios-marketing",
       "size": "1024x1024",
       "scale": "1x",
       "filename": "icon-1024.png"
+    },
+    {
+      "idiom": "ios-marketing",
+      "size": "1024x1024",
+      "scale": "1x",
+      "filename": "icon-1024-dark.png",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     }
   ],
   "info": {

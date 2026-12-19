@@ -401,6 +401,11 @@ enum HuskLog {
     /// - Parameter fromStream: true when the line came out of the captured pipe,
     ///   meaning the C side already sent it to os_log itself.
     private static func emit(_ line: String, fromStream: Bool) {
+        // Belt and braces against the old NSLog feedback loop: a captured
+        // line in NSLog's own format ("<date> ZCDroid[pid:tid] [ZCDroid] …")
+        // is our own output coming back through stderr. Drop it rather than
+        // re-emit it nested inside the next line.
+        if fromStream, line.contains("] [ZCDroid] ") { return }
         // Dedupe first: a duplicate line goes nowhere (no ring, no os_log,
         // no file) except into the repeat counter, flushed as one summary
         // line when the content changes or every 1000 repeats.
@@ -435,9 +440,11 @@ enum HuskLog {
         if !fromStream || (!line.contains("[husk-jit]") && !line.contains("[husk-dpy]")) {
             osLog.log("\(line, privacy: .public)")
         }
-        // ZC Droid: every line also carries the [ZCDroid] marker in the system log,
-        // so a Console capture from the ZC host side can be filtered to the core.
-        NSLog("[ZCDroid] %@", line)
+        // No NSLog here: NSLog writes to stderr, which this file captures and
+        // re-emits — that feedback loop nested every line inside the next
+        // until the log was megabytes of prefixes with the real content
+        // rotated away (1.0.1-1.0.3). The osLog Logger above is the system-log
+        // copy; it does not touch stderr.
 
         // Written synchronously with write(2) rather than queued. An async write
         // can still be pending when the process dies, which loses exactly the

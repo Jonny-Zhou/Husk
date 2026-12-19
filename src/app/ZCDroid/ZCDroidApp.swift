@@ -8,7 +8,9 @@
 //   file is absent)
 //     { "package": "com.example.app",
 //       "apkFiles": ["ZCModules/ZCDroid/Apps/com.example.app/base.apk", ...],
-//       "dataDir": "ZCModules/ZCDroid/Apps/com.example.app/data" }
+//       "dataDir": "ZCModules/ZCDroid/Apps/com.example.app/data",
+//       "displayName": "Example",                       (optional, loading screen)
+//       "iconPath": "ZCModules/ZCDroid/Apps/com.example.app/icon.png" }  (optional)
 //   apkFiles/dataDir are relative to Documents and are resolved exactly as
 //   given — no staging prefix is added by the core.
 //   zcdroid://run?package=com.example.app   (re-reads the JSON above)
@@ -51,24 +53,42 @@ enum ZCDroidJIT {
     /// Claim the region if it can be claimed now. Safe to call repeatedly: it does
     /// nothing once the region is held, and it never spends the one-shot prewarm
     /// while no debugger is attached (ZCJIT may attach a moment after spawn).
+    ///
+    /// "Claimed" means a dual mapping is actually held
+    /// (husk_ios_jit_mapping_held). The 1.0.2/1.0.3 gate also accepted
+    /// husk_ios_jit_is_available() and a bare MAP_JIT probe as claimed; both
+    /// can be true with no region allocated (the available flag is set during
+    /// allocation, before its self-test, and the probe munmaps its page), so
+    /// the engine started, its native loads fell back to unblessed MAP_JIT
+    /// pages, and the app's main thread ended seconds later — the exact
+    /// failure the gate exists to prevent. On TXM devices the MAP_JIT probe
+    /// is not even run (Husk's rule: its fault goes to the debugger as a
+    /// stop, and MAP_JIT cannot execute there anyway).
     static func claimIfNeeded() {
-        if claimed || husk_ios_jit_is_available() { claimed = true; return }
+        if husk_ios_jit_mapping_held() { claimed = true; stopPolling(); return }
         if isDebuggerAttached {
             HuskLog.log("jit", "debugger attached; claiming \(jitBytes / (1024 * 1024)) MiB of JIT memory")
             if husk_ios_jit_prewarm(jitBytes) {
                 claimed = true
-                HuskLog.log("jit", "JIT region secured")
+                HuskLog.log("jit", "JIT region secured (dual mapping held)")
                 // RX pages stay valid after detach (Husk does this too): a suspended
                 // debugger left attached would stall the process on its next stop event.
                 husk_ios_jit_detach()
                 HuskLog.log("jit", "debugger detached; the region persists")
                 stopPolling()
-            } else if husk_ios_jit_mapjit_works() {
-                claimed = true
-                HuskLog.log("jit", "no trap servicer answered, but MAP_JIT executes here; the runtime will map its own region")
-                stopPolling()
             } else {
-                HuskLog.log("jit", "JIT prewarm failed: the debugger is attached but is not servicing traps, and MAP_JIT does not execute here")
+                // CS_DEBUGGED flips when debugserver attaches; ZCJIT's script
+                // starts servicing traps a second or two later. A prewarm in
+                // that gap fails its probe — that is a "not yet", not a "no",
+                // and the native side no longer latches the failure. Keep
+                // polling; waitForClaim owns the timeout.
+                HuskLog.log("jit", "JIT prewarm attempt failed (script may not be servicing traps yet); will retry")
+                if !HuskLog.expectsTXM(model: HuskLog.deviceModel), husk_ios_jit_mapjit_works(),
+                   husk_ios_jit_prewarm_self(jitBytes) {
+                    claimed = true
+                    HuskLog.log("jit", "JIT region made by the core itself via MAP_JIT (dual mapping held)")
+                    stopPolling()
+                }
             }
             return
         }
@@ -95,22 +115,32 @@ enum ZCDroidJIT {
         }
     }
 
-    /// Whether the JIT region is held. The engine must not start before this
-    /// is true (Husk's gate): without executable memory the runtime's native
-    /// loads fail and the app's main thread ends within seconds.
-    static var isClaimed: Bool { claimed || husk_ios_jit_is_available() }
+    /// Whether a usable JIT dual mapping is actually held. The engine must
+    /// not start before this is true (Husk's gate): without executable
+    /// memory the runtime's native loads fail and the app's main thread
+    /// ends within seconds. Deliberately NOT husk_ios_jit_is_available():
+    /// that flag is set during allocation, before the region's self-test,
+    /// and survives a failed test unless cleared.
+    static var isClaimed: Bool { husk_ios_jit_mapping_held() }
 
     /// Wait for the claim, polling like startPolling. Returns false on timeout
-    /// (about 20 s); the caller must then refuse to start the engine.
+    /// (about 25 s); the caller must then refuse to start the engine.
     @MainActor
     static func waitForClaim() async -> Bool {
         claimIfNeeded()
         if isClaimed { return true }
-        for _ in 0..<40 {
+        for attempt in 0..<50 {
             try? await Task.sleep(nanoseconds: 500_000_000)
             claimIfNeeded()
-            if isClaimed { return true }
+            if isClaimed {
+                HuskLog.log("jit", "JIT mapping held after ~\(attempt / 2 + 1)s of waiting")
+                return true
+            }
+            if attempt % 8 == 7 {
+                HuskLog.log("jit", "still waiting for JIT mapping (debuggerAttached=\(isDebuggerAttached), attempt \(attempt + 1)/50)")
+            }
         }
+        HuskLog.log("jit", "JIT wait timed out: no dual mapping held (debuggerAttached=\(isDebuggerAttached))")
         return isClaimed
     }
 
@@ -125,6 +155,11 @@ struct ZCDroidLaunch: Decodable {
     var package: String?
     var apkFiles: [String]?
     var dataDir: String?
+    /// Optional (ZC 2.0.0.27+): the APK's display name and its icon (PNG,
+    /// relative to Documents like the other paths), for the loading screen.
+    /// Absent on older hosts — the core falls back to ZC Droid branding.
+    var displayName: String?
+    var iconPath: String?
 }
 
 /// One app ready to run: resolved paths, its engine, and which way up it draws.
@@ -148,6 +183,10 @@ final class ZCDroidModel: ObservableObject {
     @Published var phase: Phase = .waiting("等待 ZC 启动安卓应用…")
     /// The log tail shown with a failure, captured when the failure happened.
     @Published var failureLog = ""
+    /// The APK being launched, for the loading screen (ZC passes these in
+    /// launch.json; nil until a launch file with them is read).
+    @Published var appDisplayName: String?
+    @Published var appIcon: UIImage?
     private var scanning = false
 
     init() {
@@ -229,6 +268,8 @@ final class ZCDroidModel: ObservableObject {
             return
         }
         HuskLog.log("zcdroid", "launch: package=\(package) apks=\(apkPaths) dataDir=\(launch.dataDir ?? "-")")
+        appDisplayName = launch.displayName
+        appIcon = launch.iconPath.flatMap { UIImage(contentsOfFile: Self.resolve($0)) }
 
         scanning = true
         phase = .scanning("正在识别应用…")
@@ -320,7 +361,7 @@ final class ZCDroidModel: ObservableObject {
         phase = .scanning("正在等待 JIT…")
         Task { @MainActor in
             let claimed = await ZCDroidJIT.waitForClaim()
-            HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) jitClaimed=\(claimed) dataDir=\(dataDir)")
+            HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) jitClaimed=\(claimed) jitMappingHeld=\(husk_ios_jit_mapping_held()) dataDir=\(dataDir)")
             guard claimed else {
                 self.fail("JIT 未就绪：等待约 20 秒仍未获得可执行内存，核心没有启动应用。\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
                 return
@@ -389,7 +430,7 @@ struct ZCDroidRootView: View {
             case .waiting(let text):
                 messageView(title: "ZC Droid", text: text, busy: false)
             case .scanning(let text):
-                messageView(title: "ZC Droid", text: text, busy: true)
+                loadingView(text: text)
             case .running(let spec):
                 ZCDroidRunView(spec: spec, model: model)
             case .failed(let text):
@@ -397,6 +438,26 @@ struct ZCDroidRootView: View {
             }
         }
         .statusBarHidden(true)
+    }
+
+    /// The loading screen while an APK is identified and JIT is claimed: the
+    /// app's own icon and name (ZC passes both in launch.json), falling back
+    /// to ZC Droid branding when the host did not provide them.
+    private func loadingView(text: String) -> some View {
+        VStack(spacing: 16) {
+            if let icon = model.appIcon {
+                Image(uiImage: icon)
+                    .resizable()
+                    .frame(width: 88, height: 88)
+                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+            Text(model.appDisplayName ?? "ZC Droid").font(.title2.bold()).foregroundStyle(.white)
+            ProgressView().tint(.white)
+            Text(text)
+                .font(.subheadline).foregroundStyle(.white.opacity(0.75))
+                .multilineTextAlignment(.center)
+        }
+        .padding(24)
     }
 
     private func messageView(title: String, text: String, busy: Bool) -> some View {
@@ -461,7 +522,7 @@ struct ZCDroidRunView: View {
                 VStack {
                     HStack(spacing: 8) {
                         ProgressView().tint(.white)
-                        Text("正在启动 \(spec.package.isEmpty ? "应用" : spec.package)…")
+                        Text("正在启动 \(model.appDisplayName ?? (spec.package.isEmpty ? "应用" : spec.package))…")
                             .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)

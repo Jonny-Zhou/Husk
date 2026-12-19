@@ -467,11 +467,28 @@ HUSK_EXPORT bool husk_ios_jit_prewarm(size_t bytes)
     if (husk_prewarm_done) {
         return husk_prewarmed.rw_addr != NULL;
     }
-    husk_prewarm_done = true;
     husk_prewarmed = husk_ios_jit_allocate_real(bytes);
     fprintf(stderr, "[husk-jit] prewarm %s: %zu bytes\n",
             husk_prewarmed.rw_addr ? "OK" : "FAILED", bytes);
-    return husk_prewarmed.rw_addr != NULL;
+    if (husk_prewarmed.rw_addr != NULL) {
+        husk_prewarm_done = true;
+        return true;
+    }
+    /* A failed attempt must not latch: the debugger can be attached
+     * (CS_DEBUGGED set) a second or two before its script starts servicing
+     * traps, and latching that first failure made every later claim return
+     * false while the gate upstream talked itself into starting anyway.
+     * Leave husk_prewarm_done clear so the next claim retries the allocate. */
+    return false;
+}
+
+/* Whether a usable dual mapping is actually held right now. This — not
+ * g_jit_available, which is set during allocation before the self-test —
+ * is the only honest "the engine may start" signal. */
+HUSK_EXPORT bool husk_ios_jit_mapping_held(void)
+{
+    return husk_prewarmed.rw_addr != NULL && husk_prewarmed.rx_addr != NULL
+        && husk_prewarmed.size > 0;
 }
 
 /*
@@ -686,6 +703,11 @@ static HuskDualMapping husk_ios_jit_allocate_real(size_t bytes)
                  "Refusing to hand it to TCG; QEMU would crash on its first "
                  "generated block instead of failing here.",
                  (unsigned long long)n);
+        /* g_jit_available was set when the mapping was established, before
+         * this test. A released region must not keep reporting available:
+         * the ZC Droid gate once read that stale flag and started the
+         * engine with no region at all. */
+        atomic_store(&g_jit_available, false);
         husk_ios_jit_release(&region);
         return region;
     }

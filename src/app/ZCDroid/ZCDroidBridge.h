@@ -21,6 +21,7 @@ bool husk_ios_jit_prewarm(size_t bytes);
 bool husk_ios_jit_prewarm_self(size_t bytes);
 void husk_ios_jit_detach(void);
 bool husk_ios_jit_is_available(void);
+bool husk_ios_jit_mapping_held(void);
 bool husk_ios_jit_mapjit_works(void);
 void husk_ios_jit_log_footprint(const char *tag);
 
