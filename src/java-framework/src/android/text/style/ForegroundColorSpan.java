@@ -1,6 +1,6 @@
 package android.text.style;
 public class ForegroundColorSpan extends CharacterStyle implements UpdateAppearance, android.text.ParcelableSpan {
-    public ForegroundColorSpan(android.os.Parcel src) { super(); }
+    public ForegroundColorSpan(android.os.Parcel src) { super(); mColor = src.readInt(); }
     private final int mColor;
     public ForegroundColorSpan(int color) { mColor = color; }
     public int getForegroundColor() { return mColor; }

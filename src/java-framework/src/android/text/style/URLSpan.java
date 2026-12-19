@@ -1,6 +1,6 @@
 package android.text.style;
 public class URLSpan extends ClickableSpan implements android.text.ParcelableSpan {
-    public URLSpan(android.os.Parcel src) { super(); }
+    public URLSpan(android.os.Parcel src) { super(); mURL = src.readString(); }
     private final String mURL;
     public URLSpan(String url) { mURL = url; }
     public String getURL() { return mURL; }
