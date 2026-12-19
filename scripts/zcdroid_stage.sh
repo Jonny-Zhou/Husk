@@ -104,7 +104,11 @@ backup = dat + ".orig"
 shutil.copy2(dat, backup)
 try:
     listing = subprocess.run([icupkg, "-l", dat], capture_output=True, text=True, check=True).stdout
-    items = [l.strip() for l in listing.splitlines() if l.strip()]
+    # Newer icupkg versions may print extra columns after the item name; the item
+    # name is the first token. (Taking whole lines once made every item look like a
+    # non-.res file, so nothing was removed.)
+    items = [l.split()[0] for l in listing.splitlines() if l.strip()]
+    print(f"icu_trim_listing_sample: {[l for l in listing.splitlines() if l.strip()][:3]}")
 
     def keep(item):
         if not item.endswith(".res"):
@@ -133,7 +137,7 @@ try:
         raise RuntimeError("dependency closure did not converge")
 
     kept = subprocess.run([icupkg, "-l", tmp], capture_output=True, text=True, check=True).stdout
-    kept_count = len([l for l in kept.splitlines() if l.strip()])
+    kept_count = len([l.split()[0] for l in kept.splitlines() if l.strip()])
     remove_count = len(items) - kept_count
     print(f"icu_trim_detail: icupkg={icupkg} items={len(items)} removed={remove_count}")
     if remove_count == 0:
