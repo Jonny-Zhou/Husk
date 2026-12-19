@@ -39,11 +39,28 @@ enum HuskLog {
     /// mirrors the host's own log layout. Same lines, same synchronous
     /// writes; the original Documents/zcdroid.log stays authoritative.
     private static var mirrorFDs: [Int32] = []
+    private static var mirrorURLs: [URL] = []
 
     static var mirrorLogURLs: [URL] {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return [docs.appendingPathComponent("ZCModules/ZCDroid/Logs/zcdroid.log"),
-                docs.appendingPathComponent("Logs/zcdroid.log")]
+        var urls = [docs.appendingPathComponent("ZCModules/ZCDroid/Logs/zcdroid.log")]
+        // The host's own Logs folder (ZC's Documents/Logs, where ZCSS.log
+        // lives) — NOT this guest's Documents/Logs, which is what a plain
+        // relative "Logs/" resolved to and nobody ever saw. From the
+        // guest's view its Documents is
+        // <host>/Documents/Data/Application/<uuid>/Documents, so the host
+        // Documents is three levels up; LC_HOME_PATH (the host home LC
+        // exports to guests) says the same thing directly when present.
+        if let home = ProcessInfo.processInfo.environment["LC_HOME_PATH"], !home.isEmpty {
+            urls.append(URL(fileURLWithPath: home).appendingPathComponent("Documents/Logs/zcdroid.log"))
+        }
+        let hostDocs = docs.deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        if hostDocs.lastPathComponent == "Documents" {
+            urls.append(hostDocs.appendingPathComponent("Logs/zcdroid.log"))
+        }
+        return urls
     }
     fileprivate static var pipeReadFD: Int32 = -1
 
@@ -118,7 +135,10 @@ enum HuskLog {
             try? FileManager.default.moveItem(at: mirror, to: mprev)
             capFileTail(mprev)
             let fd = open(mirror.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-            if fd >= 0 { mirrorFDs.append(fd) }
+            // Keep the URL beside its fd: a mirror that cannot open (host
+            // Logs outside the guest's reach) must not shift the pairing
+            // rotation relies on.
+            if fd >= 0 { mirrorFDs.append(fd); mirrorURLs.append(mirror) }
         }
 
         redirectStdio()
@@ -187,7 +207,7 @@ enum HuskLog {
             return open(url.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
         }
         logFD = rotate(logFileURL, logFD)
-        mirrorFDs = zip(mirrorLogURLs, mirrorFDs).map { rotate($0.0, $0.1) }
+        mirrorFDs = zip(mirrorURLs, mirrorFDs).map { rotate($0.0, $0.1) }
         bytesWritten = 0
         lastDedupeKey = ""
         repeatCount = 0
@@ -479,6 +499,7 @@ enum HuskLog {
         let model = deviceModel
         let mem = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
 
+        log("boot", "log mirrors : \(mirrorURLs.map { $0.path }.joined(separator: ", "))")
         log("boot", "================ ZC Droid starting ================")
         log("boot", "device      : \(model)")
         log("boot", "system      : \(d.systemName) \(d.systemVersion)")
