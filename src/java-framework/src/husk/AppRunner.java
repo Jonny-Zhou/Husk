@@ -313,10 +313,16 @@ public final class AppRunner {
                 below.huskResume();
             }
         }
-        a.huskStop();
-        a.huskDestroy();
-        // the app ends with its last activity, unless one it started just before (finish(); startActivity(...)) is still to come
-        if (sStack.isEmpty()) sHandler.post(() -> { if (sStack.isEmpty()) Native.exit(); });
+        /* Stop and destroy on a later turn, as Android does (the incoming activity
+           resumes and draws first): destroying in this same turn races messages the
+           app already queued -- a video player's progress tick landing after its
+           service released and nulled the player crashed Fongmi TV on Back. */
+        sHandler.post(() -> {
+            a.huskStop();
+            a.huskDestroy();
+            // the app ends with its last activity, unless one it started just before (finish(); startActivity(...)) is still to come
+            if (sStack.isEmpty()) sHandler.post(() -> { if (sStack.isEmpty()) Native.exit(); });
+        });
     }
     public static void finishAll() { sHandler.post(() -> { while (!sStack.isEmpty()) finishNow(top(), false); }); }
     /** Activity.finishAffinity(): the activity and those under it in the task go; activities it started, above it, stay. */

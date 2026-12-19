@@ -55,8 +55,8 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private(set) var launchedSize: CGSize?
     /// In a floating window rather than full screen: no notch or home indicator to keep clear of.
     var windowed = false
-    /// The edge-swipe Back (both edges): on unless ZC's launch.json says otherwise (`edgeBack`).
-    var edgeBackEnabled = true
+    /// The edge-swipe Back (both edges): removed in 1.0.8, always off.
+    var edgeBackEnabled = false
     /// ZC's launch.json `locale` / `appearance` (absent: the phone's own language
     /// and system appearance). Read at launch; appearance also follows trait flips.
     var localeTag: String?
@@ -193,14 +193,14 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         if newSuperview == nil { webHost?.removeFromSuperview() }
     }
 
-    /// Both screen edges, the system edge zone: a swipe in from either side is Android's Back.
+    /// Edge-swipe Back was removed in 1.0.8 (Jonny, 2026-12-20): swiping in
+    /// from either edge during video playback crashed the TV app on the
+    /// finish teardown race, and the gesture is not worth the risk. The
+    /// recognizers are no longer installed; husk_native_back stays as the
+    /// system-back entry (the host's back button), and launch.json's
+    /// edgeBack is ignored.
     private func installEdgeBack(on view: UIView) {
-        for edge in [UIRectEdge.left, UIRectEdge.right] {
-            let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))
-            back.edges = edge
-            back.delegate = self
-            view.addGestureRecognizer(back)
-        }
+        _ = view
     }
 
     /// Discrete commit, no following animation: on release, an inward drag past 15pt is Back.
@@ -889,8 +889,8 @@ struct TLUnityScreen: UIViewRepresentable {
     var scale: CGFloat = 2
     /// ZC Droid runs inside a ZC window: no notch or home indicator insets.
     var windowed = false
-    /// The edge-swipe Back, from ZC's launch.json (`edgeBack`); on when the host does not say.
-    var edgeBack = true
+    /// The edge-swipe Back: removed in 1.0.8; launch.json's `edgeBack` is ignored.
+    var edgeBack = false
     /// ZC's launch.json `locale` / `appearance`; absent: the phone's own.
     var locale: String?
     var appearance: String?

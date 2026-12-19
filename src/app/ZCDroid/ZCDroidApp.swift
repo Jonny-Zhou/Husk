@@ -11,7 +11,7 @@
 //       "dataDir": "ZCModules/ZCDroid/Apps/com.example.app/data",
 //       "displayName": "Example",                       (optional, loading screen)
 //       "iconPath": "ZCModules/ZCDroid/Apps/com.example.app/icon.png",  (optional)
-//       "edgeBack": true }                              (optional, default on)
+//       "edgeBack": false }                             (optional; ignored since 1.0.8, gesture removed)
 //   apkFiles/dataDir are relative to Documents and are resolved exactly as
 //   given — no staging prefix is added by the core.
 //   zcdroid://run?package=com.example.app   (re-reads the JSON above)
@@ -171,9 +171,9 @@ struct ZCDroidLaunch: Decodable {
     /// Absent on older hosts — the core falls back to ZC Droid branding.
     var displayName: String?
     var iconPath: String?
-    /// Optional: ZC's edge-swipe Back toggle. Absent (hosts that predate the
-    /// toggle) means on; the core reads it once at launch, like the rest of
-    /// this file, so a toggle change applies the next time the app opens.
+    /// Optional: ZC's edge-swipe Back toggle. The gesture was removed in
+    /// 1.0.8 (crash-prone during video playback); the field is still parsed
+    /// for host compatibility and ignored.
     var edgeBack: Bool?
     /// Optional: the locale Android should report, a BCP 47 tag ("zh-Hans-CN").
     /// Absent means the phone's own preferred language.
@@ -326,7 +326,7 @@ final class ZCDroidModel: ObservableObject {
                         return
                     }
                 }
-                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: launch.edgeBack ?? true, locale: launch.locale, appearance: launch.appearance)
+                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: false, locale: launch.locale, appearance: launch.appearance)
             }
         }
     }
