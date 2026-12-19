@@ -36,6 +36,52 @@ public class LocationManager {
     public static final java.lang.String PROVIDERS_CHANGED_ACTION = "android.location.PROVIDERS_CHANGED";
     public static final java.lang.String SETTINGS_FOOTER_DISPLAYED_ACTION = "com.android.settings.location.DISPLAYED_FOOTER";
     public LocationManager(android.content.Context p0, android.location.ILocationManager p1) {}
+    /* 1.0.12: real fixes from the phone's CoreLocation when iOS location is
+     * authorized for the host app (husk.Native.hostLocation); no fix otherwise.
+     * The permission itself is fake-granted like every other, so apps see
+     * enabled providers and simply get no fix when there is none to give. */
+    static android.location.Location huskFix(java.lang.String provider) {
+        double[] v = husk.Native.hostLocation();
+        if (v == null || v.length < 4) return null;
+        android.location.Location l = new android.location.Location(provider != null ? provider : GPS_PROVIDER);
+        l.setLatitude(v[0]); l.setLongitude(v[1]); l.setAccuracy((float) v[2]); l.setTime((long) v[3]);
+        l.setElapsedRealtimeNanos(android.os.SystemClock.elapsedRealtimeNanos());
+        return l;
+    }
+    private static final java.util.ArrayList<android.location.LocationListener> sListeners = new java.util.ArrayList<>();
+    private static Thread sPoll;
+    private static void huskListen(android.location.LocationListener l) {
+        if (l == null) return;
+        synchronized (sListeners) {
+            if (!sListeners.contains(l)) sListeners.add(l);
+            if (sPoll == null) {
+                sPoll = new Thread(() -> {
+                    long last = -1;
+                    for (;;) {
+                        android.location.Location fix = huskFix(GPS_PROVIDER);
+                        java.util.ArrayList<android.location.LocationListener> copy;
+                        synchronized (sListeners) { copy = new java.util.ArrayList<>(sListeners); }
+                        if (copy.isEmpty()) { synchronized (sListeners) { sPoll = null; } return; }
+                        if (fix != null && fix.getTime() != last) {
+                            last = fix.getTime();
+                            for (android.location.LocationListener x : copy) { try { x.onLocationChanged(fix); } catch (Throwable ignored) {} }
+                        }
+                        try { Thread.sleep(5000); } catch (InterruptedException e) { return; }
+                    }
+                }, "husk-location");
+                sPoll.setDaemon(true); sPoll.start();
+            }
+        }
+        android.location.Location now = huskFix(GPS_PROVIDER);
+        if (now != null) { try { l.onLocationChanged(now); } catch (Throwable ignored) {} }
+    }
+    private static void huskUnlisten(android.location.LocationListener l) { synchronized (sListeners) { sListeners.remove(l); } }
+    private static void huskCurrent(java.lang.String provider, java.util.concurrent.Executor ex, java.util.function.Consumer c) {
+        if (c == null) return;
+        android.location.Location fix = huskFix(provider);
+        Runnable r = () -> { try { c.accept(fix); } catch (Throwable ignored) {} };
+        if (ex != null) ex.execute(r); else r.run();
+    }
     public static void disableLocalLocationEnabledCaches() {}
     public static void invalidateLocalLocationEnabledCaches() {}
     public boolean addGpsMeasurementListener(android.location.GpsMeasurementsEvent.Listener p0) { return false; }
@@ -62,9 +108,9 @@ public class LocationManager {
     }
     public java.lang.String[] getBackgroundThrottlingWhitelist() { return (java.lang.String[]) huskProps.get("BackgroundThrottlingWhitelist"); }
     public java.lang.String getBestProvider(android.location.Criteria p0, boolean p1) { return GPS_PROVIDER; }
-    public void getCurrentLocation(android.location.LocationRequest p0, android.os.CancellationSignal p1, java.util.concurrent.Executor p2, java.util.function.Consumer p3) {}
-    public void getCurrentLocation(java.lang.String p0, android.location.LocationRequest p1, android.os.CancellationSignal p2, java.util.concurrent.Executor p3, java.util.function.Consumer p4) {}
-    public void getCurrentLocation(java.lang.String p0, android.os.CancellationSignal p1, java.util.concurrent.Executor p2, java.util.function.Consumer p3) {}
+    public void getCurrentLocation(android.location.LocationRequest p0, android.os.CancellationSignal p1, java.util.concurrent.Executor p2, java.util.function.Consumer p3) { huskCurrent(null, p2, p3); } /* 1.0.12 */
+    public void getCurrentLocation(java.lang.String p0, android.location.LocationRequest p1, android.os.CancellationSignal p2, java.util.concurrent.Executor p3, java.util.function.Consumer p4) { huskCurrent(p0, p3, p4); } /* 1.0.12 */
+    public void getCurrentLocation(java.lang.String p0, android.os.CancellationSignal p1, java.util.concurrent.Executor p2, java.util.function.Consumer p3) { huskCurrent(p0, p2, p3); } /* 1.0.12 */
     public java.lang.String getExtraLocationControllerPackage() { return (java.lang.String) huskProps.get("ExtraLocationControllerPackage"); }
     public java.util.List getGnssAntennaInfos() { return (huskProps.get("GnssAntennaInfos") != null ? (java.util.List) huskProps.get("GnssAntennaInfos") : new java.util.ArrayList()); }
     public int getGnssBatchSize() { return (huskProps.get("GnssBatchSize") instanceof Integer ? (Integer) huskProps.get("GnssBatchSize") : 0); }
@@ -74,9 +120,9 @@ public class LocationManager {
     public android.location.GpsStatus getGpsStatus(android.location.GpsStatus p0) { return null; }
     public android.os.PackageTagsList getIgnoreSettingsAllowlist() { return (android.os.PackageTagsList) huskProps.get("IgnoreSettingsAllowlist"); }
     public java.lang.String[] getIgnoreSettingsWhitelist() { return (java.lang.String[]) huskProps.get("IgnoreSettingsWhitelist"); }
-    public android.location.Location getLastKnownLocation(java.lang.String p0) { return null; }
-    public android.location.Location getLastKnownLocation(java.lang.String p0, android.location.LastLocationRequest p1) { return null; }
-    public android.location.Location getLastLocation() { return (android.location.Location) huskProps.get("LastLocation"); }
+    public android.location.Location getLastKnownLocation(java.lang.String p0) { return huskFix(p0); } /* 1.0.12 */
+    public android.location.Location getLastKnownLocation(java.lang.String p0, android.location.LastLocationRequest p1) { return huskFix(p0); } /* 1.0.12 */
+    public android.location.Location getLastLocation() { return huskFix(GPS_PROVIDER); } /* 1.0.12 */
     public android.location.LocationProvider getProvider(java.lang.String p0) { return null; }
     public java.util.List getProviderPackages(java.lang.String p0) { return new java.util.ArrayList(); }
     public android.location.provider.ProviderProperties getProviderProperties(java.lang.String p0) { return null; }
@@ -117,25 +163,25 @@ public class LocationManager {
     public void removeProximityAlert(android.app.PendingIntent p0) {}
     public void removeTestProvider(java.lang.String p0) {}
     public void removeUpdates(android.app.PendingIntent p0) {}
-    public void removeUpdates(android.location.LocationListener p0) {}
+    public void removeUpdates(android.location.LocationListener p0) { huskUnlisten(p0); } /* 1.0.12 */
     public void requestFlush(java.lang.String p0, android.app.PendingIntent p1, int p2) {}
     public void requestFlush(java.lang.String p0, android.location.LocationListener p1, int p2) {}
     public void requestLocationUpdates(long p0, float p1, android.location.Criteria p2, android.app.PendingIntent p3) {}
-    public void requestLocationUpdates(long p0, float p1, android.location.Criteria p2, android.location.LocationListener p3, android.os.Looper p4) {}
-    public void requestLocationUpdates(long p0, float p1, android.location.Criteria p2, java.util.concurrent.Executor p3, android.location.LocationListener p4) {}
+    public void requestLocationUpdates(long p0, float p1, android.location.Criteria p2, android.location.LocationListener p3, android.os.Looper p4) { huskListen(p3); } /* 1.0.12 */
+    public void requestLocationUpdates(long p0, float p1, android.location.Criteria p2, java.util.concurrent.Executor p3, android.location.LocationListener p4) { huskListen(p4); } /* 1.0.12 */
     public void requestLocationUpdates(android.location.LocationRequest p0, android.app.PendingIntent p1) {}
-    public void requestLocationUpdates(android.location.LocationRequest p0, android.location.LocationListener p1, android.os.Looper p2) {}
-    public void requestLocationUpdates(android.location.LocationRequest p0, java.util.concurrent.Executor p1, android.location.LocationListener p2) {}
+    public void requestLocationUpdates(android.location.LocationRequest p0, android.location.LocationListener p1, android.os.Looper p2) { huskListen(p1); } /* 1.0.12 */
+    public void requestLocationUpdates(android.location.LocationRequest p0, java.util.concurrent.Executor p1, android.location.LocationListener p2) { huskListen(p2); } /* 1.0.12 */
     public void requestLocationUpdates(java.lang.String p0, long p1, float p2, android.app.PendingIntent p3) {}
-    public void requestLocationUpdates(java.lang.String p0, long p1, float p2, android.location.LocationListener p3) {}
-    public void requestLocationUpdates(java.lang.String p0, long p1, float p2, android.location.LocationListener p3, android.os.Looper p4) {}
-    public void requestLocationUpdates(java.lang.String p0, long p1, float p2, java.util.concurrent.Executor p3, android.location.LocationListener p4) {}
+    public void requestLocationUpdates(java.lang.String p0, long p1, float p2, android.location.LocationListener p3) { huskListen(p3); } /* 1.0.12 */
+    public void requestLocationUpdates(java.lang.String p0, long p1, float p2, android.location.LocationListener p3, android.os.Looper p4) { huskListen(p3); } /* 1.0.12 */
+    public void requestLocationUpdates(java.lang.String p0, long p1, float p2, java.util.concurrent.Executor p3, android.location.LocationListener p4) { huskListen(p4); } /* 1.0.12 */
     public void requestLocationUpdates(java.lang.String p0, android.location.LocationRequest p1, android.app.PendingIntent p2) {}
-    public void requestLocationUpdates(java.lang.String p0, android.location.LocationRequest p1, java.util.concurrent.Executor p2, android.location.LocationListener p3) {}
+    public void requestLocationUpdates(java.lang.String p0, android.location.LocationRequest p1, java.util.concurrent.Executor p2, android.location.LocationListener p3) { huskListen(p3); } /* 1.0.12 */
     public void requestSingleUpdate(android.location.Criteria p0, android.app.PendingIntent p1) {}
-    public void requestSingleUpdate(android.location.Criteria p0, android.location.LocationListener p1, android.os.Looper p2) {}
+    public void requestSingleUpdate(android.location.Criteria p0, android.location.LocationListener p1, android.os.Looper p2) { huskListen(p1); } /* 1.0.12 */
     public void requestSingleUpdate(java.lang.String p0, android.app.PendingIntent p1) {}
-    public void requestSingleUpdate(java.lang.String p0, android.location.LocationListener p1, android.os.Looper p2) {}
+    public void requestSingleUpdate(java.lang.String p0, android.location.LocationListener p1, android.os.Looper p2) { huskListen(p1); } /* 1.0.12 */
     public boolean sendExtraCommand(java.lang.String p0, java.lang.String p1, android.os.Bundle p2) { return false; }
     public void setAdasGnssLocationEnabled(boolean p0) { huskProps.put("AdasGnssLocationEnabled", Boolean.valueOf(p0)); }
     public void setAutomotiveGnssSuspended(boolean p0) { huskProps.put("AutomotiveGnssSuspended", Boolean.valueOf(p0)); }

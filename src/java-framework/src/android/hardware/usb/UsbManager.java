@@ -93,10 +93,10 @@ public class UsbManager {
     public void grantPermission(android.hardware.usb.UsbDevice p0) {}
     public void grantPermission(android.hardware.usb.UsbDevice p0, int p1) {}
     public void grantPermission(android.hardware.usb.UsbDevice p0, java.lang.String p1) {}
-    public boolean hasPermission(android.hardware.usb.UsbAccessory p0) { return false; }
-    public boolean hasPermission(android.hardware.usb.UsbAccessory p0, int p1, int p2) { return false; }
-    public boolean hasPermission(android.hardware.usb.UsbDevice p0) { return false; }
-    public boolean hasPermission(android.hardware.usb.UsbDevice p0, java.lang.String p1, int p2, int p3) { return false; }
+    public boolean hasPermission(android.hardware.usb.UsbAccessory p0) { return true; /* 1.0.12: fake-granted; no USB devices exist to misuse */ }
+    public boolean hasPermission(android.hardware.usb.UsbAccessory p0, int p1, int p2) { return true; /* 1.0.12: fake-granted; no USB devices exist to misuse */ }
+    public boolean hasPermission(android.hardware.usb.UsbDevice p0) { return true; /* 1.0.12: fake-granted; no USB devices exist to misuse */ }
+    public boolean hasPermission(android.hardware.usb.UsbDevice p0, java.lang.String p1, int p2, int p3) { return true; /* 1.0.12: fake-granted; no USB devices exist to misuse */ }
     public boolean isFunctionEnabled(java.lang.String p0) { return false; }
     public boolean isUvcGadgetSupportEnabled() { return (huskProps.get("UvcGadgetSupportEnabled") instanceof Boolean ? (Boolean) huskProps.get("UvcGadgetSupportEnabled") : false); }
     public android.os.ParcelFileDescriptor openAccessory(android.hardware.usb.UsbAccessory p0) { return null; }

@@ -83,6 +83,10 @@ void husk_java_set_night_mode(int night);
 void husk_java_resize(int width, int height);
 /* The locale Android reports, as a BCP 47 tag ("zh-Hans-CN"); NULL or "" for the phone's own. Before the launch. */
 void husk_java_set_locale(const char *tag);
+/* A CoreLocation fix for Android's LocationManager: latitude/longitude in degrees,
+   horizontal accuracy in metres, fix time in epoch milliseconds. Call whenever a
+   fix arrives; never called when iOS location is not authorized for the host. */
+void husk_java_set_location(double latitude, double longitude, double accuracy, long long time_ms);
 void husk_java_insert_text(const char *utf8);
 void husk_java_delete_backward(void);
 void husk_java_text_action(void);

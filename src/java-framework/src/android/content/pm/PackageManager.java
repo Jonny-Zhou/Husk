@@ -37,6 +37,67 @@ public class PackageManager {
     private static PackageManager sSelf;
     public static synchronized PackageManager self() { if (sSelf == null) sSelf = new PackageManager(); return sSelf; }
     private static boolean mine(String pkg) { return pkg != null && pkg.equals(husk.Native.packageName()); }
+    /* 1.0.12: the installed-package list an app may read (QUERY_ALL_PACKAGES
+     * is fake-granted like every permission). It answers with the APKs ZC
+     * Droid has installed -- the Apps/<package> folders beside this app's
+     * own data -- plus a stub list of core system packages, as a phone's
+     * list would start. It never reflects iOS apps: the guest can only see
+     * its own Android world. Other packages' entries are shallow (name,
+     * source path, install time from base.apk); only the running app gets
+     * a full manifest read. */
+    private static final String[] SYSTEM_STUBS = {
+        "com.android.systemui", "com.android.settings", "com.android.packageinstaller",
+        "com.android.providers.settings", "com.android.providers.media.module", "com.android.shell",
+        "com.android.inputmethod.latin", "com.android.launcher3", "com.android.dialer",
+        "com.android.contacts", "com.android.calendar", "com.android.documentsui",
+    };
+    private static java.io.File appsRoot() {
+        java.io.File d = new java.io.File(husk.Native.dataDir());
+        /* dataDir is Apps/<pkg>/data/<engine>; the Apps folder is three up.
+         * Walk up until a folder named Apps with a base.apk child appears,
+         * so a layout shift degrades to "only this app" instead of garbage. */
+        for (int i = 0; i < 5 && d != null; i++, d = d.getParentFile()) {
+            if ("Apps".equals(d.getName())) return d;
+        }
+        return null;
+    }
+    private static java.util.ArrayList<String> installedApks() {
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        java.io.File root = appsRoot();
+        if (root != null) {
+            java.io.File[] kids = root.listFiles();
+            if (kids != null) for (java.io.File k : kids) {
+                if (k.isDirectory() && new java.io.File(k, "base.apk").isFile()) out.add(k.getName());
+            }
+        }
+        if (!out.contains(husk.Native.packageName())) out.add(husk.Native.packageName());
+        java.util.Collections.sort(out);
+        return out;
+    }
+    private static boolean stubSystem(String pkg) {
+        if (pkg == null) return false;
+        for (String s : SYSTEM_STUBS) if (s.equals(pkg)) return true;
+        return false;
+    }
+    private static PackageInfo shallowInfo(String pkg, boolean system) {
+        PackageInfo p = new PackageInfo();
+        p.packageName = pkg; p.versionCode = 1; p.versionName = "1.0";
+        ApplicationInfo a = new ApplicationInfo();
+        a.packageName = a.processName = pkg; a.enabled = true;
+        a.flags = system ? ApplicationInfo.FLAG_SYSTEM : 0;
+        a.targetSdkVersion = android.os.Build.VERSION.SDK_INT; a.minSdkVersion = 26;
+        a.nonLocalizedLabel = pkg;
+        java.io.File root = appsRoot();
+        if (root != null && !system) {
+            java.io.File apk = new java.io.File(new java.io.File(root, pkg), "base.apk");
+            if (apk.isFile()) { a.sourceDir = apk.getPath(); p.firstInstallTime = p.lastUpdateTime = apk.lastModified(); }
+        }
+        p.applicationInfo = a;
+        p.signatures = new Signature[] { new Signature("") };
+        p.requestedPermissions = new String[0];
+        p.requestedPermissionsFlags = new int[0];
+        return p;
+    }
     /* the process a component names (android:process: ":x" is the app's own "<package>:x"), the app's process when it names none */
     private static String process(husk.Manifest.Component c) {
         String pkg = husk.Native.packageName();
@@ -63,7 +124,11 @@ public class PackageManager {
             return p;
         }
         if (husk.GooglePackages.is(pkg)) return husk.GooglePackages.packageInfo(pkg);
-        if (!mine(pkg)) throw new NameNotFoundException(pkg);
+        if (stubSystem(pkg)) return shallowInfo(pkg, true);
+        if (!mine(pkg)) {
+            if (installedApks().contains(pkg)) return shallowInfo(pkg, false);
+            throw new NameNotFoundException(pkg);
+        }
         husk.Manifest.read();
         PackageInfo p = new PackageInfo();
         p.packageName = pkg; p.versionCode = husk.Manifest.versionCode; p.versionName = husk.Manifest.versionName != null ? husk.Manifest.versionName : "1.0";
@@ -87,7 +152,11 @@ public class PackageManager {
     public ApplicationInfo getApplicationInfo(String pkg, int flags) throws NameNotFoundException {
         if ("android".equals(pkg)) return getPackageInfo("android", flags).applicationInfo;
         if (husk.GooglePackages.is(pkg)) return husk.GooglePackages.applicationInfo(pkg);
-        if (!mine(pkg)) throw new NameNotFoundException(pkg);
+        if (stubSystem(pkg)) return shallowInfo(pkg, true).applicationInfo;
+        if (!mine(pkg)) {
+            if (installedApks().contains(pkg)) return shallowInfo(pkg, false).applicationInfo;
+            throw new NameNotFoundException(pkg);
+        }
         return ApplicationInfo.self();
     }
     public ApplicationInfo getApplicationInfo(String pkg, ApplicationInfoFlags flags) throws NameNotFoundException { return getApplicationInfo(pkg, 0); }
@@ -206,17 +275,26 @@ public class PackageManager {
     }
     public List<ResolveInfo> queryIntentContentProviders(Intent i, int flags) { return new ArrayList<>(); }
     public Intent getLaunchIntentForPackage(String pkg) {
-        if (!mine(pkg)) return null;
+        if (!mine(pkg)) {
+            /* 1.0.12: another installed APK is launchable in principle; the
+             * intent names its package (ZC switches apps, the guest cannot),
+             * and a system stub is not launchable. */
+            return installedApks().contains(pkg) ? new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg) : null;
+        }
         husk.Manifest.Component c = husk.Manifest.launcher();
         return c == null ? null : new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setClassName(pkg, c.name);
     }
     public Intent getLeanbackLaunchIntentForPackage(String pkg) { return null; }
     public List<PackageInfo> getInstalledPackages(int flags) {
         ArrayList<PackageInfo> l = new ArrayList<>();
-        try { l.add(getPackageInfo(husk.Native.packageName(), flags)); } catch (NameNotFoundException e) {}
+        for (String pkg : installedApks()) {
+            if (mine(pkg)) { try { l.add(getPackageInfo(pkg, flags)); } catch (NameNotFoundException e) {} }
+            else l.add(shallowInfo(pkg, false));
+        }
         try { l.add(getPackageInfo("android", flags)); } catch (NameNotFoundException e) {}
         for (String g : new String[] { husk.GooglePackages.GMS, husk.GooglePackages.VENDING, husk.GooglePackages.GSF, husk.GooglePackages.WEBVIEW })
             try { l.add(getPackageInfo(g, flags)); } catch (NameNotFoundException e) {}
+        for (String s : SYSTEM_STUBS) l.add(shallowInfo(s, true));
         return l;
     }
     public List<PackageInfo> getInstalledPackages(PackageInfoFlags flags) { return getInstalledPackages(0); }

@@ -43,8 +43,8 @@ public class KeyguardManager {
     public boolean inKeyguardRestrictedInputMode() { return false; }
     public boolean isDeviceLocked(int p0) { return false; }
     public boolean isDeviceLocked(int p0, int p1) { return false; }
-    public boolean isDeviceSecure(int p0) { return false; }
-    public boolean isDeviceSecure(int p0, int p1) { return false; }
+    public boolean isDeviceSecure(int p0) { return true; } /* 1.0.12: consistent with the no-arg form */
+    public boolean isDeviceSecure(int p0, int p1) { return true; } /* 1.0.12: consistent with the no-arg form */
     public boolean isValidLockPasswordComplexity(int p0, byte[] p1, int p2) { return false; }
     public boolean isWeakEscrowTokenActive(long p0, android.os.UserHandle p1) { return false; }
     public boolean isWeakEscrowTokenValid(long p0, byte[] p1, android.os.UserHandle p2) { return false; }

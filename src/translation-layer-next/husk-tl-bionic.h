@@ -102,6 +102,14 @@ void tl_set_locale_override(const char *tag);   /* NULL or "" clears it; call be
 void tl_set_surface_config(int orientation, int night);
 int tl_surface_orientation(void);
 int tl_surface_night(void);
+/* The phone's location, when the host may use it (iOS location already
+ * authorized for the host app): latitude/longitude in degrees, horizontal
+ * accuracy in metres, fix time in epoch milliseconds. The host pushes fixes
+ * as CoreLocation delivers them; until the first one (or when location is
+ * not authorized) tl_host_location returns 0 and Android sees no fix --
+ * the permission is granted, the data simply is not there. */
+void tl_set_host_location(double latitude, double longitude, double accuracy, long long time_ms);
+int tl_host_location(double *latitude, double *longitude, double *accuracy, long long *time_ms);
 
 /* The log. */
 void tl_log_line(const char *fmt, ...);

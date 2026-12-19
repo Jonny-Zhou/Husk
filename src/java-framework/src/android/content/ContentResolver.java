@@ -32,7 +32,43 @@ public class ContentResolver {
     public final ContentProviderClient acquireUnstableContentProviderClient(String a) { return acquireContentProviderClient(a); }
     public final Cursor query(Uri u, String[] proj, String sel, String[] args, String sort) { ContentProvider p = provider(u); return p == null ? systemEmpty(u, proj) : p.query(u, proj, sel, args, sort); }
     /** The phone's own providers (media, contacts, calendar...): there is no such data here, so an empty answer, as a phone
-     *  with none would give; an authority nobody has gives null, as on Android. */
+     *  with none would give; an authority nobody has gives null, as on Android.
+     *  1.0.12: sensitive stores (contacts, SMS/MMS, call log, calendar) are fake-empty by policy -- never the phone's real
+     *  data -- but the empty cursor carries the store's usual columns when the app asks for none, so column lookups
+     *  behave as on an empty phone instead of throwing. */
+    private static boolean systemAuthority(String a) {
+        if (a == null) return false;
+        switch (a) {
+        case "media": case "com.android.contacts": case "contacts": case "com.android.calendar": case "call_log": case "sms": case "mms":
+        case "mms-sms": case "downloads": case "user_dictionary": case "com.android.externalstorage.documents": case "com.android.providers.media.documents":
+        case "com.android.providers.downloads.documents": case "telephony": case "icc":
+            return true;
+        default: return false;
+        }
+    }
+    private static String[] defaultColumns(String a) {
+        switch (a) {
+        case "com.android.contacts": case "contacts":
+            return new String[] { "_id", "lookup", "display_name", "display_name_alt", "sort_key", "times_contacted", "last_time_contacted",
+                "starred", "photo_id", "photo_uri", "photo_thumb_uri", "in_visible_group", "has_phone_number", "contact_id",
+                "data1", "data2", "data3", "mimetype", "raw_contact_id", "number", "type", "label", "address", "body" };
+        case "sms": case "mms": case "mms-sms":
+            return new String[] { "_id", "thread_id", "address", "person", "date", "date_sent", "protocol", "read", "status", "type",
+                "subject", "body", "service_center", "locked", "error_code", "seen", "creator", "msg_box", "m_type", "sub" };
+        case "call_log":
+            return new String[] { "_id", "number", "presentation", "date", "duration", "type", "features", "subscription_id",
+                "phone_account_id", "phone_account_component_name", "name", "numbertype", "numberlabel", "countryiso", "geocoded_location", "lookup_uri" };
+        case "com.android.calendar":
+            return new String[] { "_id", "title", "description", "dtstart", "dtend", "duration", "eventTimezone", "eventEndTimezone",
+                "allDay", "calendar_id", "eventLocation", "rrule", "rdate", "availability", "accessLevel", "hasAlarm", "organizer",
+                "name", "calendar_displayName", "calendar_color", "account_name", "account_type", "visible", "begin", "end", "event_id" };
+        case "media":
+            return new String[] { "_id", "_data", "_display_name", "_size", "mime_type", "date_added", "date_modified", "title",
+                "width", "height", "duration", "album", "artist", "bucket_id", "bucket_display_name", "relative_path", "is_pending" };
+        default:
+            return new String[] { "_id" };
+        }
+    }
     private static Cursor systemEmpty(Uri u, String[] proj) {
         String a = u == null ? null : u.getAuthority();
         if (a == null) return null;
@@ -40,7 +76,7 @@ public class ContentResolver {
         case "media": case "com.android.contacts": case "contacts": case "com.android.calendar": case "call_log": case "sms": case "mms":
         case "mms-sms": case "downloads": case "user_dictionary": case "com.android.externalstorage.documents": case "com.android.providers.media.documents":
         case "com.android.providers.downloads.documents": case "telephony": case "icc":
-            return new android.database.MatrixCursor(proj != null ? proj : new String[] { "_id" });
+            return new android.database.MatrixCursor(proj != null ? proj : defaultColumns(a));
         case "settings": {
             String[] cols = proj != null ? proj : new String[] { "name", "value" };
             android.database.MatrixCursor c = new android.database.MatrixCursor(cols);
@@ -73,10 +109,14 @@ public class ContentResolver {
         return path == null ? null : java.net.URLConnection.guessContentTypeFromName(path);
     }
     public String[] getStreamTypes(Uri u, String filter) { return null; }
-    public final Uri insert(Uri u, ContentValues v) { ContentProvider p = provider(u); return p == null ? null : p.insert(u, v); }
+    /* 1.0.12: writes to the phone's own stores report the success a granted
+     * permission would give (a new row's Uri, one row changed) but keep
+     * nothing -- the stores stay fake-empty, so no real contacts/SMS/calendar
+     * data is created or exposed either way. */
+    public final Uri insert(Uri u, ContentValues v) { ContentProvider p = provider(u); if (p != null) return p.insert(u, v); return systemAuthority(u == null ? null : u.getAuthority()) ? Uri.withAppendedPath(u, "1") : null; }
     public final Uri insert(Uri u, ContentValues v, Bundle extras) { return insert(u, v); }
-    public final int update(Uri u, ContentValues v, String sel, String[] args) { ContentProvider p = provider(u); return p == null ? 0 : p.update(u, v, sel, args); }
-    public final int delete(Uri u, String sel, String[] args) { ContentProvider p = provider(u); return p == null ? 0 : p.delete(u, sel, args); }
+    public final int update(Uri u, ContentValues v, String sel, String[] args) { ContentProvider p = provider(u); if (p != null) return p.update(u, v, sel, args); return systemAuthority(u == null ? null : u.getAuthority()) ? 1 : 0; }
+    public final int delete(Uri u, String sel, String[] args) { ContentProvider p = provider(u); if (p != null) return p.delete(u, sel, args); return systemAuthority(u == null ? null : u.getAuthority()) ? 1 : 0; }
     public final int bulkInsert(Uri u, ContentValues[] v) { int n = 0; for (ContentValues c : v) if (insert(u, c) != null) n++; return n; }
     public final Bundle call(Uri u, String method, String arg, Bundle extras) { ContentProvider p = provider(u); return p == null ? null : p.call(method, arg, extras); }
     public final Bundle call(String authority, String method, String arg, Bundle extras) { ContentProvider p; synchronized (sProviders) { p = sProviders.get(authority); } return p == null ? null : p.call(method, arg, extras); }

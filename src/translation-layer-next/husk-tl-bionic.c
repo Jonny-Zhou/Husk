@@ -158,6 +158,22 @@ void tl_set_surface_config(int orientation, int night)
 }
 int tl_surface_orientation(void) { return g_surface_orientation; }
 int tl_surface_night(void) { return g_surface_night; }
+static double g_loc_lat, g_loc_lon, g_loc_acc;
+static long long g_loc_time;
+static int g_loc_have;
+void tl_set_host_location(double latitude, double longitude, double accuracy, long long time_ms)
+{
+    g_loc_lat = latitude; g_loc_lon = longitude; g_loc_acc = accuracy; g_loc_time = time_ms; g_loc_have = 1;
+}
+int tl_host_location(double *latitude, double *longitude, double *accuracy, long long *time_ms)
+{
+    if (!g_loc_have) return 0;
+    if (latitude) *latitude = g_loc_lat;
+    if (longitude) *longitude = g_loc_lon;
+    if (accuracy) *accuracy = g_loc_acc;
+    if (time_ms) *time_ms = g_loc_time;
+    return 1;
+}
 static const char *host_prop(const char *name)
 {
     if (strncmp(name, "persist.sys.", 12) && strcmp(name, "ro.product.locale")) return NULL;

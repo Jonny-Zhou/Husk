@@ -96,6 +96,15 @@ public final class ContextImpl extends Context {
     @Override public boolean stopService(Intent s) { return Services.stop(s); }
     @Override public boolean bindService(Intent s, ServiceConnection c, int flags) { return Services.bind(this, s, c); }
     @Override public void unbindService(ServiceConnection c) { Services.unbind(c); }
+    /* Permission policy (1.0.12): every runtime permission is fake-granted.
+     * checkSelfPermission/checkPermission answer GRANTED, requestPermissions
+     * reports GRANTED for all, AppOps answer MODE_ALLOWED, and the special
+     * gates (notifications, exact alarms, all-files access, overlays, battery
+     * optimization exemption, write-settings) answer yes -- so apps never
+     * stall on a permission flow that has no iOS counterpart to grant. Where
+     * the underlying capability truly is absent the API no-ops safely
+     * instead of failing: AudioRecord reads silence, the camera list is
+     * empty, location returns no fix. Nothing here throws SecurityException. */
     @Override public int checkPermission(String p, int pid, int uid) { return PackageManager.PERMISSION_GRANTED; }
     @Override public Context createPackageContext(String pkg, int flags) throws PackageManager.NameNotFoundException {
         if (pkg.equals(getPackageName()) || "android".equals(pkg)) return this;

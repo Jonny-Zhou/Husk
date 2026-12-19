@@ -106,7 +106,7 @@ public class Environment {
     public static boolean isExternalStorageEmulated(java.io.File p0) { return false; }
     public static boolean isExternalStorageLegacy() { return false; }
     public static boolean isExternalStorageLegacy(java.io.File p0) { return false; }
-    public static boolean isExternalStorageManager(java.io.File p0) { return false; }
+    public static boolean isExternalStorageManager(java.io.File p0) { return true; } /* 1.0.12: fake-granted, as the no-arg form already was */
     public static boolean isExternalStorageRemovable(java.io.File p0) { return false; }
     public static boolean isStandardDirectory(java.lang.String p0) { return false; }
     public static java.io.File maybeTranslateEmulatedPathToInternal(java.io.File p0) { return null; }

@@ -459,6 +459,20 @@ NAT(N_pickDocuments)
 NAT(N_setOrientation) { (void)self; (void)ret; if (A.cfg.set_orientation) A.cfg.set_orientation(a[0].i); return true; }
 NAT(N_nightMode) { (void)self; (void)a; jvalue v; v.j = A.cfg.night_mode ? 1 : 0; *ret = v; return true; }
 NAT(N_hostLocale) { (void)self; (void)a; *ret = L(jstr(tl_host_locale())); return true; }
+/* The phone's location for LocationManager: {latitude, longitude, accuracy metres,
+   fix time epoch ms} as doubles, or null when the host has no authorized fix. */
+NAT(N_hostLocation)
+{
+    (void)self; (void)a;
+    double lat, lon, acc; long long t;
+    if (!tl_host_location(&lat, &lon, &acc, &t)) { *ret = L(NULL); return true; }
+    jobj *arr = tl_jni_new_prim_array('D', 4);
+    arr->refs = 1u << 30;
+    double v[4] = { lat, lon, acc, (double)t };
+    memcpy(arr->arr.data, v, sizeof(v));
+    *ret = L(arr);
+    return true;
+}
 NAT(N_uiModeType) { (void)self; (void)a; *ret = I(A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1); return true; }
 /* 24-hour time as the phone's region and Settings > General > Date & Time choose it: the locale's hour pattern ("j") has no am/pm */
 NAT(N_is24Hour)
@@ -534,6 +548,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "insets", "()[I", N_insets },
     { "nightMode", "()Z", N_nightMode },
     { "hostLocale", "()Ljava/lang/String;", N_hostLocale },
+    { "hostLocation", "()[D", N_hostLocation },
     { "uiModeType", "()I", N_uiModeType },
     { "is24Hour", "()Z", N_is24Hour },
     { NULL, NULL, NULL },

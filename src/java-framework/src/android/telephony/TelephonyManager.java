@@ -8,7 +8,29 @@ public class TelephonyManager {
     public String getSimCountryIso() { return getNetworkCountryIso(); } public String getNetworkOperator() { return ""; } public String getNetworkOperatorName() { return ""; }
     public String getSimOperator() { return ""; } public String getSimOperatorName() { return ""; } public int getNetworkType() { return NETWORK_TYPE_UNKNOWN; } public int getDataNetworkType() { return NETWORK_TYPE_UNKNOWN; }
     public int getCallState() { return CALL_STATE_IDLE; } public int getDataState() { return DATA_DISCONNECTED; } public boolean isNetworkRoaming() { return false; }
-    public String getLine1Number() { return null; } public String getDeviceId() { return null; } public String getImei() { return null; } public String getSubscriberId() { return null; }
+    /* 1.0.12: device identifiers are fake but stable -- derived from the
+     * per-app seed Settings keeps for ANDROID_ID, so an app sees the same
+     * IMEI/IMSI/ICCID on every launch and none of them is the phone's.
+     * The line number stays empty: there is no number to give. */
+    private static long huskSeed() {
+        String id = android.provider.Settings.Secure.getString(null, android.provider.Settings.Secure.ANDROID_ID);
+        long h = 1125899906842597L;
+        if (id != null) for (int i = 0; i < id.length(); i++) h = h * 31 + id.charAt(i);
+        return h & 0x7fffffffffffffffL;
+    }
+    private static String huskDigits(long seed, int n, String prefix) {
+        StringBuilder b = new StringBuilder(prefix);
+        long x = seed;
+        while (b.length() < n - 1) { x = x * 6364136223846793005L + 1442695040888963407L; b.append((char) ('0' + (int) ((x >>> 33) % 10))); }
+        int sum = 0;
+        for (int i = 0; i < b.length(); i++) { int d = b.charAt(i) - '0'; if ((b.length() - i) % 2 == 0) { d *= 2; if (d > 9) d -= 9; } sum += d; }
+        b.append((char) ('0' + (10 - sum % 10) % 10));
+        return b.toString();
+    }
+    static String huskImei() { return huskDigits(huskSeed(), 15, "86"); }
+    static String huskImsi() { return huskDigits(huskSeed() ^ 0x5deece66dL, 15, "460"); }
+    static String huskIccid() { return huskDigits(huskSeed() ^ 0x2545f4914f6cdd1dL, 20, "8986"); }
+    public String getLine1Number() { return null; } public String getDeviceId() { return huskImei(); } public String getImei() { return huskImei(); } public String getSubscriberId() { return huskImsi(); }
     public boolean isVoiceCapable() { return false; } public boolean isSmsCapable() { return false; } public boolean hasCarrierPrivileges() { return false; }
     public int getPhoneCount() { return 0; } public int getActiveModemCount() { return 0; } public void listen(PhoneStateListener l, int events) {}
     public TelephonyManager createForSubscriptionId(int id) { return this; }
@@ -544,7 +566,7 @@ public class TelephonyManager {
     public boolean getDataEnabled(int p0) { return false; }
     public int getDataNetworkType(int p0) { return 0; }
     public android.content.ComponentName getDefaultRespondViaMessageApplication() { return null; }
-    public java.lang.String getDeviceId(int p0) { return null; }
+    public java.lang.String getDeviceId(int p0) { return huskImei(); } /* 1.0.12: fake stable */
     public java.util.List getDevicePolicyOverrideApns(android.content.Context p0) { return new java.util.ArrayList(); }
     public java.lang.String getDeviceSoftwareVersion() { return null; }
     public java.lang.String getDeviceSoftwareVersion(int p0) { return null; }
@@ -563,7 +585,7 @@ public class TelephonyManager {
     public android.util.Pair getHalVersion(int p0) { return null; }
     public java.lang.String getIccAuthentication(int p0, int p1, int p2, java.lang.String p3) { return null; }
     public java.lang.String getIccAuthentication(int p0, int p1, java.lang.String p2) { return null; }
-    public java.lang.String getImei(int p0) { return null; }
+    public java.lang.String getImei(int p0) { return huskImei(); } /* 1.0.12: fake stable */
     public java.util.List getImsPcscfAddresses() { return new java.util.ArrayList(); }
     public java.lang.String getImsPrivateUserIdentity() { return null; }
     public java.util.List getImsPublicUserIdentities() { return new java.util.ArrayList(); }
@@ -641,8 +663,8 @@ public class TelephonyManager {
     public java.lang.String getSimOperatorNumeric() { return null; }
     public java.lang.String getSimOperatorNumeric(int p0) { return null; }
     public java.lang.String getSimOperatorNumericForPhone(int p0) { return null; }
-    public java.lang.String getSimSerialNumber() { return null; }
-    public java.lang.String getSimSerialNumber(int p0) { return null; }
+    public java.lang.String getSimSerialNumber() { return huskIccid(); } /* 1.0.12: fake stable */
+    public java.lang.String getSimSerialNumber(int p0) { return huskIccid(); } /* 1.0.12: fake stable */
     public java.lang.String getSimServiceTable(int p0) { return null; }
     public void getSimServiceTable(int p0, java.util.concurrent.Executor p1, android.os.OutcomeReceiver p2) {}
     public java.util.Collection getSimSlotMapping() { return (huskFill.get("SimSlotMapping") != null ? (java.util.Collection) huskFill.get("SimSlotMapping") : new java.util.ArrayList()); }
@@ -653,7 +675,7 @@ public class TelephonyManager {
     public boolean getSmsReceiveCapableForPhone(int p0, boolean p1) { return false; }
     public boolean getSmsSendCapableForPhone(int p0, boolean p1) { return false; }
     public int getSubIdForPhoneAccount(android.telecom.PhoneAccount p0) { return 0; }
-    public java.lang.String getSubscriberId(int p0) { return null; }
+    public java.lang.String getSubscriberId(int p0) { return huskImsi(); } /* 1.0.12: fake stable */
     public int getSubscriptionId() { return 0; }
     public int getSubscriptionId(android.telecom.PhoneAccountHandle p0) { return 0; }
     public int getSupportedModemCount() { return 0; }

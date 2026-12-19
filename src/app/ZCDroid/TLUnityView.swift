@@ -7,7 +7,43 @@ import SwiftUI
 import UIKit
 import QuartzCore
 import AVFoundation
+import CoreLocation
 import UniformTypeIdentifiers
+
+/// 1.0.12: the phone's location for Android's LocationManager. Fixes are
+/// pushed to the core only while iOS location is already authorized for
+/// the host app; authorization is never requested from here (the Android
+/// permission is fake-granted, and an app that gets no fix behaves as on
+/// a phone with location off). The host (ZC) owns the usage description
+/// and the prompt; until it grants, Android simply sees no fix.
+final class HuskLocationFeed: NSObject, CLLocationManagerDelegate {
+    static let shared = HuskLocationFeed()
+    private let manager = CLLocationManager()
+    private var started = false
+    func start() {
+        guard !started else { return }
+        started = true
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.distanceFilter = 25
+        push(manager.location)
+        if manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways {
+            manager.startUpdatingLocation()
+        }
+    }
+    private func push(_ location: CLLocation?) {
+        guard let location, location.horizontalAccuracy >= 0 else { return }
+        husk_java_set_location(location.coordinate.latitude, location.coordinate.longitude,
+                               location.horizontalAccuracy, Int64(location.timestamp.timeIntervalSince1970 * 1000))
+    }
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) { push(locations.last) }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways {
+            manager.startUpdatingLocation()
+            push(manager.location)
+        }
+    }
+}
 
 /// The engines the native runtime drives. Both draw into a CAMetalLayer through ANGLE. Starting a different APK
 /// stops the current session first.
@@ -683,6 +719,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             // Husk's Dalvik runtime: libcore, ICU and Husk's Java framework, carried in the app.
             husk_java_set_runtime((Bundle.main.resourcePath ?? "") + "/java-runtime", Float(contentScaleFactor))
             husk_java_set_locale(localeTag ?? "")
+            HuskLocationFeed.shared.start()
             husk_java_set_night_mode(effectiveNight ? 1 : 0)
             // The status bar, notch and home indicator, in surface pixels: the app's window keeps its content out of them.
             applyInsets(force: true)

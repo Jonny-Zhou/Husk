@@ -10,7 +10,7 @@ public class Location implements android.os.Parcelable {
     public static final int FORMAT_MINUTES = 1;
     public static final int FORMAT_SECONDS = 2;
     public Location(android.location.Location p0) {}
-    public Location(java.lang.String p0) {}
+    public Location(java.lang.String p0) { huskProps.put("Provider", p0); } /* 1.0.12: the provider a fix was built for */
     /* "[-]D[:M[:S]]" to degrees, and back (FORMAT_DEGREES 0, FORMAT_MINUTES 1, FORMAT_SECONDS 2), as AOSP formats them */
     public static double convert(java.lang.String p0) {
         if (p0 == null) throw new NullPointerException("coordinate");

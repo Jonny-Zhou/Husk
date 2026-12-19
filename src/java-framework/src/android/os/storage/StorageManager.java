@@ -74,8 +74,8 @@ public class StorageManager {
     public static final java.lang.String UUID_SYSTEM = "system";
     public static java.util.UUID UUID_SYSTEM_ = java.util.UUID.fromString("5d258386-e60d-59e3-826d-0089cdd42cc0");
     public StorageManager(android.content.Context p0, android.os.Looper p1) { this(); }
-    public static boolean checkPermissionAndAppOp(android.content.Context p0, boolean p1, int p2, int p3, java.lang.String p4, java.lang.String p5, java.lang.String p6, int p7) { return false; }
-    public static boolean checkPermissionAndCheckOp(android.content.Context p0, boolean p1, int p2, int p3, java.lang.String p4, java.lang.String p5, int p6) { return false; }
+    public static boolean checkPermissionAndAppOp(android.content.Context p0, boolean p1, int p2, int p3, java.lang.String p4, java.lang.String p5, java.lang.String p6, int p7) { return true; } /* 1.0.12: fake-granted */
+    public static boolean checkPermissionAndCheckOp(android.content.Context p0, boolean p1, int p2, int p3, java.lang.String p4, java.lang.String p5, int p6) { return true; } /* 1.0.12: fake-granted */
     public static java.lang.String convert(java.util.UUID p0) { return null; }
     public static java.util.UUID convert(java.lang.String p0) { return null; }
     public static android.os.storage.StorageManager from(android.content.Context p0) { return null; }
@@ -94,7 +94,7 @@ public class StorageManager {
     public void allocateBytes(java.io.FileDescriptor p0, long p1, int p2) {}
     public void allocateBytes(java.util.UUID p0, long p1, int p2) {}
     public long benchmark(java.lang.String p0) { return 0L; }
-    public boolean checkPermissionReadImages(boolean p0, int p1, int p2, java.lang.String p3, java.lang.String p4) { return false; }
+    public boolean checkPermissionReadImages(boolean p0, int p1, int p2, java.lang.String p3, java.lang.String p4) { return true; } /* 1.0.12: fake-granted */
     public long computeStorageCacheBytes(java.io.File p0) { return 0L; }
     public void disableUsbMassStorage() {}
     public void enableUsbMassStorage() {}

@@ -211,7 +211,7 @@ public class PowerManager {
     public boolean isDeviceIdleMode() { return false; }
     public boolean isDeviceLightIdleMode() { return false; }
     public boolean isExemptFromLowPowerStandby() { return false; }
-    public boolean isIgnoringBatteryOptimizations(java.lang.String p0) { return false; }
+    public boolean isIgnoringBatteryOptimizations(java.lang.String p0) { return true; } /* 1.0.12: permissions are fake-granted; no battery-optimization gate exists here */
     public boolean isInteractive(int p0) { return false; }
     public boolean isLightDeviceIdleMode() { return false; }
     public boolean isLowPowerStandbyEnabled() { return (huskFill.get("LowPowerStandbyEnabled") instanceof Boolean ? (Boolean) huskFill.get("LowPowerStandbyEnabled") : false); }
