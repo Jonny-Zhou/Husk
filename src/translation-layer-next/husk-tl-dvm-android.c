@@ -29,6 +29,7 @@
 #include "husk-tl-ld.h"
 
 void tl_nwindow_configure(int w, int h, void *layer);
+void tl_nwindow_resize(int w, int h);
 void *tl_nwindow_get(void);
 
 static struct {
@@ -411,6 +412,12 @@ void tl_javaapp_resize(int w, int h)
     if (A.cfg.width == w && A.cfg.height == h) return;
     tl_log_line("javaapp: surface resized %dx%d -> %dx%d", A.cfg.width, A.cfg.height, w, h);
     A.cfg.width = w; A.cfg.height = h;
+    /* The EGL window surface must follow: without this the drawable keeps
+       the launch size while the viewport and the Java bitmap take the new
+       one, and a rotated app draws into the bottom strip of the old
+       framebuffer with its right side clipped (2048, 1.0.12). Flutter's
+       resize already did this; the Java path never did. */
+    tl_nwindow_resize(w, h);
     tl_set_surface_config(w > h ? 2 : 1, A.cfg.night_mode ? 1 : 0);
     tl_javaapp_touch(8, 0, 0, 0);   /* wake the main thread: ViewRoot sees the new size next frame */
 }

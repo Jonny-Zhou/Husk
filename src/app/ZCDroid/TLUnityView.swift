@@ -552,8 +552,28 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private func presentation() -> (w: Int, h: Int, mode: PresentationMode, rect: CGRect) {
         let bw = Int((bounds.width * contentScaleFactor).rounded())
         let bh = Int((bounds.height * contentScaleFactor).rounded())
-        guard orientationLocked, bw != bh else { return (bw, bh, .upright, bounds) }
-        if wantsLandscape {
+        guard bw != bh else { return (bw, bh, .upright, bounds) }
+        // 1.0.13: a follow app takes the INTERFACE's shape, not the raw
+        // bounds shape. Inside ZC the guest window can be resized to
+        // landscape dimensions while the scene stays portrait (the phone
+        // turned, the host window did not); feeding that swapped size to
+        // the engine rotated a portrait game into a cropped corner. When
+        // the bounds shape disagrees with the interface orientation, the
+        // surface keeps the interface's shape and letterboxes upright,
+        // centred — the same compensation a locked app gets. When the
+        // interface itself turns (standalone, or the host turning the
+        // window), bounds and interface agree and the app resizes with a
+        // real configuration change, as Android would.
+        var locked = orientationLocked
+        var landscape = wantsLandscape
+        if !locked, let iface = window?.windowScene?.interfaceOrientation, iface != .unknown {
+            if iface.isLandscape != (bw > bh) {
+                locked = true
+                landscape = iface.isLandscape
+            }
+        }
+        guard locked else { return (bw, bh, .upright, bounds) }
+        if landscape {
             if bw > bh { return (bw, bh, .upright, bounds) }
             // Landscape surface in a portrait window: fit the width, centre.
             let rectH = bounds.width * CGFloat(bw) / CGFloat(bh)
@@ -584,7 +604,11 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let webFrame = CGRect(x: frame.minX + rect.minX, y: frame.minY + rect.minY, width: rect.width, height: rect.height)
         if let webHost, webHost.frame != webFrame { webHost.frame = webFrame }
         if let metal = layer as? CAMetalLayer {
-            metal.position = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+            // The layer's position lives in superview coordinates: centre it
+            // on the presentation rect within the FRAME, not the bounds —
+            // centring on the bounds shifts the picture by the frame origin
+            // whenever the host window is offset (1.0.13).
+            metal.position = CGPoint(x: frame.minX + rect.midX, y: frame.minY + rect.midY)
             switch mode {
             case .rotatedTopRight:
                 metal.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
