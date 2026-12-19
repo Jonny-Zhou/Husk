@@ -107,7 +107,7 @@ jobs:
 
           启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
 
-          本版修复：横屏画面偏移（MarcoTV 横屏上半黑屏、内容沉底）——Metal 图层改为子图层且尺寸恒为画面形状，帧缓冲与 EGL 表面尺寸全模式一致，横屏内容从顶部铺满窗口；信箱模式不再改动窗口尺寸。热门应用基准轮（微信/QQ/支付宝/抖音/微博/淘宝/京东/拼多多 + OneApp）：逐包静态差集补齐共享框架缺口——ICU 日期/数字格式补全（DateTimePatternGenerator、HourCycle、MeasureUnit、Gregorian/BuddhistCalendar、骨架格式化）、RenderNode 隐藏方法、SSLSockets 签名修正、NinePatchDrawable/Typeface.Builder/DisplayCutout 构造、Gnss 回调抽象方法、Os.getxattr/inet_pton/mmap/poll、隐藏 API 反射面占位（IActivityManager、PackageParser、servertransaction、WebViewProvider 等）、HwTelephonyManager、BatteryStats、SIP 占位、注解占位。微信 8.0.81 arm64 类覆盖缺口为 0。含此前全部修复：没声明方向的应用跟随窗口形状、转屏原生窗口同步缩放、崩溃上报库无操作、权限假授权、崩溃诊断、中文语言、跟随系统外观、圆角裁切、安全区上报、后台恢复、安卓导航栏返回入口。
+          本版修复：横屏画面偏移（MarcoTV 横屏上半黑屏、内容沉底）——Metal 图层改为子图层且尺寸恒为画面形状，帧缓冲与 EGL 表面尺寸全模式一致，横屏内容从顶部铺满窗口；信箱模式不再改动窗口尺寸。热门应用基准轮（微信/QQ/支付宝/抖音/微博/淘宝/京东/拼多多 + OneApp）：逐包静态差集补齐共享框架缺口——ICU 日期/数字格式补全（DateTimePatternGenerator、HourCycle、MeasureUnit、Gregorian/BuddhistCalendar、骨架格式化）、RenderNode 隐藏方法、SSLSockets 签名修正、NinePatchDrawable/Typeface.Builder/DisplayCutout 构造、Gnss 回调抽象方法、Os.getxattr/inet_pton/mmap/poll、隐藏 API 反射面占位（IActivityManager、PackageParser、servertransaction、WebViewProvider 等）、HwTelephonyManager、BatteryStats、SIP 占位、注解占位。微信 8.0.81 arm64 类覆盖缺口为 0。沉浸栏：应用的状态栏/导航栏颜色与可见性上报宿主（bar-colors.json），宿主栏随应用配色。顶部安全区与宿主对齐：上报的顶部内边距按安卓状态栏高度（24dp），应用内容不再被灵动岛安全区压低。崩溃诊断增强：上次运行的 panic/fatal 原因行在开机日志中单独列出。含此前全部修复：没声明方向的应用跟随窗口形状、转屏原生窗口同步缩放、崩溃上报库无操作、权限假授权、中文语言、跟随系统外观、圆角裁切、安全区上报、后台恢复、安卓导航栏返回入口。
 
           注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
