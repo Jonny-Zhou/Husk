@@ -4,7 +4,7 @@ package android.icu.util;
 public class TimeZone {
     private final java.util.TimeZone zone;
 
-    protected TimeZone(java.util.TimeZone z) { zone = z; }
+    public TimeZone(java.util.TimeZone z) { zone = z; }
 
     public java.util.TimeZone toJavaTimeZone() { return zone; }
     public String getID() { return zone.getID(); }

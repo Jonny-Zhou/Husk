@@ -38,7 +38,7 @@ public class BreakIterator {
     }
     public CharacterIterator getText() { return new java.text.StringCharacterIterator(text); }
 
-    private boolean isBoundary(int i) {
+    private boolean boundaryAt(int i) {
         if (i <= 0 || i >= text.length()) return true;
         if (!wordMode) return true;
         char a = text.charAt(i - 1), b = text.charAt(i);
@@ -52,7 +52,7 @@ public class BreakIterator {
     public int next() {
         if (pos >= text.length()) return DONE;
         int i = pos + 1;
-        while (i < text.length() && !isBoundary(i)) i++;
+        while (i < text.length() && !boundaryAt(i)) i++;
         pos = i;
         return pos;
     }
@@ -64,7 +64,7 @@ public class BreakIterator {
     public int previous() {
         if (pos <= 0) return DONE;
         int i = pos - 1;
-        while (i > 0 && !isBoundary(i)) i--;
+        while (i > 0 && !boundaryAt(i)) i--;
         pos = i;
         return pos;
     }
@@ -78,7 +78,7 @@ public class BreakIterator {
     }
     public boolean isBoundary(int offset) {
         if (offset < 0 || offset > text.length()) return false;
-        return isBoundary(offset);
+        return boundaryAt(offset);
     }
     public int getRuleStatus() { return WORD_NONE; }
     public int[] getRuleStatusVec() { return new int[] { WORD_NONE }; }
