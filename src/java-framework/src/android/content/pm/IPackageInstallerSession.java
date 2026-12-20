@@ -32,7 +32,7 @@ public interface IPackageInstallerSession extends android.os.IInterface {
     void requestUserPreapproval(PackageInstaller.PreapprovalDetails details, android.content.IIntentSender statusReceiver) throws android.os.RemoteException;
 
     /** The session in this process, backed by PackageInstaller's staging state. */
-    final class Local extends Stub {
+    class Local extends Stub {
         private final int mId;
         public Local(int id) { mId = id; }
         public int sessionId() { return mId; }
@@ -132,9 +132,9 @@ public interface IPackageInstallerSession extends android.os.IInterface {
         public void setStagingProgress(float progress) {}
         public String[] getNames() { return new String[0]; }
         public void removeSplit(String splitName) {}
-        public android.os.ParcelFileDescriptor openRead(String name) { return null; }
-        public android.os.ParcelFileDescriptor openWrite(String name, long offsetBytes, long lengthBytes) { return null; }
-        public void write(String name, long offsetBytes, long lengthBytes, android.os.ParcelFileDescriptor fd) {}
+        public android.os.ParcelFileDescriptor openRead(String name) throws android.os.RemoteException { return null; }
+        public android.os.ParcelFileDescriptor openWrite(String name, long offsetBytes, long lengthBytes) throws android.os.RemoteException { return null; }
+        public void write(String name, long offsetBytes, long lengthBytes, android.os.ParcelFileDescriptor fd) throws android.os.RemoteException {}
         public void close() {}
         public void abandon() {}
         public void commit(android.content.IIntentSender statusReceiver, boolean forTransfer) {}

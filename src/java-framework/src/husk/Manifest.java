@@ -221,7 +221,7 @@ public final class Manifest {
     /** Android's intent-filter match: the action (an intent without one passes any filter that lists one), then the data --
      *  an intent with a URI needs a filter naming its scheme (and host, when the filter names hosts), one without needs a
      *  filter without schemes. */
-    static boolean matches(Filter f, android.content.Intent i) {
+    public static boolean matches(Filter f, android.content.Intent i) {
         String action = i.getAction();
         if (action != null ? !f.actions.contains(action) : f.actions.isEmpty()) return false;
         android.net.Uri d = i.getData();
@@ -242,7 +242,7 @@ public final class Manifest {
             java.util.zip.ZipEntry e = z.getEntry("AndroidManifest.xml");
             if (e == null) return null;
             byte[] d;
-            try (java.io.InputStream in = z.getInputStream(e)) { d = in.readAllBytes(); }
+            try (java.io.InputStream in = z.getInputStream(e)) { java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(); byte[] buf = new byte[8192]; int n; while ((n = in.read(buf)) > 0) bos.write(buf, 0, n); d = bos.toByteArray(); }
             Archive a = new Archive();
             XmlBlock.Parser p = new XmlBlock(d, "AndroidManifest.xml").newParser();
             Component cur = null; Filter filter = null;

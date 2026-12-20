@@ -1,7 +1,7 @@
 package husk;
 
 import android.content.res.AssetManager;
-import android.content.res.NotFoundException;
+import android.content.res.Resources.NotFoundException;
 import android.content.res.ResTable;
 import android.content.res.Resources;
 import android.content.res.XmlBlock;
@@ -51,7 +51,7 @@ public final class ArchiveResources extends Resources {
             ZipFile z = zip();
             ZipEntry e = z.getEntry(path);
             if (e == null) return null;
-            try (InputStream in = z.getInputStream(e)) { return in.readAllBytes(); }
+            try (InputStream in = z.getInputStream(e)) { java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(); byte[] buf = new byte[8192]; int n; while ((n = in.read(buf)) > 0) bos.write(buf, 0, n); return bos.toByteArray(); }
         } catch (Exception e) { return null; }
     }
 

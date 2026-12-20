@@ -233,14 +233,14 @@ public class ApplicationInfo extends PackageItemInfo implements android.os.Parce
     public boolean isExternal() { return (flags & FLAG_EXTERNAL_STORAGE) != 0; }
     public boolean isInstantApp() { return (privateFlags & PRIVATE_FLAG_INSTANT) != 0; }
     public boolean isInternal() { return !isExternal(); }
-    public boolean isNotLaunched() { return (privateFlags & PRIVATE_FLAG_NOT_LAUNCHED) != 0; }
+    public boolean isNotLaunched() { return (privateFlagsExt & PRIVATE_FLAG_EXT_NOT_LAUNCHED) != 0; }
     public boolean isOdm() { return (privateFlags & PRIVATE_FLAG_ODM) != 0; }
     public boolean isOem() { return (privateFlags & PRIVATE_FLAG_OEM) != 0; }
     public boolean isOnBackInvokedCallbackEnabled() { return false; }
     public boolean isPartiallyDirectBootAware() { return (privateFlags & PRIVATE_FLAG_PARTIALLY_DIRECT_BOOT_AWARE) != 0; }
     public boolean isPrivilegedApp() { return (privateFlags & PRIVATE_FLAG_PRIVILEGED) != 0; }
     public boolean isProduct() { return (privateFlags & PRIVATE_FLAG_PRODUCT) != 0; }
-    public boolean isProfileable() { return (privateFlags & PRIVATE_FLAG_PROFILEABLE) != 0; }
+    public boolean isProfileable() { return (privateFlags & PRIVATE_FLAG_PROFILEABLE_BY_SHELL) != 0 || (privateFlagsExt & PRIVATE_FLAG_EXT_PROFILEABLE) != 0; }
     public boolean isRequiredForSystemUser() { return (privateFlags & PRIVATE_FLAG_REQUIRED_FOR_SYSTEM_USER) != 0; }
     public boolean isSignedWithPlatformKey() { return (privateFlags & PRIVATE_FLAG_SIGNED_WITH_PLATFORM_KEY) != 0; }
     public boolean isStaticSharedLibrary() { return (privateFlags & PRIVATE_FLAG_STATIC_SHARED_LIBRARY) != 0; }

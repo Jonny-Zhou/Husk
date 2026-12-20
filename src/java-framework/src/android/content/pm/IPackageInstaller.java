@@ -14,7 +14,7 @@ public interface IPackageInstaller extends android.os.IInterface {
     void unregisterCallback(IPackageInstallerCallback callback) throws android.os.RemoteException;
 
     /** The installer in this process. */
-    final class Local extends Stub {
+    class Local extends Stub {
         @Override public int createSession(PackageInstaller.SessionParams params, String installerPackageName, int userId) {
             if (params != null && params.appPackageName == null && installerPackageName != null) { /* the target stays the params' own */ }
             return PackageInstaller.huskCreateSession(params);
@@ -55,7 +55,7 @@ public interface IPackageInstaller extends android.os.IInterface {
         }
         public android.os.IBinder asBinder() { return this; }
         public int createSession(PackageInstaller.SessionParams params, String installerPackageName, int userId) { return -1; }
-        public IPackageInstallerSession openSession(int sessionId) { return null; }
+        public IPackageInstallerSession openSession(int sessionId) throws android.os.RemoteException { return null; }
         public PackageInstaller.SessionInfo getSessionInfo(int sessionId) { return null; }
         public java.util.List<PackageInstaller.SessionInfo> getAllSessions(int userId) { return new java.util.ArrayList<>(); }
         public java.util.List<PackageInstaller.SessionInfo> getMySessions(String installerPackageName, int userId) { return new java.util.ArrayList<>(); }

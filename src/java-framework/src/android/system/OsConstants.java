@@ -40,7 +40,7 @@ public final class OsConstants {
     public static final int MAP_SHARED = 1, MAP_PRIVATE = 2, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20,
         MAP_ANON = 0x20, MAP_NORESERVE = 0x4000, MAP_POPULATE = 0x8000, MAP_LOCKED = 0x2000;
     public static final int F_GETFD = 1, F_SETFD = 2, F_GETFL = 3, F_SETFL = 4, F_GETLK = 5,
-        F_SETLK = 6, F_SETLKW = 7, F_GETOWN = 9, F_SETOWN = 15, FD_CLOEXEC = 1;
+        F_DUPFD = 0, F_SETLK = 6, F_SETLKW = 7, F_GETOWN = 9, F_SETOWN = 15, FD_CLOEXEC = 1;
     public static final int POLLIN = 1, POLLPRI = 2, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32;
     public static final int SIGHUP = 1, SIGINT = 2, SIGQUIT = 3, SIGILL = 4, SIGTRAP = 5,
         SIGABRT = 6, SIGBUS = 7, SIGFPE = 8, SIGKILL = 9, SIGUSR1 = 10, SIGSEGV = 11, SIGUSR2 = 12,

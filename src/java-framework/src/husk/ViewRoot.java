@@ -510,7 +510,7 @@ public final class ViewRoot implements ViewParent {
         android.widget.ListView list = new android.widget.ListView(ctx);
         box.addView(header);
         box.addView(list, new android.widget.LinearLayout.LayoutParams(-1, 0, 1f));
-        final PopupWindow popup = new PopupWindow(box, (int) (280 * density), (int) (mH * 0.6f), true);
+        final android.widget.PopupWindow popup = new android.widget.PopupWindow(box, (int) (280 * density), (int) (mH * 0.6f), true);
         popup.setOutsideTouchable(true);
         final java.util.ArrayList<MenuImpl.Item> shown = new java.util.ArrayList<>();
         final MenuImpl[] current = { root };

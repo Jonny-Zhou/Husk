@@ -14,7 +14,7 @@ public interface IPackageManager extends android.os.IInterface {
     java.util.List<ResolveInfo> queryIntentActivities(Intent intent, String resolvedType, long flags, int userId) throws android.os.RemoteException;
 
     /** The package manager in this process. */
-    final class Local extends Stub {
+    class Local extends Stub {
         @Override public IPackageInstaller getPackageInstaller() { return new IPackageInstaller.Local(); }
         @Override public boolean isPackageAvailable(String packageName, int userId) { return PackageManager.knownPackage(packageName); }
         @Override public PackageInfo getPackageInfo(String packageName, long flags, int userId) {
