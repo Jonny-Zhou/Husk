@@ -404,7 +404,7 @@ public class MediaPlayer implements AudioRouting {
     public TrackInfo[] getTrackInfo() {
         if (mNative != 0 && mHasVideo) return new TrackInfo[] { new TrackInfo(TrackInfo.MEDIA_TRACK_TYPE_VIDEO, MediaFormat.createVideoFormat("video/avc", mVWidth, mVHeight)), new TrackInfo(TrackInfo.MEDIA_TRACK_TYPE_AUDIO, null) };
         return new TrackInfo[] { new TrackInfo() };
-    } }
+    }
     public void selectTrack(int i) {} public void deselectTrack(int i) {}
     public void addTimedTextSource(String path, String mime) {}
     public void setOnCompletionListener(OnCompletionListener l) { mOnCompletion = l; }
