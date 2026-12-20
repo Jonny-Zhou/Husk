@@ -493,26 +493,6 @@ void tl_javaapp_set_night_mode(bool night)
     tl_set_surface_config(A.cfg.width > A.cfg.height ? 2 : 1, night ? 1 : 0);
     tl_javaapp_touch(8, 0, 0, 0);
 }
-void tl_javaapp_resize(int w, int h)
-{
-    if (w <= 0 || h <= 0) return;
-    if (A.cfg.width == w && A.cfg.height == h) return;
-    tl_log_line("javaapp: surface resized %dx%d -> %dx%d", A.cfg.width, A.cfg.height, w, h);
-    A.cfg.width = w; A.cfg.height = h;
-    /* the native window follows too: ANativeWindow_getWidth and the composited
-       pbuffers read it, and left at the launch size they stretched every
-       frame after a rotation */
-    { void tl_nwindow_resize(int, int); tl_nwindow_resize(w, h); }
-    tl_set_surface_config(w > h ? 2 : 1, A.cfg.night_mode ? 1 : 0);
-    tl_javaapp_touch(8, 0, 0, 0);   /* wake the main thread: ViewRoot sees the new size next frame */
-}
-void tl_javaapp_set_night_mode(bool night)
-{
-    if (A.cfg.night_mode == night) return;
-    A.cfg.night_mode = night;
-    tl_set_surface_config(A.cfg.width > A.cfg.height ? 2 : 1, night ? 1 : 0);
-    tl_javaapp_touch(8, 0, 0, 0);
-}
 NAT(N_pollText)
 {
     (void)self; (void)a;

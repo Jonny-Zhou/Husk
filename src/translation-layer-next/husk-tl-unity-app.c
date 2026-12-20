@@ -759,33 +759,6 @@ void husk_native_back(void)
     tl_log_line("native back: KEYCODE_BACK sent (engine %d)", A.engine);
 }
 
-/* The edge-swipe Back, for every engine: KEYCODE_BACK (4) down+up through the engine's own key
- * entry -- the same entries its controller and keyboard input already use. */
-void husk_native_back(void)
-{
-    if (atomic_load(&A.state) != HUSK_UNITY_RUNNING) return;
-    switch (A.engine) {
-    case ENGINE_JAVA: tl_javaapp_back(); break;
-    case ENGINE_FLUTTER: tl_flutter_back(); break;
-    case ENGINE_COCOS: tl_cocos_key_down(4); break;   /* cocos2d-x has only nativeKeyDown; one call is the whole press, as its gamepad B does */
-    case ENGINE_SDL: tl_sdl_key(4, true); tl_sdl_key(4, false); break;
-    case ENGINE_GODOT: tl_godot_key(4, true); tl_godot_key(4, false); break;
-    case ENGINE_GAMEMAKER: tl_gm_key(4, true); tl_gm_key(4, false); break;
-    case ENGINE_UNITY: tl_unity_key(4, true); tl_unity_key(4, false); break;
-    case ENGINE_GAMEACTIVITY: tl_ga_key(4, true); tl_ga_key(4, false); break;
-    case ENGINE_UE4: tl_na_key(4, true); tl_na_key(4, false); break;
-    case ENGINE_GTA:
-        /* Fail closed: GTA's oswrapper exposes only gamepad-button natives
-         * (implOnGamepadButtonDown/Up) -- there is no keyboard/back entry a
-         * KEYCODE_BACK could safely be sent through, and a gamepad code 4
-         * would not mean Back. The shell does not install edge recognizers
-         * for GTA either, so its edge touches stay the game's. */
-        tl_log_line("native back: GTA has no back entry; ignoring");
-        return;
-    default: return;
-    }
-    tl_log_line("native back: KEYCODE_BACK sent (engine %d)", A.engine);
-}
 void husk_flutter_set_keyboard_handler(void (*fn)(int show, int kind)) { tl_flutter_text_set_keyboard_handler(fn); }
 void husk_flutter_set_close_handler(void (*fn)(void)) { tl_flutter_set_close_handler(fn); }
 void tl_set_cacerts_dir(const char *dir);
