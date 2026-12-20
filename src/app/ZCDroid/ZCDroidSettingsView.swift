@@ -55,7 +55,7 @@ struct ZCDroidSettingsView: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             List {
                 Section("应用管理") {
                     if apps.isEmpty {
@@ -92,21 +92,17 @@ struct ZCDroidSettingsView: View {
                     .padding(.vertical, 4)
                 }
                 Section("关于") {
-                    LabeledContent("核心版本", value: "\(coreVersion) (\(coreBuild))")
-                    LabeledContent("启动契约", value: "\(contractVersion)")
-                    LabeledContent("最低宿主版本", value: minHostVersion)
-                    LabeledContent("已装应用", value: "\(apps.count)")
+                    infoRow("核心版本", "\(coreVersion) (\(coreBuild))")
+                    infoRow("启动契约", "\(contractVersion)")
+                    infoRow("最低宿主版本", minHostVersion)
+                    infoRow("已装应用", "\(apps.count)")
                 }
             }
             .navigationTitle("安卓设置")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") {
-                        HuskLog.markCleanExit("settings-close")
-                        Darwin._exit(0)
-                    }
-                }
-            }
+            .navigationBarItems(trailing: Button("完成") {
+                HuskLog.markCleanExit("settings-close")
+                Darwin._exit(0)
+            })
         }
         .onAppear { reloadApps() }
         .onChange(of: fontScale) { value in ZCDroidSettingsStore.setFontScale(value) }
@@ -120,6 +116,14 @@ struct ZCDroidSettingsView: View {
                     .padding(.bottom, 20)
                     .transition(.opacity)
             }
+        }
+    }
+
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value).foregroundStyle(.secondary)
         }
     }
 
