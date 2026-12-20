@@ -53,18 +53,25 @@ static void arena_make(void)
 }
 void tl_arena_init(void) { pthread_once(&g_arena_once, arena_make); }
 
+/* The arena is bump-only: memory is handed out once and never reused, and
+ * pages enter it by mprotect from a PROT_NONE reservation, so every byte
+ * an allocation returns is already zero -- no memset. The counters only
+ * need atomicity, not ordering, so they run relaxed (the dispatch and JNI
+ * paths read them per reference conversion). */
+static size_t arena_used(void) { return atomic_load_explicit(&g_arena_used, memory_order_relaxed); }
+
 void *tl_arena_alloc(size_t n)
 {
     tl_arena_init();
     if (!g_arena) return NULL;
     n = (n + 15) & ~(size_t)15;
-    size_t off = atomic_fetch_add(&g_arena_used, n);
+    size_t off = atomic_fetch_add_explicit(&g_arena_used, n, memory_order_relaxed);
     if (off + n > ARENA_SIZE) {
         static _Atomic int said;
         if (!atomic_exchange(&said, 1)) tl_log_line("art: object arena exhausted; new objects fall back to the heap");
         return NULL;
     }
-    size_t committed = atomic_load(&g_arena_committed);
+    size_t committed = atomic_load_explicit(&g_arena_committed, memory_order_relaxed);
     if (off + n > committed) {
         size_t want = (off + n + ARENA_COMMIT - 1) & ~(size_t)(ARENA_COMMIT - 1);
         if (want > ARENA_SIZE) want = ARENA_SIZE;
@@ -72,18 +79,16 @@ void *tl_arena_alloc(size_t n)
             tl_log_line("art: arena commit failed (%s)", strerror(errno));
             return NULL;
         }
-        atomic_store(&g_arena_committed, want);
+        atomic_store_explicit(&g_arena_committed, want, memory_order_relaxed);
     }
-    void *p = g_arena + off;
-    memset(p, 0, n);
-    return p;
+    return g_arena + off;
 }
 
 bool tl_in_arena(const void *p)
 {
     if (!g_arena || !p) return false;
     uintptr_t v = (uintptr_t)p - (uintptr_t)g_arena;
-    return v < atomic_load(&g_arena_used);
+    return v < arena_used();
 }
 uint32_t tl_compress(const void *p)
 {
@@ -92,13 +97,16 @@ uint32_t tl_compress(const void *p)
 }
 void *tl_expand(uint32_t v)
 {
-    if (!v || !g_arena || v >= atomic_load(&g_arena_used)) return NULL;
+    if (!v || !g_arena || v >= arena_used()) return NULL;
     return g_arena + v;
 }
 
 /* ------------------------------------------------------------ headers */
 
-static bool is_ctor(const dvm_method *m) { return !strcmp(m->name, "<init>") || !strcmp(m->name, "<clinit>"); }
+static bool is_ctor(const dvm_method *m)
+{
+    return m->name[0] == '<' && (!strcmp(m->name, "<init>") || !strcmp(m->name, "<clinit>"));
+}
 
 uint32_t tl_art_method_flags(const dvm_method *m)
 {
@@ -108,23 +116,25 @@ uint32_t tl_art_method_flags(const dvm_method *m)
     return f;
 }
 
-static void fill_method_header(dvm_method *m, tl_art_method *h)
+/* dc is the class mirror's compressed reference, computed once per class:
+ * every header of the class carries the same value. */
+static void fill_method_header(dvm_method *m, tl_art_method *h, uint32_t dc)
 {
-    h->declaring_class = tl_compress(m->cls->jc->mirror);
+    h->declaring_class = dc;
     h->access_flags = tl_art_method_flags(m);
     h->dex_method_index = m->idx;
     h->method_index = m->vidx >= 0 ? (uint16_t)m->vidx : 0;
     h->hotness_count = 0;
     h->data = NULL;
     h->entry = (m->flags & 0x100) && !m->intrinsic ? (void *)tl_quick_jni_bridge : (void *)tl_quick_interp_bridge;
-    if (!h->declaring_class) {
+    if (!dc) {
         static _Atomic int said;
         if (!atomic_exchange(&said, 1)) tl_log_line("art: %s's class mirror is outside the arena; its declaring_class reads null", m->cls->name);
     }
 }
-static void fill_field_header(dvm_field *f, tl_art_field *h)
+static void fill_field_header(dvm_field *f, tl_art_field *h, uint32_t dc)
 {
-    h->declaring_class = tl_compress(f->cls->jc->mirror);
+    h->declaring_class = dc;
     h->access_flags = f->flags;
     h->dex_field_index = f->idx;
     h->offset = (uint32_t)dvm_field_offset(f);
@@ -135,10 +145,10 @@ static void fill_field_header(dvm_field *f, tl_art_field *h)
 typedef struct { uintptr_t lo, hi; } hdr_range;
 static hdr_range *g_ranges;
 static int g_nranges, g_capranges;
+static bool g_ranges_sorted;
 static pthread_mutex_t g_range_lock = PTHREAD_MUTEX_INITIALIZER;
-static void range_add(const void *base, size_t bytes)
+static void range_add_locked(const void *base, size_t bytes)
 {
-    pthread_mutex_lock(&g_range_lock);
     if (g_nranges == g_capranges) {
         g_capranges = g_capranges ? g_capranges * 2 : 1024;
         g_ranges = realloc(g_ranges, (size_t)g_capranges * sizeof(*g_ranges));
@@ -146,7 +156,26 @@ static void range_add(const void *base, size_t bytes)
     g_ranges[g_nranges].lo = (uintptr_t)base;
     g_ranges[g_nranges].hi = (uintptr_t)base + bytes;
     g_nranges++;
+    g_ranges_sorted = false;
+}
+static void range_add(const void *base, size_t bytes)
+{
+    pthread_mutex_lock(&g_range_lock);
+    range_add_locked(base, bytes);
     pthread_mutex_unlock(&g_range_lock);
+}
+/* A class adds its method and field tables together: one lock, not two. */
+static void range_add_pair(const void *a, size_t ab, const void *b, size_t bb)
+{
+    pthread_mutex_lock(&g_range_lock);
+    if (a) range_add_locked(a, ab);
+    if (b) range_add_locked(b, bb);
+    pthread_mutex_unlock(&g_range_lock);
+}
+static int range_cmp(const void *a, const void *b)
+{
+    uintptr_t x = ((const hdr_range *)a)->lo, y = ((const hdr_range *)b)->lo;
+    return x < y ? -1 : x > y ? 1 : 0;
 }
 /* ArtMethod headers are 8-aligned (32-byte struct with pointers); ArtField
  * headers are only 4-aligned -- ART's LengthPrefixedArray<ArtField> puts a
@@ -169,13 +198,28 @@ static bool range_has(const void *p, size_t need, uintptr_t align_mask)
         if (atomic_load_explicit(&memo_seq, memory_order_acquire) == s1 && v >= lo && v + need <= hi) return true;
     }
     pthread_mutex_lock(&g_range_lock);
+    /* Ranges are disjoint allocations, so sorted by lo the only range that
+     * can contain v is the last one starting at or before it. Sorting is
+     * lazy: class linking appends in bursts, and one sort serves the
+     * lookups that follow. */
+    if (!g_ranges_sorted) {
+        qsort(g_ranges, (size_t)g_nranges, sizeof(*g_ranges), range_cmp);
+        g_ranges_sorted = true;
+    }
     bool ok = false;
-    for (int i = 0; i < g_nranges && !ok; i++) {
-        ok = v >= g_ranges[i].lo && v + need <= g_ranges[i].hi;
+    int lo_i = 0, hi_i = g_nranges;
+    while (lo_i < hi_i) {
+        int mid = lo_i + (hi_i - lo_i) / 2;
+        if (g_ranges[mid].lo <= v) lo_i = mid + 1;
+        else hi_i = mid;
+    }
+    if (lo_i > 0) {
+        hdr_range *r = &g_ranges[lo_i - 1];
+        ok = v + need <= r->hi;
         if (ok) {
             atomic_fetch_add_explicit(&memo_seq, 1, memory_order_acq_rel);
-            atomic_store_explicit(&memo_lo, g_ranges[i].lo, memory_order_relaxed);
-            atomic_store_explicit(&memo_hi, g_ranges[i].hi, memory_order_relaxed);
+            atomic_store_explicit(&memo_lo, r->lo, memory_order_relaxed);
+            atomic_store_explicit(&memo_hi, r->hi, memory_order_relaxed);
             atomic_fetch_add_explicit(&memo_seq, 1, memory_order_release);
         }
     }
@@ -192,7 +236,7 @@ tl_art_method *tl_art_method_of(dvm_method *m)
         return m->art;
     }
     tl_art_method *h = calloc(1, sizeof(*h));
-    fill_method_header(m, h);
+    fill_method_header(m, h, tl_compress(m->cls->jc->mirror));
     range_add(h, sizeof(*h));
     m->art = h;
     return h;
@@ -205,7 +249,7 @@ tl_art_field *tl_art_field_of(dvm_field *f)
         return f->art;
     }
     tl_art_field *h = calloc(1, sizeof(*h));
-    fill_field_header(f, h);
+    fill_field_header(f, h, tl_compress(f->cls->jc->mirror));
     range_add(h, sizeof(*h));
     f->art = h;
     return h;
@@ -214,24 +258,27 @@ tl_art_field *tl_art_field_of(dvm_field *f)
 void tl_art_build_class_headers(dvm_class *c)
 {
     int nm = c->ndm + c->nvm, nf = c->ninf + c->nsf;
+    uint32_t dc = tl_compress(c->jc->mirror);
+    const void *mrange = NULL, *frange = NULL;
     if (nm > 0) {
         uint8_t *base = calloc(1, 8 + (size_t)nm * sizeof(tl_art_method));
         *(uint32_t *)base = (uint32_t)nm;
         tl_art_method *hs = (tl_art_method *)(base + 8);
-        for (int i = 0; i < c->ndm; i++) { fill_method_header(&c->dm[i], &hs[i]); c->dm[i].art = &hs[i]; }
-        for (int i = 0; i < c->nvm; i++) { fill_method_header(&c->vm[i], &hs[c->ndm + i]); c->vm[i].art = &hs[c->ndm + i]; }
+        for (int i = 0; i < c->ndm; i++) { fill_method_header(&c->dm[i], &hs[i], dc); c->dm[i].art = &hs[i]; }
+        for (int i = 0; i < c->nvm; i++) { fill_method_header(&c->vm[i], &hs[c->ndm + i], dc); c->vm[i].art = &hs[c->ndm + i]; }
         c->mhdr = base;
-        range_add(hs, (size_t)nm * sizeof(tl_art_method));
+        mrange = hs;
     }
     if (nf > 0) {
         uint8_t *base = calloc(1, 8 + (size_t)nf * sizeof(tl_art_field));
         *(uint32_t *)base = (uint32_t)nf;
         tl_art_field *hs = (tl_art_field *)(base + 4);
-        for (int i = 0; i < c->ninf; i++) { fill_field_header(&c->inf[i], &hs[i]); c->inf[i].art = &hs[i]; }
-        for (int i = 0; i < c->nsf; i++) { fill_field_header(&c->sf[i], &hs[c->ninf + i]); c->sf[i].art = &hs[c->ninf + i]; }
+        for (int i = 0; i < c->ninf; i++) { fill_field_header(&c->inf[i], &hs[i], dc); c->inf[i].art = &hs[i]; }
+        for (int i = 0; i < c->nsf; i++) { fill_field_header(&c->sf[i], &hs[c->ninf + i], dc); c->sf[i].art = &hs[c->ninf + i]; }
         c->fhdr = base;
-        range_add(hs, (size_t)nf * sizeof(tl_art_field));
+        frange = hs;
     }
+    range_add_pair(mrange, (size_t)nm * sizeof(tl_art_method), frange, (size_t)nf * sizeof(tl_art_field));
 }
 
 uint32_t tl_art_method_header_flags(dvm_method *m)
@@ -268,14 +315,40 @@ static dvm_field *field_by_idx(dvm_class *c, uint32_t idx)
     return NULL;
 }
 
+/* A header in its class's table names its owner by position: slot i of
+ * the table is dm[i] / vm[i-ndm] by construction, so resolution is
+ * arithmetic, not a scan of the class's methods. The dex index and the
+ * owner's back-pointer must agree, or the pointer is not a table header
+ * (a standalone header, a copy) and the caller falls back to the scan. */
+static dvm_method *method_from_table(dvm_class *c, tl_art_method *h)
+{
+    if (!c || !c->mhdr) return NULL;
+    uintptr_t off = (uintptr_t)h - (uintptr_t)(c->mhdr + 8);
+    if (off % sizeof(tl_art_method)) return NULL;
+    size_t i = off / sizeof(tl_art_method);
+    if (i >= (size_t)(c->ndm + c->nvm)) return NULL;
+    dvm_method *m = i < (size_t)c->ndm ? &c->dm[i] : &c->vm[i - (size_t)c->ndm];
+    return m->art == h && m->idx == h->dex_method_index ? m : NULL;
+}
+static dvm_field *field_from_table(dvm_class *c, tl_art_field *h)
+{
+    if (!c || !c->fhdr) return NULL;
+    uintptr_t off = (uintptr_t)h - (uintptr_t)(c->fhdr + 4);
+    if (off % sizeof(tl_art_field)) return NULL;
+    size_t i = off / sizeof(tl_art_field);
+    if (i >= (size_t)(c->ninf + c->nsf)) return NULL;
+    dvm_field *f = i < (size_t)c->ninf ? &c->inf[i] : &c->sf[i - (size_t)c->ninf];
+    return f->art == h && f->idx == h->dex_field_index ? f : NULL;
+}
+
 dvm_method *tl_art_resolve_header(tl_art_method *h)
 {
     if (!h) return NULL;
     /* a small direct-mapped cache: the bridge resolves on every hooked call.
        Entries are published h-last with release ordering and re-checked on
        read, so a concurrent fill can never hand back a torn entry. */
-    static struct { _Atomic uintptr_t h; _Atomic uint32_t dc, idx; _Atomic uintptr_t impl; } cache[1024];
-    unsigned slot = (unsigned)(((uintptr_t)h >> 5) & 1023);
+    static struct { _Atomic uintptr_t h; _Atomic uint32_t dc, idx; _Atomic uintptr_t impl; } cache[4096];
+    unsigned slot = (unsigned)(((uintptr_t)h >> 5) & 4095);
     uint32_t dc = h->declaring_class, idx = h->dex_method_index;
     if (atomic_load_explicit(&cache[slot].h, memory_order_acquire) == (uintptr_t)h
         && atomic_load_explicit(&cache[slot].dc, memory_order_relaxed) == dc
@@ -284,7 +357,9 @@ dvm_method *tl_art_resolve_header(tl_art_method *h)
         if (impl && atomic_load_explicit(&cache[slot].h, memory_order_acquire) == (uintptr_t)h)
             return (dvm_method *)impl;
     }
-    dvm_method *impl = method_by_idx(class_of_compressed(dc), idx);
+    dvm_class *dc_cls = class_of_compressed(dc);
+    dvm_method *impl = method_from_table(dc_cls, h);
+    if (!impl) impl = method_by_idx(dc_cls, idx);
     if (impl) {
         atomic_store_explicit(&cache[slot].h, 0, memory_order_relaxed);
         atomic_store_explicit(&cache[slot].dc, dc, memory_order_relaxed);
@@ -329,7 +404,9 @@ dvm_field *tl_art_field_from_header(void *p)
         return NULL;
     }
     tl_art_field *h = p;
-    dvm_field *f = field_by_idx(class_of_compressed(h->declaring_class), h->dex_field_index);
+    dvm_class *dc_cls = class_of_compressed(h->declaring_class);
+    dvm_field *f = field_from_table(dc_cls, h);
+    if (!f) f = field_by_idx(dc_cls, h->dex_field_index);
     if (!f) {
         static _Atomic int said;
         if (!atomic_exchange(&said, 1))

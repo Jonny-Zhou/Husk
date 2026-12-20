@@ -1062,19 +1062,97 @@ NAT(Class_getSimpleNameNative)
 #define STATIC_OFFSET DVM_STATIC_OFFSET
 static int64_t field_offset(const dvm_field *f) { return dvm_field_offset(f); }
 
+/* Reflection-object slots, resolved once per class: make_field and
+ * make_executable run per reflected member (a getDeclaredMethods sweep
+ * makes hundreds), and each used to re-walk the reflect class hierarchy
+ * by name for every slot it fills. A linked class's field layout never
+ * changes, so the resolutions cache. Published class-pointer-last. */
+typedef struct { dvm_class *cls; dvm_field *declaringClass, *accessFlags, *dexFieldIndex, *offset, *artField, *type; } field_slots;
+typedef struct { dvm_class *cls; dvm_field *artMethod, *declaringClass, *declaringClassOfOverriddenMethod, *accessFlags, *dexMethodIndex; } exe_slots;
+typedef struct { dvm_class *cls; dvm_field *declaringClass, *accessFlags, *dexFieldIndex, *offset; } artfield_slots;
+static field_slots g_fslots;
+static exe_slots g_eslots[4];
+static artfield_slots g_afslots;
+static pthread_mutex_t g_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const field_slots *field_slots_for(dvm_class *c)
+{
+    if (!c) return NULL;
+    if (__atomic_load_n(&g_fslots.cls, __ATOMIC_ACQUIRE) == c) return &g_fslots;
+    pthread_mutex_lock(&g_slot_lock);
+    if (g_fslots.cls != c) {
+        g_fslots.declaringClass = dvm_find_field(c, "declaringClass", false);
+        g_fslots.accessFlags = dvm_find_field(c, "accessFlags", false);
+        g_fslots.dexFieldIndex = dvm_find_field(c, "dexFieldIndex", false);
+        g_fslots.offset = dvm_find_field(c, "offset", false);
+        g_fslots.artField = dvm_find_field(c, "artField", false);
+        g_fslots.type = dvm_find_field(c, "type", false);
+        __atomic_store_n(&g_fslots.cls, c, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_slot_lock);
+    return &g_fslots;
+}
+static const exe_slots *exe_slots_for(dvm_class *c)
+{
+    if (!c) return NULL;
+    for (int i = 0; i < 4; i++)
+        if (__atomic_load_n(&g_eslots[i].cls, __ATOMIC_ACQUIRE) == c) return &g_eslots[i];
+    pthread_mutex_lock(&g_slot_lock);
+    exe_slots *slot = NULL;
+    for (int i = 0; i < 4; i++) {
+        if (g_eslots[i].cls == c) { slot = &g_eslots[i]; break; }
+        if (!g_eslots[i].cls && !slot) slot = &g_eslots[i];
+    }
+    if (slot && slot->cls != c) {
+        slot->artMethod = dvm_find_field(c, "artMethod", false);
+        slot->declaringClass = dvm_find_field(c, "declaringClass", false);
+        slot->declaringClassOfOverriddenMethod = dvm_find_field(c, "declaringClassOfOverriddenMethod", false);
+        slot->accessFlags = dvm_find_field(c, "accessFlags", false);
+        slot->dexMethodIndex = dvm_find_field(c, "dexMethodIndex", false);
+        __atomic_store_n(&slot->cls, c, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_slot_lock);
+    if (slot) return slot;
+    /* more Executable classes than cache slots (a guest subclass): resolve
+       uncached into thread-local scratch rather than answer NULL */
+    static _Thread_local exe_slots scratch;
+    scratch.cls = c;
+    scratch.artMethod = dvm_find_field(c, "artMethod", false);
+    scratch.declaringClass = dvm_find_field(c, "declaringClass", false);
+    scratch.declaringClassOfOverriddenMethod = dvm_find_field(c, "declaringClassOfOverriddenMethod", false);
+    scratch.accessFlags = dvm_find_field(c, "accessFlags", false);
+    scratch.dexMethodIndex = dvm_find_field(c, "dexMethodIndex", false);
+    return &scratch;
+}
+static const artfield_slots *artfield_slots_for(dvm_class *c)
+{
+    if (!c) return NULL;
+    if (__atomic_load_n(&g_afslots.cls, __ATOMIC_ACQUIRE) == c) return &g_afslots;
+    pthread_mutex_lock(&g_slot_lock);
+    if (g_afslots.cls != c) {
+        g_afslots.declaringClass = dvm_find_field(c, "declaringClass", false);
+        g_afslots.accessFlags = dvm_find_field(c, "accessFlags", false);
+        g_afslots.dexFieldIndex = dvm_find_field(c, "dexFieldIndex", false);
+        g_afslots.offset = dvm_find_field(c, "offset", false);
+        __atomic_store_n(&g_afslots.cls, c, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_slot_lock);
+    return &g_afslots;
+}
+
 static jobj *make_field(dvm_field *f)
 {
     tl_jclass *fc = tl_jni_class("java/lang/reflect/Field");
     jobj *o = dvm_new_object(fc); jvalue *s = dvm_slots(o);
-    dvm_class *c = dvm_class_of(fc);
+    const field_slots *fs = field_slots_for(dvm_class_of(fc));
     dvm_field *x;
-    if ((x = dvm_find_field(c, "declaringClass", false))) s[x->slot] = L(f->cls->jc->mirror);
-    if ((x = dvm_find_field(c, "accessFlags", false))) s[x->slot] = I((int32_t)f->flags);
-    if ((x = dvm_find_field(c, "dexFieldIndex", false))) s[x->slot] = I((int32_t)f->idx);
-    if ((x = dvm_find_field(c, "offset", false))) s[x->slot] = I((int32_t)field_offset(f));
+    if (fs && (x = fs->declaringClass)) s[x->slot] = L(f->cls->jc->mirror);
+    if (fs && (x = fs->accessFlags)) s[x->slot] = I((int32_t)f->flags);
+    if (fs && (x = fs->dexFieldIndex)) s[x->slot] = I((int32_t)f->idx);
+    if (fs && (x = fs->offset)) s[x->slot] = I((int32_t)field_offset(f));
     /* artField: the ArtField header's address, as a long where the jar declares one (libcore does), or an
        ArtField object where it declares that -- guest code walks from it to the header either way */
-    if ((x = dvm_find_field(c, "artField", false))) {
+    if (fs && (x = fs->artField)) {
         tl_art_field *h = tl_art_field_of(f);
         if (x->type[0] == 'J') s[x->slot] = J((int64_t)(uintptr_t)h);
         else if (x->type[0] == 'L') {
@@ -1082,17 +1160,17 @@ static jobj *make_field(dvm_field *f)
             snprintf(nm, sizeof(nm), "%.*s", (int)strlen(x->type) - 2, x->type + 1);
             jobj *ao = dvm_new_object(tl_jni_class(nm));
             jvalue *as = dvm_slots(ao);
-            dvm_class *ac = dvm_class_of(dvm_object_class(ao));
+            const artfield_slots *afs = artfield_slots_for(dvm_class_of(dvm_object_class(ao)));
             dvm_field *y;
-            if (ac && (y = dvm_find_field(ac, "declaringClass", false))) as[y->slot] = L(f->cls->jc->mirror);
-            if (ac && (y = dvm_find_field(ac, "accessFlags", false))) as[y->slot] = I((int32_t)f->flags);
-            if (ac && (y = dvm_find_field(ac, "dexFieldIndex", false))) as[y->slot] = I((int32_t)f->idx);
-            if (ac && (y = dvm_find_field(ac, "offset", false))) as[y->slot] = I((int32_t)field_offset(f));
+            if (afs && (y = afs->declaringClass)) as[y->slot] = L(f->cls->jc->mirror);
+            if (afs && (y = afs->accessFlags)) as[y->slot] = I((int32_t)f->flags);
+            if (afs && (y = afs->dexFieldIndex)) as[y->slot] = I((int32_t)f->idx);
+            if (afs && (y = afs->offset)) as[y->slot] = I((int32_t)field_offset(f));
             ao->native = f;
             s[x->slot] = L(ao);
         }
     }
-    if ((x = dvm_find_field(c, "type", false))) {
+    if (fs && (x = fs->type)) {
         const char *t = f->type; char nm[400];
         if (t[0] == 'L') snprintf(nm, sizeof(nm), "%.*s", (int)strlen(t) - 2, t + 1);
         else if (t[0] == '[') snprintf(nm, sizeof(nm), "%s", t);
@@ -1147,7 +1225,7 @@ static jvalue *field_place(dvm_field *f, jobj *obj)
 NAT(Field_getInt) { dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); *ret = I(p->i); return true; }
 NAT(Field_getLong) { dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); *ret = J(p->j); return true; }
 NAT(Field_getBoolean) { dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); *ret = Z(p->z); return true; }
-NAT(Field_setInt) { (void)ret; dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); p->j = 0; p->i = a[1].i; if (a[0].l && !strcmp(f->cls->name, "java/lang/Class") && !strcmp(f->name, "accessFlags")) tl_art_class_flags_written(a[0].l, a[1].i); return true; }
+NAT(Field_setInt) { (void)ret; dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); p->j = 0; p->i = a[1].i; if (a[0].l && !strcmp(f->name, "accessFlags") && !strcmp(f->cls->name, "java/lang/Class")) tl_art_class_flags_written(a[0].l, a[1].i); return true; }
 NAT(Field_setLong) { (void)ret; dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); p->j = a[1].j; return true; }
 NAT(Field_setBoolean) { (void)ret; dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); p->j = 0; p->z = a[1].z; return true; }
 NAT(Field_get)
@@ -1180,7 +1258,7 @@ NAT(Field_set)
     dvm_class *bc = dvm_class_of(dvm_object_class(b));
     dvm_field *v = bc ? dvm_find_field(bc, "value", false) : NULL;
     if (v) *p = dvm_slots(b)[v->slot];
-    if (a[0].l && !strcmp(f->cls->name, "java/lang/Class") && !strcmp(f->name, "accessFlags")) tl_art_class_flags_written(a[0].l, p->i);
+    if (a[0].l && !strcmp(f->name, "accessFlags") && !strcmp(f->cls->name, "java/lang/Class")) tl_art_class_flags_written(a[0].l, p->i);
     return true;
 }
 
@@ -1235,16 +1313,16 @@ static jobj *make_executable(dvm_method *m)
     bool ctor = !strcmp(m->name, "<init>");
     tl_jclass *ec = tl_jni_class(ctor ? "java/lang/reflect/Constructor" : "java/lang/reflect/Method");
     jobj *o = dvm_new_object(ec); jvalue *s = dvm_slots(o);
-    dvm_class *c = dvm_class_of(ec);
+    const exe_slots *es = exe_slots_for(dvm_class_of(ec));
     dvm_field *x;
     { void dvm_populate_jni(dvm_method *); dvm_populate_jni(m); }   /* artMethod's entry point set, as ART links it */
     /* artMethod is the ART header's address, and accessFlags the header's whole flags word (kAccConstructor
        included): entry-point scanners and layout probes read both exactly as they would on a phone */
-    if ((x = dvm_find_field(c, "artMethod", false))) s[x->slot] = J((int64_t)(uintptr_t)tl_art_method_of(m));
-    if ((x = dvm_find_field(c, "declaringClass", false))) s[x->slot] = L(m->cls->jc->mirror);
-    if ((x = dvm_find_field(c, "declaringClassOfOverriddenMethod", false))) s[x->slot] = L(m->cls->jc->mirror);
-    if ((x = dvm_find_field(c, "accessFlags", false))) s[x->slot] = I((int32_t)tl_art_method_flags(m));
-    if ((x = dvm_find_field(c, "dexMethodIndex", false))) s[x->slot] = I((int32_t)m->idx);
+    if (es && (x = es->artMethod)) s[x->slot] = J((int64_t)(uintptr_t)tl_art_method_of(m));
+    if (es && (x = es->declaringClass)) s[x->slot] = L(m->cls->jc->mirror);
+    if (es && (x = es->declaringClassOfOverriddenMethod)) s[x->slot] = L(m->cls->jc->mirror);
+    if (es && (x = es->accessFlags)) s[x->slot] = I((int32_t)tl_art_method_flags(m));
+    if (es && (x = es->dexMethodIndex)) s[x->slot] = I((int32_t)m->idx);
     o->native = m;
     return o;
 }
@@ -1252,8 +1330,8 @@ static dvm_method *method_of(jobj *exe)
 {
     if (!exe) return NULL;
     if (exe->native) return exe->native;
-    dvm_class *c = dvm_class_of(dvm_object_class(exe));
-    dvm_field *x = c ? dvm_find_field(c, "artMethod", false) : NULL;
+    const exe_slots *es = exe_slots_for(dvm_class_of(dvm_object_class(exe)));
+    dvm_field *x = es ? es->artMethod : NULL;
     if (!x) return NULL;
     void *p = (void *)(uintptr_t)dvm_slots(exe)[x->slot].j;
     dvm_method *m = tl_art_method_from_header(p);
@@ -1261,8 +1339,8 @@ static dvm_method *method_of(jobj *exe)
     /* a hook framework's backup Executable: artMethod points at its copied
        header. Resolve the copy only when this Executable's own
        declaringClass/dexMethodIndex slots agree with it. */
-    dvm_field *dc = dvm_find_field(c, "declaringClass", false);
-    dvm_field *di = dvm_find_field(c, "dexMethodIndex", false);
+    dvm_field *dc = es->declaringClass;
+    dvm_field *di = es->dexMethodIndex;
     if (dc && di) {
         jvalue *s = dvm_slots(exe);
         return tl_art_method_from_copy(p, s[dc->slot].l, (uint32_t)s[di->slot].i);
@@ -1538,8 +1616,8 @@ NAT(Method_invoke)
        dispatching through the hooked header would recurse into the hook */
     void *copy_hdr = NULL;
     if (!self->native) {
-        dvm_class *ec = dvm_class_of(dvm_object_class(self));
-        dvm_field *x = ec ? dvm_find_field(ec, "artMethod", false) : NULL;
+        const exe_slots *es = exe_slots_for(dvm_class_of(dvm_object_class(self)));
+        dvm_field *x = es ? es->artMethod : NULL;
         void *p = x ? (void *)(uintptr_t)dvm_slots(self)[x->slot].j : NULL;
         if (p && !tl_art_is_method_header(p)) copy_hdr = p;
     }

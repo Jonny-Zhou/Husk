@@ -574,10 +574,10 @@ dvm_method *dvm_find_method(dvm_class *c, const char *name, const char *sig, boo
     for (dvm_class *k = c; k; k = k->super) {
         for (int i = 0; i < k->ndm; i++) {
             dvm_method *m = &k->dm[i];
-            if (!strcmp(m->name, name) && !strcmp(m->sig, sig) && (!!(m->flags & 8)) == want_static) return m;
+            if ((m->name == name || !strcmp(m->name, name)) && (m->sig == sig || !strcmp(m->sig, sig)) && (!!(m->flags & 8)) == want_static) return m;
         }
         if (!want_static)
-            for (int i = 0; i < k->nvm; i++) if (!strcmp(k->vm[i].name, name) && !strcmp(k->vm[i].sig, sig)) return &k->vm[i];
+            for (int i = 0; i < k->nvm; i++) if ((k->vm[i].name == name || !strcmp(k->vm[i].name, name)) && (k->vm[i].sig == sig || !strcmp(k->vm[i].sig, sig))) return &k->vm[i];
         if (want_static && k != c) continue;
     }
     if (want_static) return NULL;
@@ -602,7 +602,7 @@ dvm_method *dvm_find_virtual(tl_jclass *receiver, const char *name, const char *
     for (dvm_class *k = c; k; k = k->super)
         for (int i = 0; i < k->nvm; i++) {
             dvm_method *m = &k->vm[i];
-            if (strcmp(m->name, name) || strcmp(m->sig, sig)) continue;
+            if ((m->name != name && strcmp(m->name, name)) || (m->sig != sig && strcmp(m->sig, sig))) continue;
             if (!(m->flags & 0x400)) return m;
             if (!abstract_hit) abstract_hit = m;
         }
@@ -625,8 +625,8 @@ dvm_method *dvm_find_virtual(tl_jclass *receiver, const char *name, const char *
 dvm_field *dvm_find_field(dvm_class *c, const char *name, bool want_static)
 {
     for (dvm_class *k = c; k; k = k->super) {
-        if (want_static) { for (int i = 0; i < k->nsf; i++) if (!strcmp(k->sf[i].name, name)) return &k->sf[i]; }
-        else for (int i = 0; i < k->ninf; i++) if (!strcmp(k->inf[i].name, name)) return &k->inf[i];
+        if (want_static) { for (int i = 0; i < k->nsf; i++) if (k->sf[i].name == name || !strcmp(k->sf[i].name, name)) return &k->sf[i]; }
+        else for (int i = 0; i < k->ninf; i++) if (k->inf[i].name == name || !strcmp(k->inf[i].name, name)) return &k->inf[i];
         if (want_static)
             for (int i = 0; i < k->nifaces; i++) {
                 dvm_class *ic = dvm_class_of(k->ifaces[i]);
@@ -748,8 +748,11 @@ bool dvm_instance_of(jobj *o, tl_jclass *c) { return o && dvm_assignable(dvm_obj
 
 bool dvm_throw(const char *cls, const char *fmt, ...)
 {
-    /* the four "the core does not have it" throws feed the gap summary */
-    if (!strcmp(cls, "java/lang/NoSuchMethodError") || !strcmp(cls, "java/lang/NoSuchFieldError")
+    /* the four "the core does not have it" throws feed the gap summary;
+       pointer equality first (callers pass literals), strcmp as the truth */
+    if (cls == "java/lang/NoSuchMethodError" || cls == "java/lang/NoSuchFieldError"
+        || cls == "java/lang/ClassNotFoundException" || cls == "java/lang/NoClassDefFoundError"
+        || !strcmp(cls, "java/lang/NoSuchMethodError") || !strcmp(cls, "java/lang/NoSuchFieldError")
         || !strcmp(cls, "java/lang/ClassNotFoundException") || !strcmp(cls, "java/lang/NoClassDefFoundError"))
         tl_gap_note("throw", cls, 0);
     char msg[600] = "";
@@ -1196,7 +1199,32 @@ static bool call_native_hdr(dvm_method *impl, tl_art_method *h, jobj *self, cons
 static bool dvm_call_inner(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
     ret->j = 0;
-    tl_art_method *h = tl_art_method_of(m);
+    tl_art_method *h = m->art;
+    if (h) {
+        /* The common case, kept to loads and compares: the header is the
+         * method's own, its entry is one of the core's bridges, and the
+         * owner cache says it still stands for m itself (the same
+         * declaring_class / dex index test tl_art_resolve makes, so a
+         * guest rewriting either slot re-resolves exactly as before).
+         * The declaring_class fix-up tl_art_method_of performs is kept:
+         * a header made before its mirror existed picks the mirror up. */
+        if (!h->declaring_class && m->cls->jc->mirror && m->idx == h->dex_method_index) h->declaring_class = tl_compress(m->cls->jc->mirror);
+        void *entry = h->entry;
+        if (m->art_impl == m && m->art_dc == h->declaring_class && m->art_idx == h->dex_method_index) {
+            if (entry == (void *)tl_quick_interp_bridge) return dvm_call_resolved(m, self, params, ret);
+            if (entry == (void *)tl_quick_jni_bridge) return call_native_hdr(m, h, self, params, ret);
+        }
+        if (entry == (void *)tl_quick_interp_bridge) {
+            dvm_method *impl = tl_art_resolve(m, h);
+            return dvm_call_resolved(impl ? impl : m, self, params, ret);
+        }
+        if (entry == (void *)tl_quick_jni_bridge) {
+            dvm_method *impl = tl_art_resolve(m, h);
+            return call_native_hdr(impl ? impl : m, h, self, params, ret);
+        }
+        return tl_quick_call(entry, h, m, self, params, ret);
+    }
+    h = tl_art_method_of(m);
     if (!h) return dvm_call_resolved(m, self, params, ret);
     void *entry = h->entry;
     if (entry == (void *)tl_quick_interp_bridge) {
@@ -1503,7 +1531,32 @@ typedef struct mref {
     dvm_method *dm;                 /* resolved in an interpreted class */
     tl_jmeth *hm;                   /* or Husk's own */
     bool missing;                   /* or its class exists nowhere (class_missing) */
+    /* One-entry inline cache for virtual/interface dispatch: the last
+     * receiver class and the method it resolved to. A class's vtable and
+     * hierarchy never change after linking, so the pair stays true.
+     * Guarded by a seqlock: a hit never pairs a class with another
+     * class's target, however writers race. */
+    _Atomic unsigned ic_seq;
+    _Atomic(dvm_class *) ic_cls;
+    _Atomic(dvm_method *) ic_target;
 } mref;
+
+static dvm_method *ic_lookup(mref *r, dvm_class *dc)
+{
+    unsigned s1 = atomic_load_explicit(&r->ic_seq, memory_order_acquire);
+    if (s1 & 1) return NULL;
+    dvm_class *c = atomic_load_explicit(&r->ic_cls, memory_order_relaxed);
+    dvm_method *t = atomic_load_explicit(&r->ic_target, memory_order_relaxed);
+    if (atomic_load_explicit(&r->ic_seq, memory_order_acquire) != s1) return NULL;
+    return c == dc ? t : NULL;
+}
+static void ic_store(mref *r, dvm_class *dc, dvm_method *t)
+{
+    atomic_fetch_add_explicit(&r->ic_seq, 1, memory_order_acq_rel);
+    atomic_store_explicit(&r->ic_target, t, memory_order_relaxed);
+    atomic_store_explicit(&r->ic_cls, dc, memory_order_relaxed);
+    atomic_fetch_add_explicit(&r->ic_seq, 1, memory_order_release);
+}
 
 static mref *resolve_mref(dvm_dex *d, uint32_t idx, bool is_static)
 {
@@ -1742,12 +1795,21 @@ static bool invoke_regs(dvm_method *caller, int kind, uint32_t midx, int count, 
     case 0: case 4: {                                              /* virtual, interface */
         tl_jclass *rc = dvm_object_class(self);
         dvm_class *dc = dvm_class_of(rc);
-        if (dc && target && target->vidx >= 0 && !(target->cls->flags & 0x200) && target->vidx < dc->nvtab
-            && dc->vtab[target->vidx] && !strcmp(dc->vtab[target->vidx]->name, r->name) && !strcmp(dc->vtab[target->vidx]->sig, r->sig)) {
+        dvm_method *ic = dc ? ic_lookup(r, dc) : NULL;
+        if (ic) {
+            target = ic;
+        } else if (dc && target && target->vidx >= 0 && !(target->cls->flags & 0x200) && target->vidx < dc->nvtab
+            && dc->vtab[target->vidx]
+            && (dc->vtab[target->vidx]->name == r->name || !strcmp(dc->vtab[target->vidx]->name, r->name))
+            && (dc->vtab[target->vidx]->sig == r->sig || !strcmp(dc->vtab[target->vidx]->sig, r->sig))) {
             target = dc->vtab[target->vidx];
+            ic_store(r, dc, target);
         } else if (dc) {
             dvm_method *v = dvm_find_virtual(rc, r->name, r->sig);
-            if (v) target = v;
+            if (v) {
+                target = v;
+                ic_store(r, dc, target);
+            }
             else if (!r->hm) {
                 for (tl_jclass *k = rc; k; k = k->super) if (!dvm_class_of(k)) { r->hm = tl_jni_method(k, r->name, r->sig, false); break; }
             }

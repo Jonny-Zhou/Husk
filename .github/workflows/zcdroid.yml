@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.26.ipa as
-# the zcdroid-1.0.26 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.27.ipa as
+# the zcdroid-1.0.27 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.26.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.27.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.26 build report"
+            echo "## ZC Droid core 1.0.27 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,14 +101,18 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 16:58
+          notes = f"""更新时间：2026-12-20 17:20
 
-          ZC Droid 安卓转译核心 1.0.26（ZC 客体包，com.jonny.zcdroid）。
+          ZC Droid 安卓转译核心 1.0.27（ZC 客体包，com.jonny.zcdroid）。
+
+          优化：
+          - 安卓应用加载提速：方法分发走快路径（表头在位且归属未变时直达实现，客体改写表头仍按原规则重新解析）；结构头解析改为按类表位置直接定位，不再逐个扫描类内方法。
+          - 类加载提速：结构头范围改为二分查找；对象竞技场去掉冗余清零（新提交页面本身为零）；类表头填充减少重复计算。
+          - 反射与虚调用提速：反射对象槽位按类缓存；虚调用加单条内联缓存，接口调用不再每次遍历类层次。
+          - 未实现汇总账本改为哈希索引，启动期异常探测不再逐条扫描；进程映射文本按库集合缓存。
 
           修复：
-          - 修复安卓应用打开后提示应用已退出、无法运行的问题：字段结构头按 ART 的 4 字节对齐布局解析（此前按 8 字节对齐校验把全部字段头误判为无效，VarHandle 字段访问失败，导致网络地址类初始化失败、系统初始化连带失败）。
-          - ART 结构头消费者全族复核：VarHandle 对象回退只读对象竞技场并校验字段真实性；反射备份方法按复制头交叉校验后直达原始实现；头解析缓存改原子发布，杜绝并发撕裂读。
-          - 保留 1.0.24 的注册语义修复：JNI 注册回写不再提前初始化类。
+          - 保留 1.0.26 的字段结构头对齐修复与 1.0.24 的注册语义修复，本版不改动已修复的回归点。
 
           注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.22 回滚包保留。
 
@@ -121,18 +125,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.26
+          name: ZCDroid-1.0.27
           path: |
-            ZCDroid-1.0.26.ipa
+            ZCDroid-1.0.27.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.26
+      - name: Publish GitHub release zcdroid-1.0.27
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.26 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.26 --title "ZC Droid core 1.0.26" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.27 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.27 --title "ZC Droid core 1.0.27" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.26 ZCDroid-1.0.26.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.26 --notes-file notes.md
-          gh release view zcdroid-1.0.26 --json url,assets
+          gh release upload zcdroid-1.0.27 ZCDroid-1.0.27.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.27 --notes-file notes.md
+          gh release view zcdroid-1.0.27 --json url,assets

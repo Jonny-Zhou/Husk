@@ -799,10 +799,47 @@ static int map_line_cmp(const void *a, const void *b)
     uintptr_t x = ((const map_line *)a)->lo, y = ((const map_line *)b)->lo;
     return x < y ? -1 : x > y ? 1 : 0;
 }
+/* The maps text only changes when the library set does (libraries load
+ * and reach state 2; dlclose here never unloads), so it is built once
+ * per library-set generation and copied out after that. Rebuilding it
+ * costs a malloc, a snprintf per segment and a sort on every read, and
+ * crash reporters and protectors read it in bursts. */
+static char *g_maps_text;
+static size_t g_maps_len;
+static long g_maps_key = -1;
+static pthread_mutex_t g_maps_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Caller holds G.lock. */
+static long maps_key(void)
+{
+    long key = (long)nlibs_acq() << 8;
+    for (int i = 0; i < nlibs_acq(); i++) key += G.libs[i]->state;
+    return key;
+}
+
 size_t tl_ld_maps(char *buf, size_t n, const char *libdir)
 {
     (void)libdir;
     if (n) buf[0] = 0;
+    pthread_mutex_lock(&G.lock);
+    long key = maps_key();
+    pthread_mutex_unlock(&G.lock);
+    pthread_mutex_lock(&g_maps_lock);
+    if (g_maps_text && key == g_maps_key) {
+        size_t k = 0;
+        const char *p = g_maps_text, *end = p + g_maps_len;
+        while (p < end && k + 256 < n) {
+            const char *nlp = memchr(p, '\n', (size_t)(end - p));
+            size_t ln = nlp ? (size_t)(nlp - p) + 1 : (size_t)(end - p);
+            memcpy(buf + k, p, ln);
+            k += ln;
+            p += ln;
+        }
+        if (k < n) buf[k] = 0;
+        pthread_mutex_unlock(&g_maps_lock);
+        return k;
+    }
+    pthread_mutex_unlock(&g_maps_lock);
     int cap = 256, nl = 0;
     map_line *lines = malloc((size_t)cap * sizeof(*lines));
     if (!lines) return 0;
@@ -851,6 +888,29 @@ size_t tl_ld_maps(char *buf, size_t n, const char *libdir)
     MAP_LINE(0x7ffffff800000ull, "%lx-%lx rw-p 00000000 00:00 0 [stack]\n", 0x7ffffff800000ul, 0x8000000000ul);
 #undef MAP_LINE
     qsort(lines, (size_t)nl, sizeof(*lines), map_line_cmp);
+    /* join into the cache, then copy out with the same whole-line
+       truncation the direct build had */
+    size_t total = 0;
+    for (int i = 0; i < nl; i++) total += strlen(lines[i].text);
+    char *text = malloc(total + 1);
+    if (text) {
+        size_t k = 0;
+        for (int i = 0; i < nl; i++) {
+            size_t ln = strlen(lines[i].text);
+            memcpy(text + k, lines[i].text, ln);
+            k += ln;
+        }
+        text[k] = 0;
+        pthread_mutex_lock(&G.lock);
+        long built_key = maps_key();
+        pthread_mutex_unlock(&G.lock);
+        pthread_mutex_lock(&g_maps_lock);
+        free(g_maps_text);
+        g_maps_text = text;
+        g_maps_len = k;
+        g_maps_key = built_key;
+        pthread_mutex_unlock(&g_maps_lock);
+    }
     size_t k = 0;
     for (int i = 0; i < nl && k + 256 < n; i++) k += (size_t)snprintf(buf + k, n - k, "%s", lines[i].text);
     free(lines);
