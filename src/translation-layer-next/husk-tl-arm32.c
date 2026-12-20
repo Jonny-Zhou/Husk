@@ -79,10 +79,10 @@ static int nHptr = 1;
 static jobj *Ghand[4096];
 static int Gnhand = 1;
 
-static uint8_t *host(uint32_t va)
+static inline __attribute__((always_inline)) uint8_t *host(uint32_t va)
 {
-    if (!Gmem || va >= Gcap) return NULL;
-    return Gmem + va;
+    /* the interpreter's hottest call: one compare, no call layer */
+    return va < Gcap ? Gmem + va : NULL;
 }
 
 static uint32_t halloc(uint32_t n)
@@ -95,7 +95,9 @@ static uint32_t halloc(uint32_t n)
 static uint32_t to_h(jobj *o)
 {
     if (!o) return 0;
-    for (int i = 1; i < Gnhand; i++) if (Ghand[i] == o) return (uint32_t)i;
+    static jobj *last_o; static uint32_t last_i;
+    if (o == last_o && last_i && Ghand[last_i] == o) return last_i;
+    for (int i = 1; i < Gnhand; i++) if (Ghand[i] == o) { last_o = o; last_i = (uint32_t)i; return (uint32_t)i; }
     if (Gnhand >= 4096) Gnhand = 1;
     int i = Gnhand++;
     Ghand[i] = o;
@@ -3175,18 +3177,18 @@ static void set_nzcv_sub(uint32_t a, uint32_t b, uint32_t r)
     CPU.cpsr = (CPU.cpsr & 0x0FFFFFFFu) | (r & 0x80000000u) | (r == 0 ? 0x40000000u : 0) | (c << 29) | (v << 28);
 }
 
-static uint32_t load32(uint32_t a) { uint32_t v = 0; uint8_t *p = host(a); if (p) memcpy(&v, p, 4); return v; }
+static inline __attribute__((always_inline)) uint32_t load32(uint32_t a) { uint8_t *p = host(a); if (!p) return 0; uint32_t v; memcpy(&v, p, 4); return v; }
 static uint32_t stack_word(int i) { return load32(CPU.r[R_SP] + (uint32_t)i * 4); }
-static uint32_t load16(uint32_t a) { uint16_t v = 0; uint8_t *p = host(a); if (p) memcpy(&v, p, 2); return v; }
-static uint32_t load8(uint32_t a) { uint8_t *p = host(a); return p ? *p : 0; }
+static inline __attribute__((always_inline)) uint32_t load16(uint32_t a) { uint8_t *p = host(a); if (!p) return 0; uint16_t v; memcpy(&v, p, 2); return v; }
+static inline __attribute__((always_inline)) uint32_t load8(uint32_t a) { uint8_t *p = host(a); return p ? *p : 0; }
 /* Exclusive monitor for LDREX/STREX (1.0.32): one monitored address;
    any store overlapping it clears the monitor, so a STREX after an
    intervening write fails as hardware would. */
 static uint32_t Gmon_addr, Gmon_size;
 static void mon_clear(uint32_t a, uint32_t n) { if (Gmon_size && a < Gmon_addr + Gmon_size && Gmon_addr < a + n) Gmon_size = 0; }
-static void store32(uint32_t a, uint32_t v) { uint8_t *p = host(a); if (p) memcpy(p, &v, 4); mon_clear(a, 4); }
-static void store16(uint32_t a, uint32_t v) { uint8_t *p = host(a); uint16_t x = (uint16_t)v; if (p) memcpy(p, &x, 2); mon_clear(a, 2); }
-static void store8(uint32_t a, uint32_t v) { uint8_t *p = host(a); if (p) *p = (uint8_t)v; mon_clear(a, 1); }
+static inline __attribute__((always_inline)) void store32(uint32_t a, uint32_t v) { uint8_t *p = host(a); if (p) memcpy(p, &v, 4); mon_clear(a, 4); }
+static inline __attribute__((always_inline)) void store16(uint32_t a, uint32_t v) { uint8_t *p = host(a); uint16_t x = (uint16_t)v; if (p) memcpy(p, &x, 2); mon_clear(a, 2); }
+static inline __attribute__((always_inline)) void store8(uint32_t a, uint32_t v) { uint8_t *p = host(a); if (p) *p = (uint8_t)v; mon_clear(a, 1); }
 
 static uint32_t pc_val(void)
 {
@@ -3927,7 +3929,12 @@ static int exec_thumb(void)
     return 1;
 }
 
-static long Gbudget_ms, Gbudget_insns;   /* set by the JNI entry; 0 = constructor budget */
+static long Gbudget_ms, Gbudget_insns;
+static _Atomic long g_a32_progress_insns;
+static _Atomic long g_a32_progress_ms;
+/* Milliseconds (monotonic) of the interpreter's last progress tick, or 0. */
+long tl_a32_progress_ms(void) { return atomic_load_explicit(&g_a32_progress_ms, memory_order_relaxed); }
+long tl_a32_progress_insns(void) { return atomic_load_explicit(&g_a32_progress_insns, memory_order_relaxed); }   /* set by the JNI entry; 0 = constructor budget */
 
 static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
@@ -3959,6 +3966,11 @@ static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2
             if ((++n & 0xFFFFF) == 0) {
                 struct timespec tn; clock_gettime(CLOCK_MONOTONIC, &tn);
                 long ms = (tn.tv_sec - t0.tv_sec) * 1000 + (tn.tv_nsec - t0.tv_nsec) / 1000000;
+                /* liveness for the host's first-frame watchdog: a game
+                   preloading assets in the interpreter is alive, not
+                   wedged, however long its first frame takes */
+                atomic_store_explicit(&g_a32_progress_insns, n, memory_order_relaxed);
+                atomic_store_explicit(&g_a32_progress_ms, (long)tn.tv_sec * 1000 + tn.tv_nsec / 1000000, memory_order_relaxed);
                 if (ms - last_progress_ms >= 5000) {
                     last_progress_ms = ms;
                     tl_log_line("a32: call pc=%#x progress %ld insns at pc=%#x (%ld ms)", pc, n, CPU.r[R_PC], ms);

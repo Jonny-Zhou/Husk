@@ -30,6 +30,8 @@ public class ContentResolver {
         synchronized (sProviders) { p = sProviders.get(a); }
         if (p != null) return p;
         if ("com.android.externalstorage.documents".equals(a)) return externalDocs();
+        p = husk.AppRunner.acquireDeferredProvider(a);
+        if (p != null) return p;
         return husk.GmsProviders.forAuthority(a);
     }
     /* The platform's own external-storage documents provider, served by Husk itself: the

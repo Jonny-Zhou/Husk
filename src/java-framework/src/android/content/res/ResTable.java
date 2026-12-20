@@ -165,6 +165,7 @@ public final class ResTable {
             }
             p.names = null;
         }
+        mMemo.clear(); mMemoCfg = null;
     }
 
     private Type type(Package p, int tid, StringPool typeStrings) {
@@ -208,8 +209,37 @@ public final class ResTable {
         for (TypeChunk tc : t.configs) b.append(' ').append(tc.sparse ? "S" : "").append(tc.offset16 ? "16" : "").append('[').append(tc.entryCount).append(']').append(entryOffset(tc, id & 0xffff) >= 0 ? "has" : "-");
         return b.toString();
     }
+    /* find() memo: the first frame's inflate asks for hundreds of entries,
+       each a linear matches/isBetter walk over the type's configurations.
+       Keyed by id under one configuration fingerprint (the Config's field
+       vector, compared in full); a configuration change (rotation, night
+       mode) or a split merge starts a fresh memo. */
+    private final HashMap<Integer, Entry> mMemo = new HashMap<>();
+    private int[] mMemoCfg;
+    private static final Entry MEMO_NULL = new Entry();
+    private Entry memoHit(int id, Config cfg) {
+        if (mMemoCfg == null || !java.util.Arrays.equals(mMemoCfg, cfg.d)) return null;
+        Entry e = mMemo.get(id);
+        if (e == null) return null;
+        if (e == MEMO_NULL) return MEMO_NULL;
+        Entry r = new Entry();
+        r.off = e.off; r.flags = e.flags; r.key = e.key; r.density = e.density; r.typeChunk = e.typeChunk; r.specFlags = e.specFlags; r.src = e.src;
+        return r;
+    }
+    private void memoPut(int id, Config cfg, Entry e) {
+        if (mMemoCfg == null || !java.util.Arrays.equals(mMemoCfg, cfg.d)) { mMemo.clear(); mMemoCfg = cfg.d.clone(); }
+        if (mMemo.size() > 8192) mMemo.clear();
+        mMemo.put(id, e == null ? MEMO_NULL : e);
+    }
     /** The entry for id best matching the device configuration, or null. */
     public Entry find(int id, Config cfg) {
+        Entry hit = memoHit(id, cfg);
+        if (hit != null) return hit == MEMO_NULL ? null : hit;
+        Entry r = findUncached(id, cfg);
+        memoPut(id, cfg, r);
+        return r;
+    }
+    private Entry findUncached(int id, Config cfg) {
         Package p = byId[(id >>> 24) & 255];
         if (p == null) return null;
         Type t = p.types[(id >>> 16) & 255];

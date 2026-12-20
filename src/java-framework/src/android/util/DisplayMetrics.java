@@ -20,7 +20,10 @@ public class DisplayMetrics {
         /* sp follows the host's font-size setting (1.0.29). */
         float fs = husk.Native.fontScale();
         scaledDensity = density * (fs > 0 ? fs : 1);
-        xdpi = ydpi = densityDpi;
+        /* xdpi/ydpi are the panel's physical ppi, not the logical density:
+           the 3x iPhone panel is 460ppi at 480dpi logical. Apps that size
+           by physical inches (rulers, some games) read these. */
+        xdpi = ydpi = densityDpi == 480 ? 460f : densityDpi;
         DENSITY_DEVICE = densityDpi;
     }
     public boolean equals(DisplayMetrics o) { return o != null && widthPixels == o.widthPixels && heightPixels == o.heightPixels && densityDpi == o.densityDpi && density == o.density; }

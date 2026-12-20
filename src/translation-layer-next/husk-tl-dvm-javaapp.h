@@ -31,6 +31,7 @@ typedef struct tl_javaapp_config {
     char *(*get_clipboard)(void);
     void (*share)(const char *utf8);
     void (*set_orientation)(int android_orientation);
+    void (*set_bars_hidden)(int hidden);   /* the app hid/showed the system bars: the host hides its own chrome */
     /* the system's file picker: MIME types comma-separated, as the intent gives them (any type, images, "application/pdf"); the host shows its document
        picker, copies what was picked into the app's folder and answers with tl_javaapp_documents_picked */
     void (*pick_documents)(const char *mime_types, int multiple);
@@ -73,6 +74,7 @@ void tl_javaapp_set_rotation(int rotation);
 /* Configuration.fontScale from the host config (1.0.29), clamped 0.5..2. */
 void tl_javaapp_set_font_scale(float scale);
 bool tl_javaapp_ended(void);
+bool tl_javaapp_clean_exit(void);
 /* Why the app ended fatally (uncaught exception on its main thread); valid once tl_javaapp_ended(). */
 const char *tl_javaapp_fatal_reason(void);
 /* End the current Java app: the looper returns, the GL thread joins. Call before loading another. */

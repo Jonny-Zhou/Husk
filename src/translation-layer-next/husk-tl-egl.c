@@ -376,9 +376,13 @@ static void *tex_window_of(EGLSurface s)
  * an EGL window of its own (SDL, Unity on a SurfaceView) draws off screen and each swap hands the frame to it, to be put on the
  * screen under the app's views. Two window surfaces on one layer is what a phone refuses (EGL_BAD_ALLOC). */
 __attribute__((weak)) bool tl_javaapp_compositing(void);
+__attribute__((weak)) bool tl_javaapp_session_started(void);
+__attribute__((weak)) bool tl_javaapp_wait_compositing(void);
 __attribute__((weak)) void tl_javaapp_app_pixels(const void *px, int w, int h);
 #define MAX_COMP_SURFACES 8
 static EGLSurface g_comp_surf[MAX_COMP_SURFACES];
+static EGLConfig g_comp_cfg[MAX_COMP_SURFACES];
+static void *g_comp_win[MAX_COMP_SURFACES];
 static bool comp_surface(EGLSurface s)
 {
     bool r = false;
@@ -386,6 +390,32 @@ static bool comp_surface(EGLSurface s)
     for (int i = 0; i < MAX_COMP_SURFACES && s; i++) if (g_comp_surf[i] == s) r = true;
     pthread_mutex_unlock(&g_tex_lock);
     return r;
+}
+/* A composited pbuffer is made at the window's size then; after a rotation
+   the window has a new size and the old buffer's frames were stretched to
+   fit. Rebuild it at the new size and rebind the current context. */
+static EGLSurface comp_surface_resized(EGLDisplay d, EGLSurface s)
+{
+    int idx = -1;
+    pthread_mutex_lock(&g_tex_lock);
+    for (int i = 0; i < MAX_COMP_SURFACES && s; i++) if (g_comp_surf[i] == s) idx = i;
+    pthread_mutex_unlock(&g_tex_lock);
+    if (idx < 0) return s;
+    EGLint w = 0, h = 0;
+    a_eglQuerySurface(d, s, EGL_WIDTH, &w); a_eglQuerySurface(d, s, EGL_HEIGHT, &h);
+    int nw = tl_nwindow_width(g_comp_win[idx]), nh = tl_nwindow_height(g_comp_win[idx]);
+    if (nw <= 0 || nh <= 0 || (nw == w && nh == h)) return s;
+    EGLint pb[] = { EGL_WIDTH, nw, EGL_HEIGHT, nh, EGL_NONE };
+    EGLSurface ns = a_eglCreatePbufferSurface(d, g_comp_cfg[idx], pb);
+    if (!ns) return s;
+    EGLContext ctx = a_eglGetCurrentContext ? a_eglGetCurrentContext() : NULL;
+    if (ctx && a_eglMakeCurrent) a_eglMakeCurrent(d, ns, ns, ctx);
+    pthread_mutex_lock(&g_tex_lock);
+    g_comp_surf[idx] = ns;
+    pthread_mutex_unlock(&g_tex_lock);
+    a_eglDestroySurface(d, s);
+    tl_log_line("egl: composited surface rebuilt %dx%d -> %dx%d", w, h, nw, nh);
+    return ns;
 }
 /* The current frame of a surface, read back (bottom-up RGBA, in a buffer of this thread's). */
 static const uint8_t *read_back(EGLDisplay d, EGLSurface s, EGLint *pw, EGLint *ph)
@@ -487,12 +517,17 @@ static EGLSurface w_eglCreateWindowSurface(EGLDisplay d, EGLConfig cfg, void *wi
         tl_log_line("egl: TextureView window %dx%d -> off-screen surface %p", pb[1], pb[3], s);
         return s;
     }
+    /* A Java session's native thread (SDL in touchHLE) can reach here before
+       the compositor thread is ready; creating a second real window surface
+       on the layer then races the compositor's own surface and crashes.
+       Wait for compositing first, as the Java EGL path already does. */
+    if (tl_javaapp_session_started && tl_javaapp_session_started() && tl_javaapp_wait_compositing) tl_javaapp_wait_compositing();
     if (tl_javaapp_compositing && tl_javaapp_compositing()) {
         EGLint pb[] = { EGL_WIDTH, tl_nwindow_width(win), EGL_HEIGHT, tl_nwindow_height(win), EGL_NONE };
         EGLSurface s = a_eglCreatePbufferSurface(d, cfg, pb);
         if (s) {
             pthread_mutex_lock(&g_tex_lock);
-            for (int i = 0; i < MAX_COMP_SURFACES; i++) if (!g_comp_surf[i]) { g_comp_surf[i] = s; break; }
+            for (int i = 0; i < MAX_COMP_SURFACES; i++) if (!g_comp_surf[i]) { g_comp_surf[i] = s; g_comp_cfg[i] = cfg; g_comp_win[i] = win; break; }
             pthread_mutex_unlock(&g_tex_lock);
         }
         tl_log_line("egl: window %dx%d -> surface %p, composited under the app's views", pb[1], pb[3], s);
@@ -624,6 +659,7 @@ static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
     if (texwin) { tex_swap(d, s, texwin); return EGL_TRUE; }
     unsigned long n = atomic_fetch_add(&E.presented, 1) + 1;
     if (comp_surface(s)) {
+        s = comp_surface_resized(d, s);
         EGLint w = 0, h = 0;
         const uint8_t *px = read_back(d, s, &w, &h);
         if (px && tl_javaapp_app_pixels) tl_javaapp_app_pixels(px, w, h);

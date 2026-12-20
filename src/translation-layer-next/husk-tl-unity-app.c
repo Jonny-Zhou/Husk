@@ -60,6 +60,7 @@ static struct {
     char *(*get_clipboard)(void);
     void (*share)(const char *utf8);
     void (*orientation)(int android_orientation);
+    void (*bars_hidden)(int hidden);
     void (*pick_documents)(const char *mime_types, int multiple);
     void (*bar_colors)(int status_color, int nav_color, int light_status, int light_nav, int status_visible, int nav_visible, int status_set, int nav_set);
 } g_java_host;
@@ -452,7 +453,7 @@ static void *launch_thread(void *arg)
                 .apk_path = A.apk, .data_dir = A.data, .package_name = A.package, .width = A.width, .height = A.height,
                 .density = g_java_density, .metal_layer = A.layer, .angle_egl = A.angle, .angle_gles = NULL,
                 .framework_res = fwres, .show_keyboard = g_java_host.keyboard, .set_clipboard = g_java_host.set_clipboard,
-                .get_clipboard = g_java_host.get_clipboard, .share = g_java_host.share, .set_orientation = g_java_host.orientation,
+                .get_clipboard = g_java_host.get_clipboard, .share = g_java_host.share, .set_orientation = g_java_host.orientation, .set_bars_hidden = g_java_host.bars_hidden,
                 .pick_documents = g_java_host.pick_documents, .bar_colors = g_java_host.bar_colors,
                 .insets = { g_java_insets[0], g_java_insets[1], g_java_insets[2], g_java_insets[3] }, .night_mode = g_java_night,
                 /* A leanback app is a TV app (1.0.20, Jonny 09:01 CST): it gets
@@ -663,6 +664,13 @@ void husk_java_set_runtime(const char *root, float density)
     snprintf(g_java_root, sizeof(g_java_root), "%s", root ? root : "");
     if (density > 0) g_java_density = density;
 }
+/* One density for every engine path (Java, HLE, AConfiguration): the surface
+   scale the shell renders at. The HLE and NDK paths used to hardcode 3.0/480
+   while the Java path followed the shell, so native apps computed dp from a
+   different density than the pixels they were given. */
+float tl_surface_density(void) { return g_java_density; }
+void husk_set_surface_density(float density) { if (density > 0) g_java_density = density; }
+void husk_java_set_bars_host(void (*bars_hidden)(int hidden)) { g_java_host.bars_hidden = bars_hidden; }
 void husk_java_set_host(void (*keyboard)(int show, int input_type, int ime_options), void (*set_clipboard)(const char *utf8),
                         char *(*get_clipboard)(void), void (*share)(const char *utf8), void (*orientation)(int android_orientation))
 {
@@ -706,6 +714,7 @@ int husk_bar_sample(int *top_argb, int *bottom_argb, unsigned long *seq)
 void husk_java_documents_picked(const char *const *paths, int n) { if (java_running()) tl_javaapp_documents_picked(paths, n); }
 void husk_java_keyboard_closed(void) { if (java_running()) tl_javaapp_keyboard_closed(); }
 void husk_java_back(void) { if (atomic_load(&A.state) == HUSK_UNITY_RUNNING && A.engine == ENGINE_JAVA) tl_javaapp_back(); }
+int husk_java_clean_exit(void) { return A.engine == ENGINE_JAVA && tl_javaapp_clean_exit() ? 1 : 0; }
 void tl_web_attach(void *screen_view, void *container, float scale, bool fresh);
 bool tl_web_hit(float x, float y);
 void husk_java_web_attach(void *screen_view, void *container, float scale, int fresh) { tl_web_attach(screen_view, container, scale, fresh != 0); }
@@ -721,6 +730,34 @@ void husk_flutter_text_action(void) { tl_flutter_key_action(); }
 bool husk_flutter_text_multiline(void) { return tl_flutter_text_multiline(); }
 void husk_flutter_set_keyboard_inset(int bottom) { tl_flutter_set_keyboard_inset(bottom); }
 void husk_flutter_back(void) { if (A.engine == ENGINE_FLUTTER) tl_flutter_back(); }
+
+/* The edge-swipe Back, for every engine: KEYCODE_BACK (4) down+up through the engine's own key
+ * entry -- the same entries its controller and keyboard input already use. */
+void husk_native_back(void)
+{
+    if (atomic_load(&A.state) != HUSK_UNITY_RUNNING) return;
+    switch (A.engine) {
+    case ENGINE_JAVA: tl_javaapp_back(); break;
+    case ENGINE_FLUTTER: tl_flutter_back(); break;
+    case ENGINE_COCOS: tl_cocos_key_down(4); break;   /* cocos2d-x has only nativeKeyDown; one call is the whole press, as its gamepad B does */
+    case ENGINE_SDL: tl_sdl_key(4, true); tl_sdl_key(4, false); break;
+    case ENGINE_GODOT: tl_godot_key(4, true); tl_godot_key(4, false); break;
+    case ENGINE_GAMEMAKER: tl_gm_key(4, true); tl_gm_key(4, false); break;
+    case ENGINE_UNITY: tl_unity_key(4, true); tl_unity_key(4, false); break;
+    case ENGINE_GAMEACTIVITY: tl_ga_key(4, true); tl_ga_key(4, false); break;
+    case ENGINE_UE4: tl_na_key(4, true); tl_na_key(4, false); break;
+    case ENGINE_GTA:
+        /* Fail closed: GTA's oswrapper exposes only gamepad-button natives
+         * (implOnGamepadButtonDown/Up) -- there is no keyboard/back entry a
+         * KEYCODE_BACK could safely be sent through, and a gamepad code 4
+         * would not mean Back. The shell does not install edge recognizers
+         * for GTA either, so its edge touches stay the game's. */
+        tl_log_line("native back: GTA has no back entry; ignoring");
+        return;
+    default: return;
+    }
+    tl_log_line("native back: KEYCODE_BACK sent (engine %d)", A.engine);
+}
 
 /* The edge-swipe Back, for every engine: KEYCODE_BACK (4) down+up through the engine's own key
  * entry -- the same entries its controller and keyboard input already use. */

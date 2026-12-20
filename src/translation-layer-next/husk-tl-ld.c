@@ -760,9 +760,17 @@ void *tl_ld_map_code(const char *path, uint64_t off, size_t len, void *at)
  * own files from these paths. */
 static const char *lib_path(const tl_lib *L, char *buf, size_t n)
 {
-    if (strchr(L->name, '/')) return L->name;
-    const char *tl_data_dir(void);
-    snprintf(buf, n, "%s/lib/%s", tl_data_dir(), L->soname[0] ? L->soname : L->name);
+    /* Android shape, never the host container path: protectors cross-check maps
+       against dl_iterate_phdr and locate (then open and hash) their own file by
+       this path; a /private/var/... path fails their layout checks outright.
+       tl_path_resolve maps /data/app/<pkg>/lib/arm64/<soname> back onto the
+       library directory's real bytes. */
+    const char *tl_process_name(void);
+    const char *soname = L->soname[0] ? L->soname : L->name;
+    const char *slash = strrchr(soname, '/');
+    if (slash) soname = slash + 1;
+    if (!strncmp(L->name, "/system/", 8) || !strncmp(L->name, "/apex/", 6) || !strncmp(L->name, "/data/", 6)) return L->name;
+    snprintf(buf, n, "/data/app/%s/lib/arm64/%s", tl_process_name(), soname);
     return buf;
 }
 
@@ -3224,6 +3232,46 @@ tl_lib *tl_ld_load(const char *name)
 {
     pthread_mutex_lock(&g_big);
     tl_lib *L = load_locked(name, 0, false);
+    pthread_mutex_unlock(&g_big);
+    return L;
+}
+
+/* A library whose bytes the caller already holds (android_dlopen_ext
+   with ANDROID_DLEXT_USE_LIBRARY_FD: bundle loaders hand over an fd,
+   sometimes with a null path). Same post-fetch path as load_locked:
+   map, load dependencies, build scope, relocate. */
+tl_lib *tl_ld_load_bytes(const char *name, const uint8_t *bytes, size_t len)
+{
+    pthread_mutex_lock(&g_big);
+    tl_lib *L = name ? find_loaded_ns(name, NS_APP) : NULL;
+    if (!L && bytes && len && tl_ld_bytes_loadable(bytes, len)) {
+        uint8_t *file = malloc(len);
+        if (file) {
+            memcpy(file, bytes, len);
+            bool a32 = tl_a32_is_elf(file, len);
+            char e[160] = "";
+            bool xmem = a32 ? true : tl_xmem_open(768u << 20, e, sizeof(e));
+            if (xmem && !a32) {
+                ptrdiff_t d = tl_xmem_delta();
+                if (d > ((ptrdiff_t)3 << 30) || d < -((ptrdiff_t)3 << 30)) { tl_log_line("ld: the writable and executable views are %td MiB apart: too far for adrp", d >> 20); free(file); pthread_mutex_unlock(&g_big); return NULL; }
+            }
+            L = map_library(name && name[0] ? name : "libdlext.so", file, len);
+            free(file);
+            if (L) {
+                L->system = false;
+                if (a32) tl_a32_init(L);
+                else {
+                    for (int i = 0; i < L->nneeded; i++) {
+                        const char *dn = (const char *)at(L, L->strtab) + L->needed[i];
+                        if (tl_bionic_is_system_lib(dn)) continue;
+                        if (!load_locked(dn, 1, false)) tl_log_line("ld: %s: needed library %s could not be loaded", L->name, dn);
+                    }
+                    build_scope(L);
+                    if (!relocate(L)) L = NULL;
+                }
+            }
+        }
+    }
     pthread_mutex_unlock(&g_big);
     return L;
 }

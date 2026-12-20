@@ -33,6 +33,8 @@ void tl_egl_set_layer_state(int attached, int visible, int w, int h);
 void tl_egl_set_present_recovery(void (*cb)(int step, unsigned long swap_no, double blocked_s));
 unsigned long tl_egl_swap_attempts(void);
 unsigned long tl_egl_swap_completed(void);
+long tl_a32_progress_ms(void);
+long tl_a32_progress_insns(void);
 unsigned long tl_egl_swap_skipped(void);
 unsigned long tl_egl_swap_inflight_ms(void);
 int tl_egl_present_failed(void);

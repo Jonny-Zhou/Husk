@@ -168,7 +168,13 @@ static void proto_sig_cached(dvm_dex *d, uint32_t pi, const char **sig, const ch
 
 typedef struct cdef { const char *name; dvm_dex *dex; uint32_t def; struct cdef *next; } cdef;
 #define CBUCKETS 16384
-static cdef *g_cdefs[CBUCKETS];
+/* Bucket heads are atomic: entries are only ever prepended and never
+   mutated after publication, so lookups walk the chain lock-free
+   (1.0.34: every class lookup used to take the rwlock, and a 32k-class
+   dex_add held the write side for the whole dex). Writers still take
+   g_cdef_lock to serialise against each other and tl_dvm_drop_app,
+   which runs only with the app's threads stopped. */
+static _Atomic(cdef *) g_cdefs[CBUCKETS];
 static uint32_t hstr(const char *s) { uint32_t h = 2166136261u; while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; } return h; }
 
 /* The class index is written by dex_add (prepare thread at boot,
@@ -181,15 +187,12 @@ static pthread_rwlock_t g_cdef_lock = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t g_open_lock = PTHREAD_MUTEX_INITIALIZER;   /* run-time dex opens; declared early for tl_dvm_add_dex_bytes */
 static cdef *cdef_find_locked(const char *name)
 {
-    for (cdef *c = g_cdefs[hstr(name) % CBUCKETS]; c; c = c->next) if (!strcmp(c->name, name)) return c;
+    for (cdef *c = atomic_load_explicit(&g_cdefs[hstr(name) % CBUCKETS], memory_order_acquire); c; c = c->next) if (!strcmp(c->name, name)) return c;
     return NULL;
 }
 static cdef *cdef_find(const char *name)
 {
-    pthread_rwlock_rdlock(&g_cdef_lock);
-    cdef *c = cdef_find_locked(name);
-    pthread_rwlock_unlock(&g_cdef_lock);
-    return c;
+    return cdef_find_locked(name);
 }
 
 static bool dex_add(const uint8_t *b, size_t size, const char *label)
@@ -225,7 +228,8 @@ static bool dex_add(const uint8_t *b, size_t size, const char *label)
         cdef *c = malloc(sizeof(*c));
         c->name = strdup(name); c->dex = d; c->def = i;
         uint32_t h = hstr(name) % CBUCKETS;
-        c->next = g_cdefs[h]; g_cdefs[h] = c;
+        c->next = atomic_load_explicit(&g_cdefs[h], memory_order_relaxed);
+        atomic_store_explicit(&g_cdefs[h], c, memory_order_release);
         added++;
     }
     g_dex[g_ndex++] = d;
@@ -2887,7 +2891,12 @@ static const char *const k_prewarm_link[] = {
     "android/util/SparseArray", "android/util/TypedValue", "android/view/View",
     "android/view/ViewGroup", "android/view/Window", "android/widget/TextView",
     "android/widget/ImageView", "android/widget/LinearLayout", "android/widget/FrameLayout",
-    "husk/AppRunner", "husk/ViewRoot", NULL
+    "husk/AppRunner", "husk/ViewRoot",
+    /* heavy-resource classes: linked here, initialised on first use as ART
+       does -- their <clinit> reads tzdata/locale data through the
+       interpreter and taxed every start (1.0.34) */
+    "java/util/Locale", "java/util/TimeZone", "java/util/Calendar",
+    "java/text/SimpleDateFormat", "java/text/NumberFormat", NULL
 };
 static const char *const k_prewarm_init[] = {
     "java/lang/Math", "java/lang/StrictMath", "java/lang/Character", "java/lang/Integer",
@@ -2899,7 +2908,7 @@ static const char *const k_prewarm_init[] = {
     "java/util/ArrayList", "java/util/LinkedList", "java/util/HashMap", "java/util/HashSet",
     "java/util/LinkedHashMap", "java/util/LinkedHashSet", "java/util/TreeMap", "java/util/TreeSet",
     "java/util/Arrays", "java/util/Collections", "java/util/Objects", "java/util/UUID",
-    "java/util/Random", "java/util/Locale", "java/util/TimeZone", "java/util/Calendar",
+    "java/util/Random",
     "java/util/Date", "java/util/regex/Pattern", "java/util/regex/Matcher",
     "java/util/concurrent/ConcurrentHashMap", "java/util/concurrent/TimeUnit",
     "java/util/concurrent/atomic/AtomicInteger", "java/util/concurrent/atomic/AtomicLong",
@@ -2910,7 +2919,7 @@ static const char *const k_prewarm_init[] = {
     "java/io/BufferedReader", "java/io/BufferedWriter", "java/io/PrintStream",
     "java/nio/ByteBuffer", "java/nio/CharBuffer", "java/nio/charset/Charset",
     "java/nio/charset/StandardCharsets", "java/net/URI", "java/net/URL",
-    "java/net/InetAddress", "java/text/SimpleDateFormat", "java/text/NumberFormat",
+    "java/net/InetAddress",
     "org/json/JSONObject", "org/json/JSONArray", "org/json/JSONException",
     "android/os/Build", "android/graphics/Color", "android/graphics/Rect",
     "android/graphics/RectF", "android/graphics/Point", "android/graphics/PointF",
@@ -3044,12 +3053,14 @@ void tl_dvm_drop_app(void)
     tl_jni_forget_if(forget_app_class, NULL);
     pthread_rwlock_wrlock(&g_cdef_lock);
     for (int b = 0; b < CBUCKETS; b++) {
-        cdef **pp = &g_cdefs[b];
+        cdef *head = atomic_load_explicit(&g_cdefs[b], memory_order_relaxed);
+        cdef **pp = &head;
         while (*pp) {
             if ((*pp)->dex && !boot_dex((*pp)->dex)) {
                 cdef *c = *pp; *pp = c->next; free((void *)c->name); free(c);
             } else pp = &(*pp)->next;
         }
+        atomic_store_explicit(&g_cdefs[b], head, memory_order_release);
     }
     for (int i = g_nboot_dex; i < g_ndex; i++) {
         dvm_dex *d = g_dex[i];

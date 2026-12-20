@@ -136,6 +136,24 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         }
         if (mWindow != null && mWindow.peekDecorView() != null) { husk.ViewRoot r = husk.ViewRoot.of(mWindow.peekDecorView()); if (r != null) r.remove(); }
     }
+    /** As Activity.performSaveInstanceState: the window's view hierarchy first, then the
+     *  activity's own state (an app that saves its calculator state in onSaveInstanceState
+     *  gets it back after a configuration recreate, as on Android). */
+    public final void huskSaveInstanceState(Bundle out) {
+        if (mWindow != null) out.putBundle("android:viewHierarchyState", mWindow.saveHierarchyState());
+        onSaveInstanceState(out);
+    }
+    /** As Activity.performRestoreInstanceState, after onStart: hierarchy, then the activity. */
+    public final void huskRestoreInstanceState(Bundle state) {
+        if (state == null) return;
+        if (mWindow != null) mWindow.restoreHierarchyState(state.getBundle("android:viewHierarchyState"));
+        onRestoreInstanceState(state);
+    }
+    /** The configuration changed while this activity was not on top: it is recreated
+     *  (with its state saved) when it comes back to the front, as Android does. */
+    private boolean mConfigDirty;
+    public final void huskMarkConfigDirty() { mConfigDirty = true; }
+    public final boolean huskConfigDirty() { return mConfigDirty; }
     public final void huskDestroy() {
         each(c -> c.onActivityPreDestroyed(this));
         fragmentHost(FragmentManager.HOST_NONE);

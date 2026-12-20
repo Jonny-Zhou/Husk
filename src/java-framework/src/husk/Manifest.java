@@ -11,7 +11,7 @@ public final class Manifest {
     public static final class Component {
         public String name, kind, authorities, process, permission, parentActivity;
         public int theme, label, icon, screenOrientation = -1, configChanges, launchMode, windowSoftInputMode, uiOptions, initOrder;
-        public boolean exported, enabled = true, grantUriPermissions;
+        public boolean exported, enabled = true, grantUriPermissions, isolatedProcess;
         public Bundle metaData;
         public final ArrayList<Filter> filters = new ArrayList<>();
     }
@@ -148,6 +148,7 @@ public final class Manifest {
                     cur.authorities = p.getAttributeValue(NS, "authorities");
                     cur.grantUriPermissions = p.getAttributeBooleanValue(NS, "grantUriPermissions", false);
                     cur.process = p.getAttributeValue(NS, "process");
+                    cur.isolatedProcess = p.getAttributeBooleanValue(NS, "isolatedProcess", false);
                     cur.permission = p.getAttributeValue(NS, "permission");
                     if (cur.parentActivity == null) cur.parentActivity = full(p.getAttributeValue(NS, "parentActivityName"));
                     if ("service".equals(tag)) services.add(cur);
@@ -323,6 +324,7 @@ public final class Manifest {
                     cur.authorities = p.getAttributeValue(NS, "authorities");
                     cur.grantUriPermissions = p.getAttributeBooleanValue(NS, "grantUriPermissions", false);
                     cur.process = p.getAttributeValue(NS, "process");
+                    cur.isolatedProcess = p.getAttributeBooleanValue(NS, "isolatedProcess", false);
                     cur.permission = p.getAttributeValue(NS, "permission");
                     if (cur.parentActivity == null) cur.parentActivity = fullFor(a.packageName, p.getAttributeValue(NS, "parentActivityName"));
                     if ("service".equals(tag)) a.services.add(cur);

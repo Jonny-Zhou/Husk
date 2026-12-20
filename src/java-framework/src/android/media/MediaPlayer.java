@@ -47,6 +47,16 @@ public class MediaPlayer implements AudioRouting {
     private boolean mHasVideo; private int mVWidth, mVHeight;
     private android.view.Surface mSurface; private int mScalingMode = VIDEO_SCALING_MODE_SCALE_TO_FIT;
     private Thread mVideoThread; private android.graphics.Bitmap mFrame;
+    // demuxer fallback (AVPlayer refused the format: raw TS, HLS it would not take, MP4 with codecs it lacks)
+    private husk.VideoDemuxer mDemux;
+    private MediaCodec mVCodec, mACodec;
+    private volatile long mClockBaseNs; private volatile long mClockBaseUs;
+    private boolean mFirstFrame, mWasStarted;
+    private Thread mFeedThread;
+    private volatile int mSeekVideoTo = -1;
+    private volatile boolean mVEos, mAEos;
+    private HlsSource mHlsSource;
+    private java.io.InputStream mTsStream;
     private final android.graphics.Paint mPaint = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
     public MediaPlayer() { Looper l = Looper.myLooper(); mMain = new Handler(l != null ? l : Looper.getMainLooper()); }
     public MediaPlayer(Context c) { this(); }
@@ -143,6 +153,9 @@ public class MediaPlayer implements AudioRouting {
              * sound over a black picture would be a fake success. Fail
              * where the app can react (another player, an error page). */
             if (mNativeResult == -1 && mSurface != null && looksLikeVideo(mUrl, null)) {
+                /* AVPlayer cannot take it (a raw TS stream, an HLS variant it
+                   rejects): the demuxer+MediaCodec path can */
+                if (openDemuxUrl()) return;
                 mState = ERROR;
                 android.util.Log.d("MediaPlayer", "refusing audio-only fallback for video source " + mUrl);
                 throw new java.io.IOException("Prepare failed.: status=0x1");
@@ -151,7 +164,7 @@ public class MediaPlayer implements AudioRouting {
              * the old way (downloaded, then decoded); a playlist has no old way */
             if (mUrl.startsWith("http")) {
                 String u = mUrl.toLowerCase();
-                if (u.contains(".m3u8")) { mState = ERROR; throw new java.io.IOException("Prepare failed.: status=0x1"); }
+                if (u.contains(".m3u8")) { if (openDemuxUrl()) return; mState = ERROR; throw new java.io.IOException("Prepare failed.: status=0x1"); }
                 try (java.io.InputStream in = new java.net.URL(mUrl).openStream()) { mBytes = husk.Audio.readAll(in); }
             } else {
                 try (java.io.FileInputStream in = new java.io.FileInputStream(mUrl)) { mBytes = husk.Audio.readAll(in); }
@@ -163,6 +176,7 @@ public class MediaPlayer implements AudioRouting {
                 if (openNative(tmp)) { mTempFile = tmp; return; }
                 new java.io.File(tmp).delete();
                 if (mNativeResult == -1 && mSurface != null && looksLikeVideo(tmp, mBytes)) {
+                    if (openDemuxBytes()) return;
                     mState = ERROR;
                     android.util.Log.d("MediaPlayer", "refusing audio-only fallback for video bytes");
                     throw new java.io.IOException("Prepare failed.: status=0x1");
@@ -231,6 +245,319 @@ public class MediaPlayer implements AudioRouting {
         husk.Audio.decInfo(d, info);
         synchronized (mLock) { mDec = d; mRate = info[0]; mChannels = info[1]; mDuration = info[2]; mState = PREPARED; mPosBase = 0; mPosBaseMs = 0; }
     }
+
+    // ---- demuxer fallback pipeline (husk.VideoDemuxer -> MediaCodec) ----
+    private boolean openDemuxUrl() {
+        try {
+            String u = mUrl.toLowerCase();
+            husk.VideoDemuxer dm = new husk.VideoDemuxer();
+            if (u.contains(".m3u8")) {
+                mHlsSource = new HlsSource(mUrl);
+                mHlsSource.loadPlaylist();
+                dm.openTs();
+                mHlsSource.feedNext(dm);
+            } else {
+                java.io.InputStream in = new java.net.URL(mUrl).openStream();
+                byte[] head = new byte[4096];
+                int hn = 0;
+                while (hn < head.length) { int r = in.read(head, hn, head.length - hn); if (r < 0) break; hn += r; }
+                byte[] h = java.util.Arrays.copyOf(head, hn);
+                if (husk.VideoDemuxer.looksLikeTs(h)) {
+                    dm.openTs();
+                    dm.feedTs(h, 0, h.length);
+                    mTsStream = in;
+                } else {
+                    byte[] rest = husk.Audio.readAll(in);
+                    byte[] all = new byte[h.length + rest.length];
+                    System.arraycopy(h, 0, all, 0, h.length);
+                    System.arraycopy(rest, 0, all, h.length, rest.length);
+                    if (!dm.openMp4(all)) return false;
+                }
+            }
+            if (dm.videoTrack() == null) return false;
+            mDemux = dm;
+            finishVideoOpen();
+            return true;
+        } catch (Exception e) {
+            android.util.Log.d("MediaPlayer", "demuxer fallback failed: " + e);
+            return false;
+        }
+    }
+    private boolean openDemuxBytes() {
+        byte[] bytes = mBytes;
+        if (bytes == null && mFdObj != null) {
+            try {
+                java.io.FileInputStream in = new java.io.FileInputStream(mFdObj);
+                if (mFdOff > 0) in.skip(mFdOff);
+                bytes = husk.Audio.readAll(in);
+                if (mFdLen > 0 && bytes.length > mFdLen) bytes = java.util.Arrays.copyOf(bytes, (int) mFdLen);
+            } catch (Exception e) { return false; }
+        }
+        if (bytes == null) return false;
+        husk.VideoDemuxer dm = new husk.VideoDemuxer();
+        boolean ok;
+        if (husk.VideoDemuxer.looksLikeMp4(bytes)) ok = dm.openMp4(bytes);
+        else if (husk.VideoDemuxer.looksLikeTs(bytes)) { dm.openTs(); dm.feedTs(bytes, 0, bytes.length); dm.tsEos(); ok = dm.videoTrack() != null; }
+        else return false;
+        if (!ok) return false;
+        mDemux = dm;
+        finishVideoOpen();
+        return true;
+    }
+    private void finishVideoOpen() {
+        husk.VideoDemuxer.Track vt = mDemux.videoTrack();
+        husk.VideoDemuxer.Track at = mDemux.audioTrack();
+        synchronized (mLock) {
+            mHasVideo = vt != null;
+            mVWidth = vt != null ? vt.width : 0; mVHeight = vt != null ? vt.height : 0;
+            mRate = at != null ? at.sampleRate : 0; mChannels = at != null ? Math.max(1, at.channels) : 0;
+            mDuration = (int) (mDemux.durationUs() / 1000);
+            mState = PREPARED; mPosBase = 0; mPosBaseMs = 0; mFirstFrame = false;
+        }
+        if (mVWidth > 0) mMain.post(() -> { if (mOnVideoSize != null) mOnVideoSize.onVideoSizeChanged(this, mVWidth, mVHeight); });
+    }
+    private void startVideoLocked() {
+        if (mTrack < 0 && mRate > 0) { mTrack = husk.Audio.trackOpen(mRate, mChannels); husk.Audio.trackVolume(mTrack, mL, mR); }
+        if (mTrack >= 0) husk.Audio.trackPlay(mTrack, true);
+        if (mVCodec == null) createVideoCodec();
+        if (mACodec == null && mDemux.audioTrack() != null) {
+            try {
+                mACodec = MediaCodec.createDecoderByType(mDemux.audioTrack().mime);
+                mACodec.configure(mDemux.audioTrack().format(), null, null, 0);
+                mACodec.start();
+            } catch (Exception e) { android.util.Log.w("MediaPlayer", "audio codec failed: " + e); mACodec = null; }
+        }
+        mClockBaseNs = System.nanoTime();
+        mClockBaseUs = getCurrentPosition() * 1000L;
+        mPosBase = mTrack >= 0 ? husk.Audio.trackPosition(mTrack) : 0;
+        if (mFeedThread == null) {
+            mStopThread = false;
+            mFeedThread = new Thread(this::pumpVideo, "MediaPlayerVideo");
+            mFeedThread.setDaemon(true);
+            mFeedThread.start();
+        }
+    }
+    private void createVideoCodec() {
+        husk.VideoDemuxer.Track vt = mDemux.videoTrack();
+        if (vt == null) return;
+        try {
+            mVCodec = MediaCodec.createDecoderByType(vt.mime);
+            mVCodec.configure(vt.format(), mSurface, null, 0);
+            mVCodec.setVideoScalingMode(mScalingMode);
+            mVCodec.start();
+            MediaFormat out = mVCodec.getOutputFormat();
+            int w = out.getInteger(MediaFormat.KEY_WIDTH, vt.width), h = out.getInteger(MediaFormat.KEY_HEIGHT, vt.height);
+            if (w > 0 && (w != mVWidth || h != mVHeight)) {
+                mVWidth = w; mVHeight = h;
+                mMain.post(() -> { if (mOnVideoSize != null) mOnVideoSize.onVideoSizeChanged(this, w, h); });
+            }
+        } catch (Exception e) { android.util.Log.w("MediaPlayer", "video codec failed: " + e); mVCodec = null; }
+    }
+    private void seekVideoLocked(int ms) {
+        if (mHlsSource != null) mHlsSource.seekTo(mDemux, ms * 1000L);
+        else mDemux.seekTo(ms * 1000L);
+        if (mVCodec != null) try { mVCodec.flush(); } catch (Exception ignored) {}
+        if (mACodec != null) try { mACodec.flush(); } catch (Exception ignored) {}
+        if (mTrack >= 0) husk.Audio.trackFlush(mTrack);
+        mClockBaseNs = System.nanoTime(); mClockBaseUs = ms * 1000L;
+        mPosBase = mTrack >= 0 ? husk.Audio.trackPosition(mTrack) : 0;
+        mVEos = false; mAEos = false;
+        mPosBaseMs = ms;
+    }
+    private void pumpVideo() {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        boolean eosQueued = false;
+        husk.VideoDemuxer.Sample pending = null;
+        byte[] tsBuf = new byte[64 * 1024];
+        for (;;) {
+            synchronized (mLock) {
+                while (!mStopThread && mState != STARTED) { try { mLock.wait(); } catch (InterruptedException e) { return; } }
+                if (mStopThread) return;
+                if (mSeekVideoTo >= 0) {
+                    seekVideoLocked(mSeekVideoTo); mSeekVideoTo = -1; eosQueued = false; pending = null;
+                    mMain.post(() -> { if (mOnSeek != null) mOnSeek.onSeekComplete(this); });
+                }
+                if (mState == STARTED && !mWasStarted) { mClockBaseNs = System.nanoTime(); mClockBaseUs = videoPositionUs(); }
+                mWasStarted = mState == STARTED;
+            }
+            if (!eosQueued) {
+                if (pending == null) {
+                    pending = mDemux.next();
+                    if (pending == null && mHlsSource != null) {
+                        if (!mHlsSource.feedNext(mDemux)) mDemux.tsEos();
+                        pending = mDemux.next();
+                    }
+                    if (pending == null && mTsStream != null) {
+                        try {
+                            int r = mTsStream.read(tsBuf);
+                            if (r < 0) { mDemux.tsEos(); mTsStream = null; }
+                            else mDemux.feedTs(tsBuf, 0, r);
+                        } catch (Exception e) { mDemux.tsEos(); mTsStream = null; }
+                        pending = mDemux.next();
+                    }
+                    if (pending == null && mDemux.tsEnded() || pending == null && mHlsSource == null && mTsStream == null && mDemux.next() == null && eosReady()) {
+                        queueEos(mVCodec); queueEos(mACodec); eosQueued = true;
+                    }
+                }
+                if (pending != null) {
+                    husk.VideoDemuxer.Track t = mDemux.tracks().get(pending.track);
+                    MediaCodec codec = t.video ? mVCodec : mACodec;
+                    if (codec == null) pending = null;
+                    else {
+                        int idx = codec.dequeueInputBuffer(5000);
+                        if (idx >= 0) {
+                            java.nio.ByteBuffer in = codec.getInputBuffer(idx);
+                            in.clear();
+                            int n = Math.min(pending.data.length, in.capacity());
+                            in.put(pending.data, 0, n);
+                            codec.queueInputBuffer(idx, 0, n, pending.ptsUs, pending.key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                            pending = null;
+                        }
+                    }
+                }
+            }
+            boolean progressed = drainAudio(info);
+            progressed |= drainVideo(info);
+            if (eosQueued && (mVCodec == null || mVEos) && (mACodec == null || mAEos)) {
+                if (mLooping) { synchronized (mLock) { seekVideoLocked(0); } eosQueued = false; continue; }
+                synchronized (mLock) { if (mState == STARTED) mState = COMPLETED; mFeedThread = null; }
+                mMain.post(() -> {
+                    if (mNext != null) { try { mNext.start(); } catch (IllegalStateException e) {} }
+                    if (mOnCompletion != null) mOnCompletion.onCompletion(this);
+                });
+                return;
+            }
+            if (!progressed) { try { Thread.sleep(5); } catch (InterruptedException e) { return; } }
+        }
+    }
+    private boolean eosReady() { return mHlsSource == null && mTsStream == null; }
+    private void queueEos(MediaCodec c) {
+        if (c == null) return;
+        try {
+            int idx = c.dequeueInputBuffer(20000);
+            if (idx >= 0) c.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+        } catch (Exception ignored) {}
+    }
+    private boolean drainVideo(MediaCodec.BufferInfo info) {
+        if (mVCodec == null) return false;
+        int idx = mVCodec.dequeueOutputBuffer(info, 0);
+        if (idx < 0) return false;
+        if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { mVEos = true; mVCodec.releaseOutputBuffer(idx, false); return true; }
+        long whenNs = mClockBaseNs + (info.presentationTimeUs - mClockBaseUs) * 1000L;
+        mVCodec.releaseOutputBuffer(idx, whenNs);
+        if (!mFirstFrame) {
+            mFirstFrame = true;
+            mMain.post(() -> { if (mOnInfo != null) mOnInfo.onInfo(this, MEDIA_INFO_VIDEO_RENDERING_START, 0); });
+        }
+        return true;
+    }
+    private boolean drainAudio(MediaCodec.BufferInfo info) {
+        if (mACodec == null) return false;
+        int idx = mACodec.dequeueOutputBuffer(info, 0);
+        if (idx < 0) return false;
+        if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { mAEos = true; mACodec.releaseOutputBuffer(idx, false); return true; }
+        java.nio.ByteBuffer out = mACodec.getOutputBuffer(idx);
+        if (out != null && mTrack >= 0 && info.size > 0) {
+            out.position(info.offset); out.limit(info.offset + info.size);
+            short[] pcm = new short[info.size / 2];
+            out.asShortBuffer().get(pcm);
+            int off = 0;
+            while (off < pcm.length && !mStopThread && mState == STARTED) {
+                int w = husk.Audio.trackWrite(mTrack, pcm, off, pcm.length - off, true);
+                if (w <= 0) break;
+                off += w;
+            }
+        }
+        mACodec.releaseOutputBuffer(idx, false);
+        return true;
+    }
+    private long videoPositionUs() {
+        if (mRate > 0 && mTrack >= 0) return mClockBaseUs + (husk.Audio.trackPosition(mTrack) - mPosBase) * 1000000L / mRate;
+        return mClockBaseUs + (System.nanoTime() - mClockBaseNs) / 1000L;
+    }
+    private void stopVideoLocked() {
+        if (mVCodec != null) { try { mVCodec.stop(); mVCodec.release(); } catch (Exception ignored) {} mVCodec = null; }
+        if (mACodec != null) { try { mACodec.stop(); mACodec.release(); } catch (Exception ignored) {} mACodec = null; }
+        mFeedThread = null; mVEos = false; mAEos = false;
+        if (mTsStream != null) { try { mTsStream.close(); } catch (Exception ignored) {} mTsStream = null; }
+    }
+    /** HLS: master/media playlists, segments fed into the TS demuxer in order. */
+    private static final class HlsSource {
+        private final String base;
+        private String mediaUrl;
+        private final java.util.List<String> segments = new java.util.ArrayList<>();
+        private final java.util.List<Double> durations = new java.util.ArrayList<>();
+        private int nextSeg;
+        private boolean live;
+        private long lastLoadMs;
+        HlsSource(String url) { base = url; }
+        void loadPlaylist() throws java.io.IOException {
+            String text = fetch(base);
+            mediaUrl = base;
+            if (text.contains("#EXT-X-STREAM-INF")) {
+                String[] lines = text.split("\n");
+                for (int i = 0; i < lines.length; i++)
+                    if (lines[i].startsWith("#EXT-X-STREAM-INF") && i + 1 < lines.length) { mediaUrl = resolve(base, lines[i + 1].trim()); break; }
+                text = fetch(mediaUrl);
+            }
+            parseMedia(text);
+            lastLoadMs = System.currentTimeMillis();
+        }
+        private void parseMedia(String text) {
+            segments.clear(); durations.clear();
+            live = !text.contains("#EXT-X-ENDLIST");
+            double dur = 0;
+            for (String line : text.split("\n")) {
+                line = line.trim();
+                if (line.startsWith("#EXTINF:")) {
+                    String v = line.substring(8); int comma = v.indexOf(',');
+                    try { dur = Double.parseDouble(comma >= 0 ? v.substring(0, comma) : v); } catch (Exception e) { dur = 0; }
+                } else if (!line.isEmpty() && !line.startsWith("#")) {
+                    segments.add(resolve(mediaUrl, line)); durations.add(dur); dur = 0;
+                }
+            }
+        }
+        boolean feedNext(husk.VideoDemuxer dm) {
+            if (nextSeg >= segments.size()) {
+                if (!live) return false;
+                if (System.currentTimeMillis() - lastLoadMs < 2000) return true;
+                try {
+                    String before = segments.isEmpty() ? null : segments.get(segments.size() - 1);
+                    parseMedia(fetch(mediaUrl));
+                    lastLoadMs = System.currentTimeMillis();
+                    int idx = before != null ? segments.indexOf(before) : -1;
+                    nextSeg = idx >= 0 ? idx + 1 : Math.max(0, segments.size() - 3);
+                    if (nextSeg >= segments.size()) return true;
+                } catch (Exception e) { return true; }
+            }
+            try {
+                byte[] seg = fetchBytes(segments.get(nextSeg++));
+                dm.feedTs(seg, 0, seg.length);
+                return true;
+            } catch (Exception e) {
+                android.util.Log.w("MediaPlayer", "HLS segment failed: " + e);
+                return nextSeg < segments.size();
+            }
+        }
+        void seekTo(husk.VideoDemuxer dm, long ptsUs) {
+            if (live) return;
+            double acc = 0; int idx = 0;
+            for (int i = 0; i < durations.size(); i++) { if (acc + durations.get(i) > ptsUs / 1000000.0) { idx = i; break; } acc += durations.get(i); idx = i; }
+            nextSeg = idx;
+            dm.seekTo(ptsUs);
+        }
+        private static String resolve(String base, String rel) {
+            try { return new java.net.URL(new java.net.URL(base), rel).toString(); } catch (Exception e) { return rel; }
+        }
+        private static String fetch(String url) throws java.io.IOException {
+            try (java.io.InputStream in = new java.net.URL(url).openStream()) {
+                return new String(husk.Audio.readAll(in), java.nio.charset.StandardCharsets.UTF_8);
+            }
+        }
+        private static byte[] fetchBytes(String url) throws java.io.IOException {
+            try (java.io.InputStream in = new java.net.URL(url).openStream()) { return husk.Audio.readAll(in); }
+        }
+    }
     public void prepareAsync() {
         if (mState != INITIALIZED && mState != STOPPED) throw new IllegalStateException("prepareAsync called in state " + mState);
         mState = PREPARING;
@@ -247,6 +574,13 @@ public class MediaPlayer implements AudioRouting {
     public void start() {
         synchronized (mLock) {
             if (mState != PREPARED && mState != PAUSED && mState != COMPLETED && mState != STARTED) throw new IllegalStateException("start called in state " + mState);
+            if (mDemux != null) {
+                if (mState == COMPLETED) seekVideoLocked(0);
+                startVideoLocked();
+                mState = STARTED;
+                mLock.notifyAll();
+                return;
+            }
             if (mNative != 0) {
                 if (mState == COMPLETED) husk.MediaPlayerNative.seek(mNative, 0);
                 husk.MediaPlayerNative.play(mNative);
@@ -352,21 +686,19 @@ public class MediaPlayer implements AudioRouting {
                     c.translate(cw / 2f, ch / 2f);
                     c.rotate(rotation);
                     int dw = rotation == 180 ? cw : ch, dh = rotation == 180 ? ch : cw;
-                    android.graphics.Rect dst = new android.graphics.Rect(-dw / 2, -dh / 2, dw / 2, dh / 2);
-                    if (mScalingMode == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
-                        float sc = Math.max((float) dw / nw, (float) dh / nh);
-                        int sw = Math.round(nw * sc), sh = Math.round(nh * sc);
-                        dst.set(-sw / 2, -sh / 2, sw / 2, sh / 2);
-                    }
+                    float sc = mScalingMode == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                            ? Math.max((float) dw / nw, (float) dh / nh)
+                            : Math.min((float) dw / nw, (float) dh / nh);
+                    int sw = Math.round(nw * sc), sh = Math.round(nh * sc);
+                    android.graphics.Rect dst = new android.graphics.Rect(-sw / 2, -sh / 2, sw / 2, sh / 2);
                     c.drawBitmap(mFrame, null, dst, mPaint);
                     c.restore();
                 } else {
-                    android.graphics.Rect dst = new android.graphics.Rect(0, 0, cw, ch);
-                    if (mScalingMode == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
-                        float sc = Math.max((float) cw / nw, (float) ch / nh);
-                        int dw = Math.round(nw * sc), dh = Math.round(nh * sc);
-                        dst.set((cw - dw) / 2, (ch - dh) / 2, (cw + dw) / 2, (ch + dh) / 2);
-                    }
+                    float sc = mScalingMode == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                            ? Math.max((float) cw / nw, (float) ch / nh)
+                            : Math.min((float) cw / nw, (float) ch / nh);
+                    int dw = Math.round(nw * sc), dh = Math.round(nh * sc);
+                    android.graphics.Rect dst = new android.graphics.Rect((cw - dw) / 2, (ch - dh) / 2, (cw + dw) / 2, (ch + dh) / 2);
                     c.drawBitmap(mFrame, null, dst, mPaint);
                 }
             } finally { s.unlockCanvasAndPost(c); }
@@ -410,6 +742,7 @@ public class MediaPlayer implements AudioRouting {
         synchronized (mLock) {
             if (mState == IDLE || mState == END || mState == ERROR) return;
             mStopThread = true; mLock.notifyAll();
+            if (mDemux != null) stopVideoLocked();
             if (mNative != 0) husk.MediaPlayerNative.pause(mNative);
             if (mTrack >= 0) { husk.Audio.trackFlush(mTrack); husk.Audio.trackPlay(mTrack, false); }
             if (mDec != 0) { husk.Audio.decClose(mDec); mDec = 0; }
@@ -424,6 +757,7 @@ public class MediaPlayer implements AudioRouting {
             if (mNative != 0) { husk.MediaPlayerNative.destroy(mNative); mNative = 0; }
             if (mTempFile != null) { new java.io.File(mTempFile).delete(); mTempFile = null; }
             mBytes = null; mFd = -1; mFdObj = null; mUrl = null; mHeaders = null;
+            mDemux = null; mHlsSource = null; mTsStream = null; mSeekVideoTo = -1;
             mHasVideo = false; mVWidth = 0; mVHeight = 0;
             mState = IDLE; mSeekTo = -1;
         }
@@ -437,6 +771,13 @@ public class MediaPlayer implements AudioRouting {
     public void setVolume(float v) { setVolume(v, v); }
     public void seekTo(int ms) {
         synchronized (mLock) {
+            if (mDemux != null) {
+                ms = Math.max(0, mDuration > 0 ? Math.min(ms, mDuration) : ms);
+                if (mFeedThread != null) { mSeekVideoTo = ms; mLock.notifyAll(); }
+                else { seekVideoLocked(ms); mMain.post(() -> { if (mOnSeek != null) mOnSeek.onSeekComplete(this); }); }
+                if (mState == COMPLETED) mState = PAUSED;
+                return;
+            }
             if (mNative != 0) {
                 ms = Math.max(0, mDuration > 0 ? Math.min(ms, mDuration) : ms);
                 husk.MediaPlayerNative.seek(mNative, ms);
@@ -453,6 +794,12 @@ public class MediaPlayer implements AudioRouting {
     public void seekTo(long ms, int mode) { seekTo((int) ms); }
     public int getCurrentPosition() {
         synchronized (mLock) {
+            if (mDemux != null) {
+                if (mSeekVideoTo >= 0) return mSeekVideoTo;
+                if (mState == COMPLETED) return mDuration;
+                long us = videoPositionUs();
+                return (int) Math.max(0, mDuration > 0 ? Math.min(us / 1000, mDuration) : us / 1000);
+            }
             if (mNative != 0) return mState == COMPLETED && mDuration > 0 ? mDuration : husk.MediaPlayerNative.positionMs(mNative);
             if (mSeekTo >= 0) return mSeekTo;
             if (mState == COMPLETED) return mDuration;
@@ -464,9 +811,19 @@ public class MediaPlayer implements AudioRouting {
     public int getDuration() { return mState == IDLE || mState == INITIALIZED || mState == ERROR ? -1 : mDuration; }
     public int getVideoWidth() { return mVWidth; }
     public int getVideoHeight() { return mVHeight; }
-    public void setDisplay(android.view.SurfaceHolder h) { mSurface = h != null ? h.getSurface() : null; }
-    public void setSurface(android.view.Surface s) { mSurface = s; }
-    public void setVideoScalingMode(int m) { mScalingMode = m; }
+    public void setDisplay(android.view.SurfaceHolder h) { setSurface(h != null ? h.getSurface() : null); }
+    public void setSurface(android.view.Surface s) {
+        synchronized (mLock) {
+            if (s == mSurface) return;
+            mSurface = s;
+            if (mDemux != null && mVCodec != null) {
+                try { mVCodec.stop(); mVCodec.release(); } catch (Exception ignored) {}
+                mVCodec = null;
+                if (mState == STARTED || mState == PAUSED) { seekVideoLocked(getCurrentPosition()); createVideoCodec(); }
+            }
+        }
+    }
+    public void setVideoScalingMode(int m) { mScalingMode = m; if (mVCodec != null) mVCodec.setVideoScalingMode(m); }
     public void setScreenOnWhilePlaying(boolean b) {}
     public void setWakeMode(Context c, int mode) {}
     @Deprecated public void setAudioStreamType(int t) {}

@@ -36,7 +36,8 @@ public class SurfaceTexture {
         synchronized (mLock) {
             if (mReleased) return null;
             while (mLocked) { try { mLock.wait(); } catch (InterruptedException e) { return null; } if (mReleased) return null; }
-            int w = mW > 0 ? mW : 1, h = mH > 0 ? mH : 1;
+            if (mW <= 0 || mH <= 0) return null;   /* not sized yet: drop the frame, never a 1x1 stand-in */
+            int w = mW, h = mH;
             if (mBack == null || mBack.getWidth() != w || mBack.getHeight() != h) {
                 if (mBackCanvas != null) mBackCanvas.huskRelease();
                 mBack = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);

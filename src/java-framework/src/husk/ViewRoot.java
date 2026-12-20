@@ -65,7 +65,13 @@ public final class ViewRoot implements ViewParent {
     private WindowInsets computeInsets() {
         boolean full = mLp.type == WindowManager.LayoutParams.TYPE_BASE_APPLICATION || mLp.type == WindowManager.LayoutParams.TYPE_APPLICATION;
         if (!full) return WindowInsets.huskOf(0, 0, 0, 0, Math.max(0, sImeBottom - (screenH() - mY - mH)), null);
-        if (!barsHidden()) {
+        /* Per-bar, as Android: hiding the status bar alone zeroes the top
+           inset (content expands under it) and hiding the navigation bar
+           alone zeroes the bottom. The old both-bars rule left the top
+           inset standing for FLAG_FULLSCREEN-only apps, so hidden-status
+           content never spread and the status strip showed through. */
+        boolean statusHidden = statusBarHidden(), navHidden = navBarHidden();
+        if (!statusHidden && !navHidden) {
             // bars showing: the top is the status bar, the bottom the home indicator, the sides only the notch and the screen's
             // corners -- a cutout, which a window that lays out into it (short edges, always) covers. A fullscreen window (no status
             // bar) is a game's: on iOS it draws under the home indicator too, so it gets the whole screen from the first layout
@@ -75,15 +81,20 @@ public final class ViewRoot implements ViewParent {
             boolean into = mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES || mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             boolean fs = (wa.flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0;
             if (!into && !fs) return screenInsets();
-            return WindowInsets.huskOf(into ? 0 : sInsets[0], sInsets[1], into ? 0 : sInsets[2], fs ? 0 : sInsets[3], sImeBottom, cutout());
+            return WindowInsets.huskOf(into ? 0 : sInsets[0], sInsets[1], into ? 0 : sInsets[2], fs ? 0 : sInsets[3], sImeBottom, cutout(),
+                    true, true, android.graphics.Insets.of(sInsets[0], sInsets[1], sInsets[2], sInsets[3]));
         }
-        // bars hidden (immersive): no bar insets; what is left is the cutout, unless the window lays out into it (short edges, always),
+        // a bar hidden: its inset goes; what is left is the cutout, unless the window lays out into it (short edges, always),
         // in which case the app gets the whole screen and keeps its UI clear of the notch itself (getDisplayCutout)
         DisplayCutout c = cutout();
         int mode = windowAttrs().layoutInDisplayCutoutMode;
         boolean into = mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES || mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-        if (into || c == null) return WindowInsets.huskOf(0, 0, 0, 0, sImeBottom, c);
-        return WindowInsets.huskOf(c.getSafeInsetLeft(), c.getSafeInsetTop(), c.getSafeInsetRight(), 0, sImeBottom, c);
+        int left = into ? 0 : sInsets[0], right = into ? 0 : sInsets[2];
+        int top = statusHidden ? (into ? 0 : (c != null ? c.getSafeInsetTop() : 0)) : sInsets[1];
+        int bottom = navHidden ? 0 : sInsets[3];
+        if (statusHidden && navHidden && !into && c != null) { left = c.getSafeInsetLeft(); right = c.getSafeInsetRight(); }
+        return WindowInsets.huskOf(left, top, right, bottom, sImeBottom, c,
+                !statusHidden, !navHidden, android.graphics.Insets.of(sInsets[0], sInsets[1], sInsets[2], sInsets[3]));
     }
     /** The window's attributes as the app last set them (an activity may change getWindow().getAttributes() in place). */
     private WindowManager.LayoutParams windowAttrs() {
@@ -91,11 +102,16 @@ public final class ViewRoot implements ViewParent {
         return mLp;
     }
     /** The app hid the status and navigation bars (WindowInsetsController.hide, or the old immersive flags). */
-    private boolean barsHidden() {
+    private boolean barsHidden() { return statusBarHidden() && navBarHidden(); }
+    private boolean statusBarHidden() {
         int ui = mSystemUi | mView.getSystemUiVisibility() | windowAttrs().systemUiVisibility;
-        return mBarsHidden || (ui & (View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)) == (View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION);
+        return mStatusHidden || (ui & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0;
     }
-    private boolean mBarsHidden;
+    private boolean navBarHidden() {
+        int ui = mSystemUi | mView.getSystemUiVisibility() | windowAttrs().systemUiVisibility;
+        return mNavHidden || (ui & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) != 0;
+    }
+    private boolean mStatusHidden, mNavHidden;
     private int mSysUiTold = -1;
     /** As ViewRootImpl: the window's views hear the bars' visibility when it is first laid out and whenever it changes
      *  (OnSystemUiVisibilityChangeListener; games re-hide the bars from it). */
@@ -103,12 +119,16 @@ public final class ViewRoot implements ViewParent {
         int v = barsHidden() ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0;
         if (v == mSysUiTold || mRemoved) return;
         mSysUiTold = v;
+        // the host draws its own bars (ZC's nav bar): hiding only the insets
+        // never hid those, so fullscreen looked un-fullscreen
+        Native.setBarsHidden(barsHidden());
         mainHandler().post(() -> { if (!mRemoved) mView.dispatchSystemUiVisibilityChanged(v); });
     }
     private void attach() {
         // as ViewRootImpl: the window's insets are known by the time its views hear they are attached (getRootWindowInsets)
         if (mWindowInsets == null) mWindowInsets = computeInsets();
         mView.huskAttach(this);
+        if (mView instanceof DecorView) ((DecorView) mView).huskReplayPendingInsets();
         mObserver.huskAttached(true);
     }
     public void remove() {
@@ -163,11 +183,17 @@ public final class ViewRoot implements ViewParent {
             int appearance, behavior;
             public void show(int types) {
                 if ((types & WindowInsets.Type.ime()) != 0 && mFocused != null) InputMethods.show(mFocused);
-                if ((types & WindowInsets.Type.systemBars()) != 0 && mBarsHidden) { mBarsHidden = false; requestApplyInsets(); }
+                boolean changed = false;
+                if ((types & WindowInsets.Type.statusBars()) != 0 && mStatusHidden) { mStatusHidden = false; changed = true; }
+                if ((types & WindowInsets.Type.navigationBars()) != 0 && mNavHidden) { mNavHidden = false; changed = true; }
+                if (changed) requestApplyInsets();
             }
             public void hide(int types) {
                 if ((types & WindowInsets.Type.ime()) != 0) InputMethods.hide();
-                if ((types & WindowInsets.Type.systemBars()) != 0 && !mBarsHidden) { mBarsHidden = true; requestApplyInsets(); }
+                boolean changed = false;
+                if ((types & WindowInsets.Type.statusBars()) != 0 && !mStatusHidden) { mStatusHidden = true; changed = true; }
+                if ((types & WindowInsets.Type.navigationBars()) != 0 && !mNavHidden) { mNavHidden = true; changed = true; }
+                if (changed) requestApplyInsets();
             }
             public void setSystemBarsAppearance(int a, int mask) { appearance = (appearance & ~mask) | (a & mask); }
             public int getSystemBarsAppearance() { return appearance; }

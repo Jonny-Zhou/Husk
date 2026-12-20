@@ -226,7 +226,7 @@ public class Window {
         husk.Native.reportBarColors(mStatusBarColor, mNavigationBarColor, lightStatus, lightNav, statusVisible, navVisible, mStatusBarColorSet, mNavigationBarColorSet);
     }
     private int mBarColorsKey = Integer.MIN_VALUE;
-    public WindowInsetsController getInsetsController() { View d = getDecorView(); WindowInsetsController c = d.getWindowInsetsController(); return c != null ? c : husk.DecorView.fallbackInsetsController(); }
+    public WindowInsetsController getInsetsController() { View d = getDecorView(); return d.getWindowInsetsController(); }
     public void setLocalFocus(boolean f, boolean inTouch) {}
     public void injectInputEvent(InputEvent e) {}
     public void takeKeyEvents(boolean b) {}
@@ -281,8 +281,20 @@ public class Window {
     public void setRestrictedCaptionAreaListener(OnRestrictedCaptionAreaChangedListener l) {}
     public void setSystemGestureExclusionRects(java.util.List<android.graphics.Rect> r) {}
     public android.view.WindowInsets getRootWindowInsetsHusk() { return mDecor == null ? null : mDecor.getRootWindowInsets(); }
-    public void restoreHierarchyState(Bundle b) {}
-    public Bundle saveHierarchyState() { return new Bundle(); }
+    public void restoreHierarchyState(Bundle b) {
+        if (b == null || mDecor == null) return;
+        android.util.SparseArray<android.os.Parcelable> views = b.getSparseParcelableArray("android:views");
+        if (views != null) mDecor.restoreHierarchyState(views);
+    }
+    public Bundle saveHierarchyState() {
+        Bundle b = new Bundle();
+        if (mDecor != null) {
+            android.util.SparseArray<android.os.Parcelable> views = new android.util.SparseArray<>();
+            mDecor.saveHierarchyState(views);
+            b.putSparseParcelableArray("android:views", views);
+        }
+        return b;
+    }
     public android.media.session.MediaController getMediaController() { return null; }
 
     // ---- the decor's events: through the callback (an activity or dialog), which hands back to these

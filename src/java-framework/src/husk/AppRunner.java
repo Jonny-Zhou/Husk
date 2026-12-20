@@ -180,24 +180,70 @@ public final class AppRunner {
         }
     }
 
+    /** The manifest process is this (the main) process: no android:process, or the package's own name. */
+    static boolean isMainProcess(String process) {
+        if (process == null || process.isEmpty()) return true;
+        String pkg = Native.packageName();
+        return process.equals(pkg);
+    }
+    /* Providers declared for another process (:support, :mars, ...): on a phone they
+       install in their own process at its start. Creating them here at startup pulls
+       whole subsystems (XWeb/Chromium kernels, plugin containers) into the main
+       process before the first frame. They are created lazily on first acquire
+       instead, which is when Android would have started their process anyway. */
+    private static final java.util.ArrayList<Manifest.Component> sDeferredProviders = new java.util.ArrayList<>();
+    private static Application sProviderApp;
+    public static android.content.ContentProvider acquireDeferredProvider(String authority) {
+        Manifest.Component found = null;
+        synchronized (sDeferredProviders) {
+            for (Manifest.Component p : sDeferredProviders) {
+                if (p.authorities == null) continue;
+                for (String a : p.authorities.split(";")) if (a.trim().equals(authority)) { found = p; break; }
+                if (found != null) break;
+            }
+            if (found != null) sDeferredProviders.remove(found);
+        }
+        if (found == null || sProviderApp == null) return null;
+        final Manifest.Component comp = found;
+        final android.content.ContentProvider[] out = new android.content.ContentProvider[1];
+        Runnable make = () -> { out[0] = makeProvider(sProviderApp, comp); };
+        if (Looper.myLooper() == Looper.getMainLooper()) make.run();
+        else {
+            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            new Handler(Looper.getMainLooper()).post(() -> { make.run(); latch.countDown(); });
+            try { latch.await(10, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        return out[0];
+    }
+    private static android.content.ContentProvider makeProvider(Application app, Manifest.Component p) {
+        try {
+            ContentProvider cp = usesFactory() ? sFactory.instantiateProvider(classLoader(), p.name)
+                    : (ContentProvider) Class.forName(p.name, true, classLoader()).newInstance();
+            ProviderInfo info = new ProviderInfo();
+            info.name = p.name; info.authority = p.authorities; info.packageName = Native.packageName(); info.exported = p.exported; info.metaData = p.metaData; info.grantUriPermissions = p.grantUriPermissions;
+            info.applicationInfo = app.getApplicationInfo();
+            cp.attachInfo(app, info);
+            ContentResolver.register(p.authorities, cp);
+            return cp;
+        } catch (Throwable t) {
+            android.util.Log.w("Husk", "content provider " + p.name + " did not start: " + t);
+            return null;
+        }
+    }
     private static void installProviders(Application app) {
+        sProviderApp = app;
         /* as ActivityThread: providers with a higher initOrder first (Reddit builds its object graph in one that the startup
            initializers then wait for), the rest in manifest order */
         java.util.ArrayList<Manifest.Component> ordered = new java.util.ArrayList<>(Manifest.providers);
         java.util.Collections.sort(ordered, (x, y) -> Integer.compare(y.initOrder, x.initOrder));
         for (Manifest.Component p : ordered) {
             if (!p.enabled) continue;
-            try {
-                ContentProvider cp = usesFactory() ? sFactory.instantiateProvider(classLoader(), p.name)
-                        : (ContentProvider) Class.forName(p.name, true, classLoader()).newInstance();
-                ProviderInfo info = new ProviderInfo();
-                info.name = p.name; info.authority = p.authorities; info.packageName = Native.packageName(); info.exported = p.exported; info.metaData = p.metaData; info.grantUriPermissions = p.grantUriPermissions;
-                info.applicationInfo = app.getApplicationInfo();
-                cp.attachInfo(app, info);
-                ContentResolver.register(p.authorities, cp);
-            } catch (Throwable t) {
-                android.util.Log.w("Husk", "content provider " + p.name + " did not start: " + t);
+            if (!isMainProcess(p.process)) {
+                synchronized (sDeferredProviders) { sDeferredProviders.add(p); }
+                android.util.Log.d("Husk", "content provider " + p.name + " (process " + p.process + ") deferred to first use");
+                continue;
             }
+            makeProvider(app, p);
         }
     }
 
@@ -209,6 +255,9 @@ public final class AppRunner {
         return Native.packageName();
     }
     static Activity launch(String cls, Intent intent, Activity caller, int request, Manifest.Component info) throws Exception {
+        return launch(cls, intent, caller, request, info, null);
+    }
+    static Activity launch(String cls, Intent intent, Activity caller, int request, Manifest.Component info, Bundle state) throws Exception {
         android.util.Log.d("Husk", "launch " + cls);
         Activity prev = top();
         Activity a = usesFactory() ? sFactory.instantiateActivity(classLoader(), cls, intent) : (Activity) Class.forName(cls, true, classLoader()).newInstance();
@@ -216,8 +265,8 @@ public final class AppRunner {
         a.huskAttach(base, sApp, intent, info, caller, request);
         if (prev != null && prev.isResumedHusk()) prev.huskPause();
         sStack.add(a);
-        a.huskCreate(null);
-        if (!a.isFinishing()) { a.huskStart(); a.huskResume(); }
+        a.huskCreate(state);
+        if (!a.isFinishing()) { a.huskStart(); if (state != null) a.huskRestoreInstanceState(state); a.huskResume(); }
         if (prev != null && !a.isFinishing()) {
             final Activity p = prev;
             // the one below stops once the new one covers it (a translucent or floating window leaves it visible)
@@ -356,7 +405,11 @@ public final class AppRunner {
         if (wasTop && below != null && resumeBelow) {
             Activity caller = a.huskCaller();
             if (caller != null && a.huskRequestCode() >= 0 && caller == below) below.huskActivityResult(a.huskRequestCode(), a.huskResultCode(), a.huskResultData());
-            if (!below.isResumedHusk()) {
+            if (below.huskConfigDirty()) {
+                // the configuration changed while it was covered: recreate it with its
+                // state instead of resuming it stale (Android does the same)
+                recreate(below);
+            } else if (!below.isResumedHusk()) {
                 if (!below.huskVisible()) { below.huskRestart(); below.huskStart(); }
                 below.huskResume();
             }
@@ -391,6 +444,9 @@ public final class AppRunner {
             if (app != null) app.onConfigurationChanged(cfg);
             Activity top = top();
             if (top == null) return;
+            // activities under the top one are not recreated now (Android defers
+            // them); mark them so finishNow recreates them (with state)
+            for (Activity a : sStack) if (a != top) a.huskMarkConfigDirty();
             Manifest.Component info = Manifest.activity(top.getClass().getName());
             int handles = info != null ? info.configChanges : 0;
             if ((handles & changed) == changed) {
@@ -409,10 +465,11 @@ public final class AppRunner {
             if (idx < 0) return;
             Bundle state = new Bundle();
             if (a.isResumedHusk()) a.huskPause();
+            a.huskSaveInstanceState(state);
             a.huskStop();
             a.huskDestroy();
             sStack.remove(idx);
-            try { launch(a.getClass().getName(), a.getIntent(), a.huskCaller(), a.huskRequestCode(), Manifest.activity(a.getClass().getName())); }
+            try { launch(a.getClass().getName(), a.getIntent(), a.huskCaller(), a.huskRequestCode(), Manifest.activity(a.getClass().getName()), state); }
             catch (Exception e) { throw new RuntimeException(e); }
         });
     }

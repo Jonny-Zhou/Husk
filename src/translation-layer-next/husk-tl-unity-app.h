@@ -70,6 +70,10 @@ int  husk_gamemaker_orientation(const char *apk);                   /* from opti
 bool husk_java_launch(const char *apk, const char *data_dir, void *metal_layer, int width, int height,
                       const char *angle_dylib, const char *ca_bundle);
 void husk_java_set_runtime(const char *root, float density);
+/* The surface scale every engine path reports as its density (Java, HLE, AConfiguration). */
+void husk_set_surface_density(float density);
+/* The app hid/showed its system bars: the host hides/shows its own chrome (ZC nav bar). */
+void husk_java_set_bars_host(void (*bars_hidden)(int hidden));
 /* Prepare the Dalvik runtime ahead of the launch (1.0.29): boot DEX
  * indexing, core-class linking, libcore natives and hot-class prewarm
  * run on a background thread while the host is still claiming the JIT
@@ -82,6 +86,7 @@ void husk_java_prepare(const char *data_dir);
  * (not the initial clear), for the host's loading overlay (1.0.29). */
 int husk_unity_first_frame(void);
 void husk_java_back(void);
+int husk_java_clean_exit(void);   /* the app finished its last activity: end the process cleanly, no failure screen */
 /* The host's side of a Java app's views: its keyboard (show, EditorInfo input type and IME options), the clipboard (get returns a
    malloc'd string or NULL), the share sheet, the orientation the activity asks for. Before husk_java_launch. */
 void husk_java_set_host(void (*keyboard)(int show, int input_type, int ime_options), void (*set_clipboard)(const char *utf8),
@@ -105,6 +110,11 @@ int husk_java_ended(void);
 const char *husk_java_fatal_reason(void);
 void husk_java_insert_text(const char *utf8);
 void husk_java_delete_backward(void);
+/* Android's back button for whichever engine is running: KEYCODE_BACK down+up through that
+ * engine's own key entry (Java/Flutter keep their dedicated back calls; cocos2d-x has only a
+ * key-down native, which is its whole press). GTA's wrapper exposes only gamepad-button
+ * natives, so it has no back entry and this fails closed there. Safe from any thread. */
+void husk_native_back(void);
 void husk_java_text_action(void);
 void husk_java_keyboard_closed(void);
 /* The system's file picker for a Java app: the app asks with MIME types (comma-separated) and whether several files may be

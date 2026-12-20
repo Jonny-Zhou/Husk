@@ -6,34 +6,79 @@ import android.net.Uri;
 import android.util.AttributeSet;
 import android.view.SurfaceView;
 
-/** A video surface: its source is recorded and its listeners are told it cannot play (video playback is not available yet). */
+/** A video surface: a MediaPlayer bound to this view's holder, opened when both a URI and a surface exist. */
 public class VideoView extends SurfaceView implements MediaController.MediaPlayerControl {
     private Uri mUri;
+    private MediaPlayer mPlayer;
+    private boolean mSurfaceReady, mPrepared, mTargetPlaying;
+    private int mSeekWhenPrepared;
     private MediaPlayer.OnErrorListener mOnError;
     private MediaPlayer.OnPreparedListener mOnPrepared;
     private MediaPlayer.OnCompletionListener mOnCompletion;
-    public VideoView(Context c) { super(c); }
-    public VideoView(Context c, AttributeSet a) { super(c, a); }
-    public VideoView(Context c, AttributeSet a, int s) { super(c, a, s); }
-    public VideoView(Context c, AttributeSet a, int s, int r) { super(c, a, s, r); }
+    private MediaPlayer.OnInfoListener mOnInfo;
+    public VideoView(Context c) { super(c); init(); }
+    public VideoView(Context c, AttributeSet a) { super(c, a); init(); }
+    public VideoView(Context c, AttributeSet a, int s) { super(c, a, s); init(); }
+    public VideoView(Context c, AttributeSet a, int s, int r) { super(c, a, s, r); init(); }
+    private void init() {
+        getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
+            public void surfaceCreated(android.view.SurfaceHolder h) { mSurfaceReady = true; openVideo(); }
+            public void surfaceChanged(android.view.SurfaceHolder h, int f, int w, int ht) {
+                if (mPlayer != null) mPlayer.setDisplay(h);
+            }
+            public void surfaceDestroyed(android.view.SurfaceHolder h) {
+                mSurfaceReady = false;
+                if (mPlayer != null) mPlayer.setDisplay(null);
+            }
+        });
+    }
     public void setVideoPath(String p) { setVideoURI(Uri.parse(p)); }
     public void setVideoURI(Uri u) { setVideoURI(u, null); }
     public void setVideoURI(Uri u, java.util.Map<String, String> headers) {
         mUri = u;
-        android.util.Log.w("VideoView", "video playback is not available: " + u);
-        post(() -> { if (mOnError != null) mOnError.onError(null, MediaPlayer.MEDIA_ERROR_UNKNOWN, 0); });
+        mSeekWhenPrepared = 0;
+        openVideo();
     }
-    public void setMediaController(MediaController c) {}
+    private void openVideo() {
+        if (mUri == null || !mSurfaceReady) return;
+        releasePlayer();
+        try {
+            mPlayer = new MediaPlayer();
+            mPlayer.setOnPreparedListener(mp -> {
+                mPrepared = true;
+                if (mOnPrepared != null) mOnPrepared.onPrepared(mp);
+                if (mSeekWhenPrepared != 0) { mp.seekTo(mSeekWhenPrepared); mSeekWhenPrepared = 0; }
+                if (mTargetPlaying) mp.start();
+            });
+            mPlayer.setOnCompletionListener(mp -> { mTargetPlaying = false; if (mOnCompletion != null) mOnCompletion.onCompletion(mp); });
+            mPlayer.setOnErrorListener((mp, what, extra) -> mOnError != null && mOnError.onError(mp, what, extra));
+            mPlayer.setOnInfoListener((mp, what, extra) -> mOnInfo != null && mOnInfo.onInfo(mp, what, extra));
+            mPlayer.setDataSource(getContext(), mUri);
+            mPlayer.setDisplay(getHolder());
+            mPlayer.prepareAsync();
+        } catch (Exception e) {
+            android.util.Log.w("VideoView", "open failed: " + e);
+            post(() -> { if (mOnError != null) mOnError.onError(mPlayer, MediaPlayer.MEDIA_ERROR_UNKNOWN, 0); });
+        }
+    }
+    private void releasePlayer() {
+        if (mPlayer != null) { mPlayer.release(); mPlayer = null; }
+        mPrepared = false;
+    }
+    public void setMediaController(MediaController c) { if (c != null) c.setMediaPlayer(this); }
     public void setOnPreparedListener(MediaPlayer.OnPreparedListener l) { mOnPrepared = l; }
     public void setOnCompletionListener(MediaPlayer.OnCompletionListener l) { mOnCompletion = l; }
     public void setOnErrorListener(MediaPlayer.OnErrorListener l) { mOnError = l; }
-    public void setOnInfoListener(MediaPlayer.OnInfoListener l) {}
+    public void setOnInfoListener(MediaPlayer.OnInfoListener l) { mOnInfo = l; }
     public void setAudioFocusRequest(int f) {}
-    public void stopPlayback() {}
-    public void suspend() {} public void resume() {}
-    public void start() {} public void pause() {}
-    public int getDuration() { return -1; } public int getCurrentPosition() { return 0; } public void seekTo(int ms) {}
-    public boolean isPlaying() { return false; } public int getBufferPercentage() { return 0; }
+    public void stopPlayback() { mTargetPlaying = false; releasePlayer(); }
+    public void suspend() { if (mPlayer != null) mPlayer.pause(); } public void resume() { openVideo(); }
+    public void start() { mTargetPlaying = true; if (mPlayer != null && mPrepared) mPlayer.start(); }
+    public void pause() { mTargetPlaying = false; if (mPlayer != null && mPrepared) mPlayer.pause(); }
+    public int getDuration() { return mPlayer != null && mPrepared ? mPlayer.getDuration() : -1; }
+    public int getCurrentPosition() { return mPlayer != null && mPrepared ? mPlayer.getCurrentPosition() : 0; }
+    public void seekTo(int ms) { if (mPlayer != null && mPrepared) mPlayer.seekTo(ms); else mSeekWhenPrepared = ms; }
+    public boolean isPlaying() { return mPlayer != null && mPlayer.isPlaying(); } public int getBufferPercentage() { return 0; }
     public boolean canPause() { return true; } public boolean canSeekBackward() { return true; } public boolean canSeekForward() { return true; }
     public int getAudioSessionId() { return 0; }
     public int resolveAdjustedSize(int desired, int spec) { return getDefaultSize(desired, spec); }

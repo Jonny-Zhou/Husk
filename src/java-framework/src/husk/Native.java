@@ -55,6 +55,7 @@ public final class Native {
     public static native void reportBarColors(int statusBarColor, int navigationBarColor, boolean lightStatusBars, boolean lightNavigationBars, boolean statusBarVisible, boolean navigationBarVisible, boolean statusBarColorSet, boolean navigationBarColorSet);
     public static native void pickDocuments(String mimeTypes, boolean multiple);   // the answer arrives through pollText ("f<path>", "F")
     public static native void setOrientation(int androidOrientation);
+    public static native void setBarsHidden(boolean hidden);
     public static native int[] insets();
     public static native boolean nightMode();                // the phone is in dark mode                     // left, top, right, bottom of the screen the app must keep clear
     public static native String hostLocale();                // the locale Android reports, a BCP 47 tag ("zh-Hans-CN")

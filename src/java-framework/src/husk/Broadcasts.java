@@ -30,6 +30,10 @@ public final class Broadcasts {
         ArrayList<BroadcastReceiver> targets = new ArrayList<>();
         synchronized (sReceivers) { for (Object[] e : sReceivers) if (((IntentFilter) e[1]).hasAction(i.getAction())) targets.add((BroadcastReceiver) e[0]); }
         for (Manifest.Component c : Manifest.receivers) {
+            /* a system broadcast goes to the receivers of each process on a phone; here
+               only the main process exists, and a :push receiver's <clinit> pulling in
+               hook libraries must not run (or fail) in it */
+            if (system && !AppRunner.isMainProcess(c.process)) continue;
             boolean match = i.getComponent() != null && c.name.equals(i.getComponent().getClassName());
             for (Manifest.Filter f : c.filters) if (f.actions.contains(i.getAction())) match = true;
             if (!match) continue;
@@ -38,7 +42,7 @@ public final class Broadcasts {
         Handler h = new Handler(Looper.getMainLooper());
         for (BroadcastReceiver r : targets) h.post(() -> {
             if (!system) { r.onReceive(ctx, i); return; }
-            try { r.onReceive(ctx, i); } catch (RuntimeException e) { android.util.Log.w("Husk", "receiver " + r.getClass().getName() + " threw on " + i.getAction(), e); }
+            try { r.onReceive(ctx, i); } catch (Throwable e) { android.util.Log.w("Husk", "receiver " + r.getClass().getName() + " threw on " + i.getAction(), e); }
         });
     }
 }

@@ -113,6 +113,7 @@ public class SurfaceView extends View {
                 if (mFront != null) mBackCanvas.drawBitmap(mFront, 0, 0, null);
             }
             mLocked = true;
+            mLockDirty = dirty != null;
             int save = mBackCanvas.save();
             if (dirty != null) { mBackCanvas.clipRect(dirty); }
             mSaveHusk = save;
@@ -120,14 +121,18 @@ public class SurfaceView extends View {
         }
     }
     private int mSaveHusk;
+    private boolean mLockDirty;
     private void post(Canvas c) {
         synchronized (mLock) {
             if (!mLocked) throw new IllegalStateException("Surface was not locked");
             mBackCanvas.restoreToCount(mSaveHusk);
-            // swap: the posted buffer becomes the front, the next lock draws on a copy of it
+            // swap: the posted buffer becomes the front. The next lock starts
+            // from a copy of it only when the producer drew with a dirty rect
+            // (a partial update); a full-canvas producer (video) repaints
+            // everything, and copying the whole frame for it was pure cost.
             Bitmap f = mFront;
             mFront = mBack;
-            if (f != null && f.getWidth() == mFront.getWidth() && f.getHeight() == mFront.getHeight()) { mBackCanvas.huskRelease(); mBack = f; mBackCanvas = new Canvas(mBack); mBackCanvas.drawBitmap(mFront, 0, 0, null); }
+            if (f != null && f.getWidth() == mFront.getWidth() && f.getHeight() == mFront.getHeight()) { mBackCanvas.huskRelease(); mBack = f; mBackCanvas = new Canvas(mBack); if (mLockDirty) mBackCanvas.drawBitmap(mFront, 0, 0, null); }
             else { mBack = null; if (mBackCanvas != null) mBackCanvas.huskRelease(); mBackCanvas = null; }
             mHasFrame = true;
             mLocked = false;
@@ -142,7 +147,12 @@ public class SurfaceView extends View {
         synchronized (mLock) {
             if (mHasFrame && mFront != null && !mGL) {
                 if (mFront.getWidth() == getWidth() && mFront.getHeight() == getHeight()) c.drawBitmap(mFront, 0, 0, mBlit);
-                else c.drawBitmap(mFront, null, new Rect(0, 0, getWidth(), getHeight()), mBlit);
+                else {
+                    // a frame of the old size during a rotation: fit it, never stretch it
+                    float sc = Math.min((float) getWidth() / mFront.getWidth(), (float) getHeight() / mFront.getHeight());
+                    int w = Math.round(mFront.getWidth() * sc), h = Math.round(mFront.getHeight() * sc);
+                    c.drawBitmap(mFront, null, new Rect((getWidth() - w) / 2, (getHeight() - h) / 2, (getWidth() + w) / 2, (getHeight() + h) / 2), mBlit);
+                }
                 return;
             }
         }

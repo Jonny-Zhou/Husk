@@ -38,15 +38,35 @@ public final class DecorView extends FrameLayout {
         mMinWidthMinor = copy(a.peekValue(S.Window_windowMinWidthMinor));
         a.recycle();
     }
-    public static WindowInsetsController fallbackInsetsController() {
-        if (sFallback == null) sFallback = new WindowInsetsController() {
-            public void show(int t) {} public void hide(int t) {} public void setSystemBarsAppearance(int a, int m) {} public int getSystemBarsAppearance() { return 0; }
-            public void setSystemBarsBehavior(int b) {} public int getSystemBarsBehavior() { return 0; }
+    /* As Android's PendingInsetsController: a hide/show asked for before the decor
+       attaches is remembered and replayed on attach. The old no-op fallback lost
+       a player's early hide(systemBars) forever, so fullscreen never engaged. */
+    private int mPendingHide, mPendingShow, mPendingAppearance, mPendingBehavior;
+    private WindowInsetsController mPending;
+    private WindowInsetsController pendingInsetsController() {
+        if (mPending == null) mPending = new WindowInsetsController() {
+            public void show(int t) { mPendingShow |= t; mPendingHide &= ~t; }
+            public void hide(int t) { mPendingHide |= t; mPendingShow &= ~t; }
+            public void setSystemBarsAppearance(int a, int m) { mPendingAppearance = (mPendingAppearance & ~m) | (a & m); }
+            public int getSystemBarsAppearance() { return mPendingAppearance; }
+            public void setSystemBarsBehavior(int b) { mPendingBehavior = b; }
+            public int getSystemBarsBehavior() { return mPendingBehavior; }
         };
-        return sFallback;
+        return mPending;
+    }
+    /** Replay what was asked before attach (called by ViewRoot.attach). */
+    public void huskReplayPendingInsets() {
+        if (mPending == null) return;
+        WindowInsetsController c = super.getWindowInsetsController();
+        if (c == null) return;
+        if (mPendingHide != 0) c.hide(mPendingHide);
+        if (mPendingShow != 0) c.show(mPendingShow);
+        c.setSystemBarsAppearance(mPendingAppearance, ~0);
+        c.setSystemBarsBehavior(mPendingBehavior);
+        mPendingHide = 0; mPendingShow = 0;
     }
     /** The window's controller, before the decor is attached too (Android's PendingInsetsController). */
-    @Override public WindowInsetsController getWindowInsetsController() { WindowInsetsController c = super.getWindowInsetsController(); return c != null ? c : fallbackInsetsController(); }
+    @Override public WindowInsetsController getWindowInsetsController() { WindowInsetsController c = super.getWindowInsetsController(); return c != null ? c : pendingInsetsController(); }
     public void setCloseOnTouchOutside(boolean c) { mCloseOnTouchOutside = c; }
     public boolean closeOnTouchOutside() { return mCloseOnTouchOutside; }
     /** The window background; its padding (a Material dialog's InsetDrawable: the card inset from the window's edges) keeps the
@@ -83,8 +103,16 @@ public final class DecorView extends FrameLayout {
         }
         mContent = new FrameLayout(c);
         mContent.setId(android.R.id.content);
-        mStack.addView(mContent, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
-        addView(mStack, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        /* A floating window (dialog) wraps its content: a MATCH_PARENT stack with a
+           weighted content child inflated the dialog to a third of the screen with
+           blank space under the buttons. Full windows keep the weighted fill. */
+        if (mWindow.isFloating()) {
+            mStack.addView(mContent, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            addView(mStack, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        } else {
+            mStack.addView(mContent, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
+            addView(mStack, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        }
         return mContent;
     }
     public void setTitle(CharSequence t) { if (mTitle != null) mTitle.setTitle(t); }

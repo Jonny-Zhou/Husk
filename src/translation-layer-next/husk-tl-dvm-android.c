@@ -38,6 +38,7 @@ static struct {
     tl_javaapp_config cfg;
     char apk[1024], data[512], ext[512], pkg[200], activity[260], application[260], frame_dir[512], angle_egl[600], angle_gles[600];
     pthread_mutex_t q_lock;
+    atomic_bool clean_exit;   /* the app finished its last activity (Back at the root): a clean end, not a crash */
     int32_t q[4096]; int qn;                    /* packed input events: phase, id, x bits, y bits */
     atomic_ulong frames;
     atomic_bool ended, paused, render_requested, force_present, gl_surface_recreated, app_done, gl_done;
@@ -339,7 +340,7 @@ NAT(N_requestRender) { (void)self; (void)a; (void)ret; atomic_store(&A.render_re
 NAT(N_setContentView) { (void)self; (void)ret; A.content = a[0].l; return true; }
 NAT(N_vibrate) { (void)self; (void)a; (void)ret; if (A.cfg.vibrate) A.cfg.vibrate((int)a[0].j); return true; }
 NAT(N_openUrl) { (void)self; (void)ret; const char *u = tl_jni_string(a[0].l); tl_log_line("javaapp: open %s", u ? u : "?"); if (A.cfg.open_url && u) A.cfg.open_url(u); return true; }
-NAT(N_exit) { (void)self; (void)a; (void)ret; tl_log_line("javaapp: the app finished"); atomic_store(&A.ended, true); return true; }
+NAT(N_exit) { (void)self; (void)a; (void)ret; tl_log_line("javaapp: the app finished"); atomic_store(&A.clean_exit, true); atomic_store(&A.ended, true); return true; }
 NAT(N_uptimeNanos) { (void)self; (void)a; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); *ret = J((int64_t)t.tv_sec * 1000000000ll + t.tv_nsec); return true; }
 NAT(N_pollInput)
 {
@@ -492,6 +493,26 @@ void tl_javaapp_set_night_mode(bool night)
     tl_set_surface_config(A.cfg.width > A.cfg.height ? 2 : 1, night ? 1 : 0);
     tl_javaapp_touch(8, 0, 0, 0);
 }
+void tl_javaapp_resize(int w, int h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (A.cfg.width == w && A.cfg.height == h) return;
+    tl_log_line("javaapp: surface resized %dx%d -> %dx%d", A.cfg.width, A.cfg.height, w, h);
+    A.cfg.width = w; A.cfg.height = h;
+    /* the native window follows too: ANativeWindow_getWidth and the composited
+       pbuffers read it, and left at the launch size they stretched every
+       frame after a rotation */
+    { void tl_nwindow_resize(int, int); tl_nwindow_resize(w, h); }
+    tl_set_surface_config(w > h ? 2 : 1, A.cfg.night_mode ? 1 : 0);
+    tl_javaapp_touch(8, 0, 0, 0);   /* wake the main thread: ViewRoot sees the new size next frame */
+}
+void tl_javaapp_set_night_mode(bool night)
+{
+    if (A.cfg.night_mode == night) return;
+    A.cfg.night_mode = night;
+    tl_set_surface_config(A.cfg.width > A.cfg.height ? 2 : 1, night ? 1 : 0);
+    tl_javaapp_touch(8, 0, 0, 0);
+}
 NAT(N_pollText)
 {
     (void)self; (void)a;
@@ -529,7 +550,10 @@ NAT(N_pickDocuments)
     return true;
 }
 NAT(N_setOrientation) { (void)self; (void)ret; if (A.cfg.set_orientation) A.cfg.set_orientation(a[0].i); return true; }
+NAT(N_setBarsHidden) { (void)self; (void)ret; if (A.cfg.set_bars_hidden) A.cfg.set_bars_hidden(a[0].z ? 1 : 0); return true; }
 NAT(N_nightMode) { (void)self; (void)a; jvalue v; v.j = A.cfg.night_mode ? 1 : 0; *ret = v; return true; }
+NAT(N_hostLocale) { (void)self; (void)a; *ret = L(jstr(tl_host_locale())); return true; }
+NAT(N_uiModeType) { (void)self; (void)a; *ret = I(A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1); return true; }
 NAT(N_hostLocale) { (void)self; (void)a; *ret = L(jstr(tl_host_locale())); return true; }
 /* The phone's location for LocationManager: {latitude, longitude, accuracy metres,
    fix time epoch ms} as doubles, or null when the host has no authorized fix. */
@@ -857,8 +881,11 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "reportBarColors", "(IIZZZZZZ)V", N_reportBarColors },
     { "pickDocuments", "(Ljava/lang/String;Z)V", N_pickDocuments },
     { "setOrientation", "(I)V", N_setOrientation },
+    { "setBarsHidden", "(Z)V", N_setBarsHidden },
     { "insets", "()[I", N_insets },
     { "nightMode", "()Z", N_nightMode },
+    { "hostLocale", "()Ljava/lang/String;", N_hostLocale },
+    { "uiModeType", "()I", N_uiModeType },
     { "hostLocale", "()Ljava/lang/String;", N_hostLocale },
     { "hostLocation", "()[D", N_hostLocation },
     { "uiModeType", "()I", N_uiModeType },
@@ -1085,7 +1112,11 @@ NAT(EN_createSurface)
     ret->j = 0;
     if (!e2_wait_ready()) return true;
     EGLSurface (*createPbuffer)(EGLDisplay, EGLConfig, const EGLint *) = tl_egl_resolve("eglCreatePbufferSurface");
-    int w = a[0].i > 0 ? a[0].i : 1, h = a[1].i > 0 ? a[1].i : 1;
+    /* A 0 size means the view has not been sized yet: refuse (the caller
+       retries on surfaceChanged) instead of building a 1x1 surface whose
+       frame then poisons the compositor. */
+    if (a[0].i <= 0 || a[1].i <= 0) { tl_log_line("egl: surface asked at %dx%d before sizing; refused", a[0].i, a[1].i); return true; }
+    int w = a[0].i, h = a[1].i;
     const EGLint attr[] = { 0x3057, w, 0x3056, h, EGL_NONE };
     EGLSurface pb = createPbuffer ? createPbuffer(E2.dpy, E2.cfg, attr) : NULL;
     if (!pb) { tl_log_line("egl: no %dx%d surface for the app", w, h); return true; }
@@ -1236,6 +1267,10 @@ static void app_frame_draw(overlay *o, overlay *up, int vw, int vh)
 }
 /* For EGL: whether this runtime's compositor holds the screen, and an app's own EGL window's frame for it (NULL: no longer shown) */
 bool tl_javaapp_compositing(void) { pthread_mutex_lock(&E2.lk); bool r = E2.ready; pthread_mutex_unlock(&E2.lk); return r; }
+/* A Java session is running (its app thread started): native EGL window
+   surfaces must wait for the compositor instead of racing it. */
+bool tl_javaapp_session_started(void) { return A.app_started; }
+bool tl_javaapp_wait_compositing(void) { return e2_wait_ready(); }
 void tl_javaapp_app_pixels(const void *px, int w, int h)
 {
     pthread_mutex_lock(&E2.lk);
@@ -1605,6 +1640,7 @@ static void *app_main(void *arg)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
     (void)arg;
+bool tl_javaapp_clean_exit(void) { return atomic_load(&A.clean_exit); }
     pthread_setname_np("main");
     {
         long tl_boot_elapsed_ms(void);
@@ -1653,12 +1689,19 @@ static void *app_main(void *arg)
 
 /* An empty file in the native library directory for each library the APKs carry: ClassLoader.findLibrary() and File.exists() checks
  * find it (Unity asks the class loader where libil2cpp is), while loading still takes the library from the APK by its name. */
+/* The hygiene pass below opens and reads every non-empty library file on
+   every start (220 stat/open/read rounds for a big app, all before the
+   app thread exists). A marker records the APK identity the pass last
+   verified; while it matches, existing files are trusted and only
+   missing stand-ins are created. */
+static bool g_stub_hygiene_fresh;
 static void stub_lib(const char *name, uint64_t size, void *dir)
 {
     (void)size;
     char p[1400]; snprintf(p, sizeof(p), "%s/%s", (const char *)dir, name);
     struct stat st;
     if (stat(p, &st) != 0) { int fd = open(p, O_CREAT | O_WRONLY, 0755); if (fd >= 0) close(fd); return; }
+    if (g_stub_hygiene_fresh) return;
     /* Hygiene (1.0.33): a stale 32-bit copy from an earlier
        universal-package install must not sit where findLibrary
        points while the APK carries the arm64 library. Replace it
@@ -1679,6 +1722,7 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
 {
     atomic_store(&A.app_done, false); atomic_store(&A.gl_done, false);
     atomic_store(&A.ended, false);
+    atomic_store(&A.clean_exit, false);
     atomic_store(&A.paused, false);
     atomic_store(&A.frames, 0);
     atomic_store(&A.first_content, false);
@@ -1730,7 +1774,16 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     setenv("EXTERNAL_STORAGE", "/sdcard", 0); setenv("ANDROID_ASSETS", "/system/app", 0); setenv("BOOTCLASSPATH", "", 0);
     if (!tl_ld_add_apk(cfg->apk_path)) return false;
     if (!tl_dvm_add_apk(cfg->apk_path)) return false;
-    { char lib[1100]; snprintf(lib, sizeof(lib), "%s/lib", A.data); mkdir(lib, 0755); snprintf(lib, sizeof(lib), "%s/lib/arm64", A.data); mkdir(lib, 0755); tl_ld_apk_libs(stub_lib, lib); }
+    { char lib[1100]; snprintf(lib, sizeof(lib), "%s/lib", A.data); mkdir(lib, 0755); snprintf(lib, sizeof(lib), "%s/lib/arm64", A.data); mkdir(lib, 0755);
+      char mark[1200]; snprintf(mark, sizeof(mark), "%s/.hygiene", lib);
+      struct stat ast; char want[128] = "";
+      if (stat(A.apk, &ast) == 0) snprintf(want, sizeof(want), "%lld:%lld", (long long)ast.st_size, (long long)ast.st_mtime);
+      char have[128] = ""; FILE *mf = fopen(mark, "r");
+      if (mf) { if (!fgets(have, sizeof(have), mf)) have[0] = 0; fclose(mf); }
+      g_stub_hygiene_fresh = want[0] && !strcmp(have, want);
+      tl_ld_apk_libs(stub_lib, lib);
+      if (!g_stub_hygiene_fresh && want[0]) { mf = fopen(mark, "w"); if (mf) { fputs(want, mf); fclose(mf); } }
+      g_stub_hygiene_fresh = false; }
     { pthread_attr_t rt; pthread_attr_init(&rt); pthread_attr_setstacksize(&rt, 64u << 20); A.gl_thread_started = pthread_create(&A.gl_thread, &rt, gl_main, NULL) == 0; }
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256u << 20);
     A.app_started = pthread_create(&A.app_thread, &at, app_main, NULL) == 0;

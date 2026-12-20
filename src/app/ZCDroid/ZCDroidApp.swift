@@ -468,8 +468,14 @@ final class ZCDroidModel: ObservableObject {
 
     /// Scan-cache helpers (1.0.29). The cache file lives with the core's
     /// other state; entries are pruned to the newest handful.
+    /// The key carries a scan-logic version, NOT the core version: keying on
+    /// the core version invalidated every entry on each core update, so the
+    /// first open of every app after an update paid a full deep scan (the
+    /// 1.0.34 "everything opens slower" report). Bump scanLogicVersion only
+    /// when husk-tl-scan.c's analysis itself changes.
+    nonisolated static let scanLogicVersion = "scan1"
     nonisolated static func scanCacheKey(_ apkPaths: [String]) -> String {
-        var parts = [ZCDroidCompat.coreVersion]
+        var parts = [scanLogicVersion]
         for path in apkPaths {
             let attrs = try? FileManager.default.attributesOfItem(atPath: path)
             let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
@@ -483,32 +489,49 @@ final class ZCDroidModel: ObservableObject {
         documents.appendingPathComponent("ZCModules/ZCDroid/scan-cache.json")
     }
 
-    nonisolated static func scanCacheRead(_ key: String) -> String? {
+    /// One cache entry: the scan JSON plus its last-use time, so eviction
+    /// drops the least recently used instead of an arbitrary entry (a
+    /// 25-app test round used to evict its own working set at the old cap).
+    private struct ScanCacheEntry: Codable { var j: String; var t: Double }
+    nonisolated private static func scanCacheLoad() -> [String: ScanCacheEntry] {
         guard let data = try? Data(contentsOf: scanCacheURL),
-              let dict = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
-        return dict[key]
+              let dict = try? JSONDecoder().decode([String: ScanCacheEntry].self, from: data) else { return [:] }
+        return dict
     }
-
-    nonisolated static func scanCacheWrite(_ key: String, _ json: String) {
-        var dict: [String: String] = [:]
-        if let data = try? Data(contentsOf: scanCacheURL),
-           let existing = try? JSONDecoder().decode([String: String].self, from: data) { dict = existing }
-        dict[key] = json
-        if dict.count > 16 {
-            for k in dict.keys where k != key { dict.removeValue(forKey: k); if dict.count <= 16 { break } }
-        }
+    nonisolated private static func scanCacheSave(_ dict: [String: ScanCacheEntry]) {
         if let data = try? JSONEncoder().encode(dict) {
             try? FileManager.default.createDirectory(at: scanCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: scanCacheURL, options: .atomic)
         }
     }
 
+    nonisolated static func scanCacheRead(_ key: String) -> String? {
+        var dict = scanCacheLoad()
+        guard var entry = dict[key] else { return nil }
+        entry.t = Date().timeIntervalSince1970
+        dict[key] = entry
+        scanCacheSave(dict)
+        return entry.j
+    }
+
+    nonisolated static func scanCacheWrite(_ key: String, _ json: String) {
+        var dict = scanCacheLoad()
+        dict[key] = ScanCacheEntry(j: json, t: Date().timeIntervalSince1970)
+        if dict.count > 128 {
+            for k in dict.sorted(by: { $0.value.t < $1.value.t }).map({ $0.key }) where k != key {
+                dict.removeValue(forKey: k)
+                if dict.count <= 128 { break }
+            }
+        }
+        scanCacheSave(dict)
+    }
+
     /// Drop scan-cache entries for an uninstalled package (1.0.29).
     static func pruneScanCache(package: String) {
-        guard let data = try? Data(contentsOf: scanCacheURL),
-              var dict = try? JSONDecoder().decode([String: String].self, from: data) else { return }
+        var dict = scanCacheLoad()
+        guard !dict.isEmpty else { return }
         dict = dict.filter { !$0.key.contains("/\(package)/") }
-        if let out = try? JSONEncoder().encode(dict) { try? out.write(to: scanCacheURL, options: .atomic) }
+        scanCacheSave(dict)
     }
 
     /// The package a running app asked to switch to (1.0.29), from the
@@ -949,7 +972,7 @@ struct ZCDroidRunView: View {
             Color.black.ignoresSafeArea()
             TLUnityScreen(apk: spec.apkPaths[0], extraApks: Array(spec.apkPaths.dropFirst()),
                           dataDir: spec.dataDir, engine: spec.engine, portrait: spec.portrait,
-                          scale: 2, windowed: true, edgeBack: spec.edgeBack,
+                          scale: UIScreen.main.scale, windowed: true, edgeBack: spec.edgeBack,
                           locale: spec.locale, appearance: spec.appearance)
                 .ignoresSafeArea()
             if unity.presentFailed {
@@ -979,6 +1002,15 @@ struct ZCDroidRunView: View {
             } else if unity.state == Int32(HUSK_UNITY_FAILED) {
                 failureOverlay(title: "应用启动失败",
                                text: "引擎未能启动。常见原因：JIT 未就绪（ZC 设置里安卓核心的 JIT 未开）、应用用了核心还不支持的功能。详情见下方日志。")
+            } else if unity.state == Int32(HUSK_UNITY_ENDED), husk_java_clean_exit() != 0 {
+                // The app finished its last activity (Back at the root): a
+                // clean end, not a failure. Leave quietly so the host
+                // closes the window back to the desktop.
+                Color.black.ignoresSafeArea()
+                    .onAppear {
+                        HuskLog.log("zcdroid", "clean exit: the app finished")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { HuskLog.markCleanExit("app-finished"); Darwin._exit(0) }
+                    }
             } else if unity.state == Int32(HUSK_UNITY_ENDED) {
                 if let target = ZCDroidModel.pendingSwitchPackage() {
                     // The app asked to launch another installed APK

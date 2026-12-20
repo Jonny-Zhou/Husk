@@ -355,21 +355,20 @@ public final class MediaCodec {
                 c.translate(cw / 2f, ch / 2f);
                 c.rotate(mRotation);
                 int dw = mRotation == 180 ? cw : ch, dh = mRotation == 180 ? ch : cw;
-                Rect dst = new Rect(-dw / 2, -dh / 2, dw / 2, dh / 2);
-                if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
-                    float sc = Math.max((float) dw / mOutW, (float) dh / mOutH);
-                    int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
-                    dst.set(-w / 2, -h / 2, w / 2, h / 2);
-                }
+                /* FIT keeps the picture's shape (black bars); CROPPING fills and crops */
+                float sc = mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                        ? Math.max((float) dw / mOutW, (float) dh / mOutH)
+                        : Math.min((float) dw / mOutW, (float) dh / mOutH);
+                int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
+                Rect dst = new Rect(-w / 2, -h / 2, w / 2, h / 2);
                 c.drawBitmap(mFrame, null, dst, mPaint);
                 c.restore();
             } else {
-                Rect dst = new Rect(0, 0, cw, ch);
-                if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
-                    float sc = Math.max((float) cw / mOutW, (float) ch / mOutH);
-                    int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
-                    dst.set((cw - w) / 2, (ch - h) / 2, (cw + w) / 2, (ch + h) / 2);
-                }
+                float sc = mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+                        ? Math.max((float) cw / mOutW, (float) ch / mOutH)
+                        : Math.min((float) cw / mOutW, (float) ch / mOutH);
+                int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
+                Rect dst = new Rect((cw - w) / 2, (ch - h) / 2, (cw + w) / 2, (ch + h) / 2);
                 c.drawBitmap(mFrame, null, dst, mPaint);
             }
         } finally { s.unlockCanvasAndPost(c); }

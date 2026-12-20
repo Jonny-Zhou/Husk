@@ -65,6 +65,7 @@ bool tl_ld_extract_lib(const char *name, const char *dest);
  * logging an error, because the system is not a library this linker owns.
  */
 tl_lib *tl_ld_load(const char *name);
+tl_lib *tl_ld_load_bytes(const char *name, const uint8_t *bytes, size_t len);
 /* Load a 32-bit ARM library by name (32-bit sources only: the app's
    folders' ELF32 files, then armeabi-v7a/armeabi APK entries) and
    run its constructors. For a32 DT_NEEDED resolution and dlopen

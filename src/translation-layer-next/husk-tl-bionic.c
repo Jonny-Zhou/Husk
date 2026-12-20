@@ -761,11 +761,32 @@ static void *bionic_dlsym(void *handle, const char *name);
  * puts every library (its code is rewritten), so it cannot, and the call fails as bionic's does when a library does not fit: Chromium
  * then loads with the system linker. A _HINT only (0x2) lets the library go anywhere.
  */
+/* android_dlextinfo (android/dlext.h): flags, reserved_addr, reserved_size,
+   relro_fd, library_fd, library_fd_offset, library_namespace */
+typedef struct { uint64_t flags; void *reserved_addr; size_t reserved_size; int relro_fd; int library_fd; int64_t library_fd_offset; void *library_namespace; } dlextinfo;
 static void *bionic_dlopen_ext(const char *path, int flags, const void *info)
 {
-    const uint64_t *dlext_flags = info;
-    if (dlext_flags && (*dlext_flags & 1)) {
+    const dlextinfo *di = info;
+    if (di && (di->flags & 1)) {
         dl_fail("dlopen failed: \"%s\" cannot be loaded at a reserved address here", path ? path : "(null)");
+        return NULL;
+    }
+    /* ANDROID_DLEXT_USE_LIBRARY_FD (0x10): the library's bytes come from the fd
+       (bundle loaders do this; the path may be null). Namespaces (0x200) are
+       ignored: one app namespace here, as the plain dlopen path already loads. */
+    if (di && (di->flags & 0x10) && di->library_fd >= 0) {
+        struct stat st;
+        if (fstat(di->library_fd, &st) == 0 && st.st_size > (off_t)di->library_fd_offset) {
+            size_t len = (size_t)(st.st_size - di->library_fd_offset);
+            uint8_t *bytes = malloc(len);
+            if (bytes) {
+                ssize_t got = pread(di->library_fd, bytes, len, (off_t)di->library_fd_offset);
+                tl_lib *L = got == (ssize_t)len ? tl_ld_load_bytes(path, bytes, len) : NULL;
+                free(bytes);
+                if (L) { tl_ld_init(L); return L; }
+            }
+        }
+        dl_fail("dlopen failed: library from fd %d could not be loaded", di->library_fd);
         return NULL;
     }
     return bionic_dlopen(path, flags);

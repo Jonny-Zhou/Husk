@@ -306,7 +306,8 @@ static void aconfig_fill(tl_aconfig *c)
     }
     c->orientation = tl_surface_orientation();
     c->ui_mode_night = tl_surface_night();
-    c->density = 480; c->screen_long = 2; c->screen_size = 2;
+    { float tl_surface_density(void); c->density = (int)(tl_surface_density() * 160.0f + 0.5f); }
+    c->screen_long = 2; c->screen_size = 2;
     /* A leanback app hears TELEVISION here too (1.0.20), matching Configuration.uiMode. */
     { const char *apk = tl_ld_main_apk(); c->ui_mode_type = (apk && tl_manifest_is_tv(apk)) ? 4 : 1; }
 }
@@ -917,15 +918,590 @@ static int b_ASensor_getType(void *s) { (void)s; return 0; }
 static float b_ASensor_getResolution(void *s) { (void)s; return 0.f; }
 static int b_ASensor_getMinDelay(void *s) { (void)s; return 0; }
 
-/* ------------------------------------------------------------ media (none) */
+/* ------------------------------------------------------------ media (AMediaCodec over VideoToolbox/AudioToolbox) */
 
 #define MEDIA_ERR (-10000)
 static void *b_media_null(void) { tl_note_once("libmediandk: media decoding is not provided (returning NULL)"); return NULL; }
 static int b_media_err(void) { return MEDIA_ERR; }
 static int b_media_zero(void) { return 0; }
-/* a media format to fill in (players and encoders build one before configuring a codec, which then fails as no codec is here) */
-static void *b_AMediaFormat_new(void) { return calloc(1, 64); }
 static void b_media_noop(void) {}
+
+#include <Accelerate/Accelerate.h>
+#include <AudioToolbox/AudioToolbox.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+
+/* AMediaFormat: a small key/value store (ints, doubles, strings, buffers) */
+typedef struct mfmt_entry { char *key; int64_t i; double f; char *s; uint8_t *buf; size_t buf_len; int kind; struct mfmt_entry *next; } mfmt_entry;
+typedef struct { mfmt_entry *head; } mfmt;
+static mfmt_entry *mfmt_find(mfmt *m, const char *key, bool make)
+{
+    for (mfmt_entry *e = m->head; e; e = e->next) if (!strcmp(e->key, key)) return e;
+    if (!make) return NULL;
+    mfmt_entry *e = calloc(1, sizeof(*e)); e->key = strdup(key); e->next = m->head; m->head = e; return e;
+}
+static void *b_AMediaFormat_new(void) { return calloc(1, sizeof(mfmt)); }
+static int b_AMediaFormat_delete(mfmt *m)
+{
+    if (!m) return MEDIA_ERR;
+    for (mfmt_entry *e = m->head; e;) { mfmt_entry *n = e->next; free(e->key); free(e->s); free(e->buf); free(e); e = n; }
+    free(m); return 0;
+}
+static void b_AMediaFormat_setInt32(mfmt *m, const char *k, int32_t v) { if (m) { mfmt_entry *e = mfmt_find(m, k, true); e->kind = 1; e->i = v; } }
+static void b_AMediaFormat_setInt64(mfmt *m, const char *k, int64_t v) { if (m) { mfmt_entry *e = mfmt_find(m, k, true); e->kind = 1; e->i = v; } }
+static void b_AMediaFormat_setFloat(mfmt *m, const char *k, float v) { if (m) { mfmt_entry *e = mfmt_find(m, k, true); e->kind = 2; e->f = v; } }
+static void b_AMediaFormat_setDouble(mfmt *m, const char *k, double v) { if (m) { mfmt_entry *e = mfmt_find(m, k, true); e->kind = 2; e->f = v; } }
+static void b_AMediaFormat_setString(mfmt *m, const char *k, const char *v) { if (m) { mfmt_entry *e = mfmt_find(m, k, true); e->kind = 3; free(e->s); e->s = v ? strdup(v) : NULL; } }
+static void b_AMediaFormat_setBuffer(mfmt *m, const char *k, const void *data, size_t size)
+{
+    if (!m) return;
+    mfmt_entry *e = mfmt_find(m, k, true); e->kind = 4; free(e->buf);
+    e->buf = malloc(size ? size : 1); if (data) memcpy(e->buf, data, size); e->buf_len = size;
+}
+static bool b_AMediaFormat_getInt32(mfmt *m, const char *k, int32_t *out) { mfmt_entry *e = m ? mfmt_find(m, k, false) : NULL; if (!e || e->kind != 1) return false; *out = (int32_t)e->i; return true; }
+static bool b_AMediaFormat_getInt64(mfmt *m, const char *k, int64_t *out) { mfmt_entry *e = m ? mfmt_find(m, k, false) : NULL; if (!e || e->kind != 1) return false; *out = e->i; return true; }
+static bool b_AMediaFormat_getFloat(mfmt *m, const char *k, float *out) { mfmt_entry *e = m ? mfmt_find(m, k, false) : NULL; if (!e || e->kind != 2) return false; *out = (float)e->f; return true; }
+static bool b_AMediaFormat_getString(mfmt *m, const char *k, const char **out) { mfmt_entry *e = m ? mfmt_find(m, k, false) : NULL; if (!e || e->kind != 3) return false; *out = e->s; return true; }
+static bool b_AMediaFormat_getBuffer(mfmt *m, const char *k, void **data, size_t *size) { mfmt_entry *e = m ? mfmt_find(m, k, false) : NULL; if (!e || e->kind != 4) return false; *data = e->buf; *size = e->buf_len; return true; }
+static const char *b_AMediaFormat_toString(mfmt *m)
+{
+    char buf[1024]; int n = snprintf(buf, sizeof(buf), "{");
+    for (mfmt_entry *e = m ? m->head : NULL; e && n < (int)sizeof(buf) - 64; e = e->next)
+        n += snprintf(buf + n, sizeof(buf) - n, "%s=%s, ", e->key, e->kind == 3 && e->s ? e->s : "...");
+    snprintf(buf + n, sizeof(buf) - n, "}");
+    return strdup(buf);
+}
+
+/* AMediaCodec: H.264/HEVC through VideoToolbox, AAC/MP3/AC3/EAC3 through AudioToolbox.
+   Decoded video renders to the configured ANativeWindow (letterboxed); without a window
+   frames come out as I420 byte buffers. */
+enum { MK_AVC = 1, MK_HEVC, MK_AAC, MK_MP3, MK_AC3, MK_EAC3 };
+typedef struct mframe { CVPixelBufferRef pb; uint8_t *pcm; int pcm_len; int64_t pts; int flags; struct mframe *next; } mframe;
+typedef struct {
+    int kind; bool started, fmt_sent, eos_in, eos_out;
+    pthread_mutex_t lock; pthread_cond_t cv;
+    void *window;
+    int width, height, rate, channels;
+    /* video */
+    struct { uint8_t *d; size_t n; } vps, sps, pps; bool params_changed;
+    CMVideoFormatDescriptionRef fmt; VTDecompressionSessionRef vt;
+    mframe *sorted; int nsorted;
+    /* audio */
+    AudioConverterRef conv; AudioStreamBasicDescription ain, aout;
+    const uint8_t *packet; UInt32 packet_len; AudioStreamPacketDescription desc;
+    /* buffers */
+    uint8_t *inbuf[4]; bool inused[4]; size_t incap;
+    mframe *outq[8]; int outn;
+    long failed;
+} mcodec;
+
+static int mkind_of(const char *mime)
+{
+    if (!mime) return 0;
+    if (!strcasecmp(mime, "video/avc")) return MK_AVC;
+    if (!strcasecmp(mime, "video/hevc")) return MK_HEVC;
+    if (!strcasecmp(mime, "audio/mp4a-latm")) return MK_AAC;
+    if (!strcasecmp(mime, "audio/mpeg")) return MK_MP3;
+    if (!strcasecmp(mime, "audio/ac3")) return MK_AC3;
+    if (!strcasecmp(mime, "audio/eac3")) return MK_EAC3;
+    return 0;
+}
+static void *b_AMediaCodec_createDecoderByType(const char *mime)
+{
+    int k = mkind_of(mime);
+    if (!k) { tl_note_once("AMediaCodec: no decoder for this mime"); return NULL; }
+    mcodec *c = calloc(1, sizeof(*c));
+    c->kind = k; c->rate = 44100; c->channels = 2;
+    pthread_mutex_init(&c->lock, NULL); pthread_cond_init(&c->cv, NULL);
+    c->incap = (k == MK_AVC || k == MK_HEVC) ? (1 << 20) : (1 << 16);
+    for (int i = 0; i < 4; i++) c->inbuf[i] = malloc(c->incap);
+    tl_log_line("amediacodec: decoder for %s", mime);
+    return c;
+}
+static void *b_AMediaCodec_createCodecByName(const char *name)
+{
+    if (!name) return NULL;
+    if (strcasestr(name, "avc") || strcasestr(name, "h264")) return b_AMediaCodec_createDecoderByType("video/avc");
+    if (strcasestr(name, "hevc") || strcasestr(name, "h265")) return b_AMediaCodec_createDecoderByType("video/hevc");
+    if (strcasestr(name, "aac")) return b_AMediaCodec_createDecoderByType("audio/mp4a-latm");
+    if (strcasestr(name, "mp3") || strcasestr(name, "mpeg")) return b_AMediaCodec_createDecoderByType("audio/mpeg");
+    if (strcasestr(name, "ac3")) return b_AMediaCodec_createDecoderByType("audio/ac3");
+    return NULL;
+}
+static void mblob_set(void *blobv, const uint8_t *d, size_t n, bool *changed)
+{
+    struct { uint8_t *d; size_t n; } *b = blobv;
+    if (b->n == n && b->d && !memcmp(b->d, d, n)) return;
+    free(b->d); b->d = malloc(n); memcpy(b->d, d, n); b->n = n; *changed = true;
+}
+static bool msession_make(mcodec *c)
+{
+    if (c->fmt) { CFRelease(c->fmt); c->fmt = NULL; }
+    OSStatus st;
+    if (c->kind == MK_AVC) {
+        if (!c->sps.n || !c->pps.n) return false;
+        const uint8_t *ps[2] = { c->sps.d, c->pps.d }; size_t sz[2] = { c->sps.n, c->pps.n };
+        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, ps, sz, 4, &c->fmt);
+    } else {
+        if (!c->vps.n || !c->sps.n || !c->pps.n) return false;
+        const uint8_t *ps[3] = { c->vps.d, c->sps.d, c->pps.d }; size_t sz[3] = { c->vps.n, c->sps.n, c->pps.n };
+        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, ps, sz, 4, NULL, &c->fmt);
+    }
+    if (st != noErr) { c->fmt = NULL; return false; }
+    CGSize dims = CMVideoFormatDescriptionGetPresentationDimensions(c->fmt, true, false);
+    c->width = (int)dims.width; c->height = (int)dims.height;
+    if (c->vt && VTDecompressionSessionCanAcceptFormatDescription(c->vt, c->fmt)) return true;
+    if (c->vt) { VTDecompressionSessionInvalidate(c->vt); CFRelease(c->vt); c->vt = NULL; }
+    int pf = kCVPixelFormatType_32BGRA;
+    CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &pf);
+    const void *k[] = { kCVPixelBufferPixelFormatTypeKey }, *v[] = { num };
+    CFDictionaryRef dest = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    extern void mamc_vt_out(void *, void *, OSStatus, VTDecodeInfoFlags, CVImageBufferRef, CMTime, CMTime);
+    VTDecompressionOutputCallbackRecord cb = { mamc_vt_out, c };
+    st = VTDecompressionSessionCreate(NULL, c->fmt, NULL, dest, &cb, &c->vt);
+    CFRelease(dest); CFRelease(num);
+    if (st != noErr) { c->vt = NULL; return false; }
+    tl_log_line("amediacodec: %s decoder for %dx%d", c->kind == MK_AVC ? "H.264" : "HEVC", c->width, c->height);
+    return true;
+}
+static void mout_push(mcodec *c, mframe *f)
+{
+    pthread_mutex_lock(&c->lock);
+    if (c->outn < 8) c->outq[c->outn++] = f;
+    else { if (f->pb) CFRelease(f->pb); free(f->pcm); free(f); }
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->lock);
+}
+void mamc_vt_out(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img, CMTime pts, CMTime dur)
+{
+    (void)src; (void)fl; (void)dur;
+    mcodec *c = ref;
+    if (st != noErr || !img) { c->failed++; if (c->failed < 4) tl_log_line("amediacodec: frame not decoded (%d)", (int)st); return; }
+    mframe *f = calloc(1, sizeof(*f));
+    f->pb = CVPixelBufferRetain(img);
+    f->pts = CMTIME_IS_VALID(pts) ? CMTimeConvertScale(pts, 1000000, kCMTimeRoundingMethod_Default).value : 0;
+    pthread_mutex_lock(&c->lock);
+    mframe **p = &c->sorted;
+    while (*p && (*p)->pts <= f->pts) p = &(*p)->next;
+    f->next = *p; *p = f; c->nsorted++;
+    while (c->nsorted > 2) {
+        mframe *o = c->sorted; c->sorted = o->next; c->nsorted--;
+        if (c->outn < 8) c->outq[c->outn++] = o; else { CFRelease(o->pb); free(o); }
+    }
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->lock);
+}
+static void mvideo_drain(mcodec *c)
+{
+    if (c->vt) { VTDecompressionSessionFinishDelayedFrames(c->vt); VTDecompressionSessionWaitForAsynchronousFrames(c->vt); }
+    pthread_mutex_lock(&c->lock);
+    while (c->sorted) { mframe *o = c->sorted; c->sorted = o->next; c->nsorted--; if (c->outn < 8) c->outq[c->outn++] = o; else { CFRelease(o->pb); free(o); } }
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->lock);
+}
+typedef struct { mcodec *c; uint8_t *out; size_t len, cap; } mnal_walk;
+static void mtake_nal(void *arg, const uint8_t *nal, size_t n)
+{
+    mnal_walk *w = arg; mcodec *c = w->c;
+    if (!n) return;
+    int t = c->kind == MK_AVC ? (nal[0] & 0x1f) : ((nal[0] >> 1) & 0x3f);
+    if (c->kind == MK_AVC) {
+        if (t == 7) { mblob_set(&c->sps, nal, n, &c->params_changed); return; }
+        if (t == 8) { mblob_set(&c->pps, nal, n, &c->params_changed); return; }
+        if (t == 9) return;
+    } else {
+        if (t == 32) { mblob_set(&c->vps, nal, n, &c->params_changed); return; }
+        if (t == 33) { mblob_set(&c->sps, nal, n, &c->params_changed); return; }
+        if (t == 34) { mblob_set(&c->pps, nal, n, &c->params_changed); return; }
+        if (t == 35) return;
+    }
+    if (w->len + n + 4 > w->cap) { w->cap = (w->len + n + 4) * 2; w->out = realloc(w->out, w->cap); }
+    w->out[w->len++] = (uint8_t)(n >> 24); w->out[w->len++] = (uint8_t)(n >> 16); w->out[w->len++] = (uint8_t)(n >> 8); w->out[w->len++] = (uint8_t)n;
+    memcpy(w->out + w->len, nal, n); w->len += n;
+}
+static bool meach_config(mcodec *c, const uint8_t *d, size_t n, mnal_walk *w)
+{
+    if (n < 7 || d[0] != 1) return false;
+    if (c->kind == MK_AVC) {
+        if ((d[4] & 0xfc) != 0xfc) return false;
+        size_t i = 5; int nsps = d[i++] & 0x1f;
+        for (int k = 0; k < nsps; k++) { if (i + 2 > n) return true; size_t len = (size_t)d[i] << 8 | d[i + 1]; i += 2; if (i + len > n) return true; mtake_nal(w, d + i, len); i += len; }
+        if (i >= n) return true;
+        int npps = d[i++];
+        for (int k = 0; k < npps; k++) { if (i + 2 > n) return true; size_t len = (size_t)d[i] << 8 | d[i + 1]; i += 2; if (i + len > n) return true; mtake_nal(w, d + i, len); i += len; }
+        return true;
+    }
+    if (n < 23) return false;
+    size_t i = 22; int narrays = d[i++];
+    for (int k = 0; k < narrays; k++) {
+        if (i + 3 > n) return true;
+        i++; int count = (int)d[i] << 8 | d[i + 1]; i += 2;
+        for (int j = 0; j < count; j++) { if (i + 2 > n) return true; size_t len = (size_t)d[i] << 8 | d[i + 1]; i += 2; if (i + len > n) return true; mtake_nal(w, d + i, len); i += len; }
+    }
+    return true;
+}
+static void meach_nal(mcodec *c, const uint8_t *d, size_t n, mnal_walk *w)
+{
+    if (meach_config(c, d, n, w)) return;
+    bool annexb = n >= 3 && d[0] == 0 && d[1] == 0 && (d[2] == 1 || (n >= 4 && d[2] == 0 && d[3] == 1));
+    if (!annexb) {
+        size_t i = 0;
+        while (i + 4 <= n) {
+            uint32_t len = (uint32_t)d[i] << 24 | (uint32_t)d[i + 1] << 16 | (uint32_t)d[i + 2] << 8 | d[i + 3];
+            i += 4;
+            if (!len || len > n - i) break;
+            mtake_nal(w, d + i, len); i += len;
+        }
+        return;
+    }
+    size_t i = 0, start = (size_t)-1;
+    while (i + 3 <= n) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+            if (start != (size_t)-1) { size_t end = i; while (end > start && d[end - 1] == 0) end--; if (end > start) mtake_nal(w, d + start, end - start); }
+            i += 3; start = i;
+        } else i++;
+    }
+    if (start != (size_t)-1 && start < n) mtake_nal(w, d + start, n - start);
+}
+static void mvideo_decode(mcodec *c, const uint8_t *d, size_t n, int64_t pts)
+{
+    mnal_walk w = { c, NULL, 0, 0 };
+    meach_nal(c, d, n, &w);
+    if (c->params_changed) { c->params_changed = false; if (c->vt) mvideo_drain(c); msession_make(c); }
+    if (w.len && c->vt) {
+        CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL;
+        OSStatus st = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, w.len, NULL, NULL, 0, w.len, kCMBlockBufferAssureMemoryNowFlag, &bb);
+        if (st == noErr) st = CMBlockBufferReplaceDataBytes(w.out, bb, 0, w.len);
+        CMSampleTimingInfo tm = { kCMTimeInvalid, CMTimeMake(pts, 1000000), kCMTimeInvalid };
+        size_t ss = w.len;
+        if (st == noErr) st = CMSampleBufferCreateReady(NULL, bb, c->fmt, 1, 1, &tm, 1, &ss, &sb);
+        if (st == noErr) {
+            VTDecodeInfoFlags info = 0;
+            st = VTDecompressionSessionDecodeFrame(c->vt, sb, 0, NULL, &info);
+            if (st != noErr) { c->failed++; if (c->failed < 4) tl_log_line("amediacodec: decode refused (%d)", (int)st); }
+        }
+        if (sb) CFRelease(sb);
+        if (bb) CFRelease(bb);
+    } else if (w.len) {
+        c->failed++;
+        if (c->failed < 4) tl_log_line("amediacodec: frame dropped, no decoder session");
+    }
+    free(w.out);
+}
+static size_t mesds_from_asc(const uint8_t *asc, size_t n, uint8_t *out)
+{
+    size_t i = 0;
+    out[i++] = 0x03; out[i++] = (uint8_t)(23 + n); out[i++] = 0; out[i++] = 0; out[i++] = 0;
+    out[i++] = 0x04; out[i++] = (uint8_t)(15 + n); out[i++] = 0x40; out[i++] = 0x15;
+    out[i++] = 0; out[i++] = 0; out[i++] = 0;
+    for (int k = 0; k < 8; k++) out[i++] = 0;
+    out[i++] = 0x05; out[i++] = (uint8_t)n; memcpy(out + i, asc, n); i += n;
+    out[i++] = 0x06; out[i++] = 1; out[i++] = 2;
+    return i;
+}
+static bool maudio_open(mcodec *c, const uint8_t *asc, size_t asc_n)
+{
+    memset(&c->ain, 0, sizeof(c->ain));
+    uint8_t esds[64]; size_t esds_n = 0;
+    if (c->kind == MK_AAC) {
+        if (asc && asc_n) {
+            esds_n = mesds_from_asc(asc, asc_n, esds);
+            UInt32 sz = sizeof(c->ain);
+            if (AudioFormatGetProperty(kAudioFormatProperty_ASBDFromESDS, (UInt32)esds_n, esds, &sz, &c->ain) != noErr) memset(&c->ain, 0, sizeof(c->ain));
+        }
+        if (!c->ain.mFormatID) { c->ain.mFormatID = kAudioFormatMPEG4AAC; c->ain.mSampleRate = c->rate; c->ain.mChannelsPerFrame = (UInt32)c->channels; c->ain.mFramesPerPacket = 1024; }
+    } else if (c->kind == MK_AC3 || c->kind == MK_EAC3) {
+        c->ain.mFormatID = c->kind == MK_AC3 ? kAudioFormatAC3 : kAudioFormatEnhancedAC3;
+        c->ain.mSampleRate = c->rate > 0 ? c->rate : 48000; c->ain.mChannelsPerFrame = (UInt32)c->channels; c->ain.mFramesPerPacket = 1536;
+    } else {
+        c->ain.mFormatID = kAudioFormatMPEGLayer3; c->ain.mSampleRate = c->rate; c->ain.mChannelsPerFrame = (UInt32)c->channels; c->ain.mFramesPerPacket = 1152;
+    }
+    c->rate = (int)c->ain.mSampleRate; c->channels = (int)c->ain.mChannelsPerFrame;
+    c->aout = (AudioStreamBasicDescription){ .mSampleRate = c->ain.mSampleRate, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked, .mBytesPerPacket = 2 * c->ain.mChannelsPerFrame,
+        .mFramesPerPacket = 1, .mBytesPerFrame = 2 * c->ain.mChannelsPerFrame, .mChannelsPerFrame = c->ain.mChannelsPerFrame, .mBitsPerChannel = 16 };
+    if (c->conv) { AudioConverterDispose(c->conv); c->conv = NULL; }
+    OSStatus st = AudioConverterNew(&c->ain, &c->aout, &c->conv);
+    if (st != noErr) { c->conv = NULL; return false; }
+    if (esds_n) AudioConverterSetProperty(c->conv, kAudioConverterDecompressionMagicCookie, (UInt32)esds_n, esds);
+    return true;
+}
+static OSStatus maudio_feed(AudioConverterRef conv, UInt32 *npk, AudioBufferList *bl, AudioStreamPacketDescription **desc, void *arg)
+{
+    (void)conv;
+    mcodec *c = arg;
+    if (!c->packet) { *npk = 0; return 1; }
+    bl->mNumberBuffers = 1;
+    bl->mBuffers[0].mData = (void *)c->packet; bl->mBuffers[0].mDataByteSize = c->packet_len; bl->mBuffers[0].mNumberChannels = c->ain.mChannelsPerFrame;
+    c->desc = (AudioStreamPacketDescription){ 0, 0, c->packet_len };
+    if (desc) *desc = &c->desc;
+    *npk = 1; c->packet = NULL;
+    return noErr;
+}
+static void maudio_decode(mcodec *c, const uint8_t *d, size_t n, int64_t pts)
+{
+    if (!c->conv && !maudio_open(c, NULL, 0)) return;
+    if (!n) return;
+    c->packet = d; c->packet_len = (UInt32)n;
+    UInt32 frames = 4096, bytes = frames * c->aout.mBytesPerFrame;
+    uint8_t *buf = malloc(bytes);
+    AudioBufferList bl = { 1, { { c->aout.mChannelsPerFrame, bytes, buf } } };
+    OSStatus st = AudioConverterFillComplexBuffer(c->conv, maudio_feed, c, &frames, &bl, NULL);
+    c->packet = NULL;
+    if ((st != noErr && st != 1) || !frames) { free(buf); return; }
+    mframe *f = calloc(1, sizeof(*f));
+    f->pcm = buf; f->pcm_len = (int)(frames * c->aout.mBytesPerFrame); f->pts = pts;
+    mout_push(c, f);
+}
+static int b_AMediaCodec_configure(mcodec *c, mfmt *fmt, void *window, void *crypto, uint32_t flags)
+{
+    (void)crypto;
+    if (!c) return MEDIA_ERR;
+    if (flags & 1) return MEDIA_ERR;   /* CONFIGURE_FLAG_ENCODE: no encoders */
+    c->window = window;
+    int32_t v;
+    if (fmt) {
+        if (b_AMediaFormat_getInt32(fmt, "width", &v)) c->width = v;
+        if (b_AMediaFormat_getInt32(fmt, "height", &v)) c->height = v;
+        if (b_AMediaFormat_getInt32(fmt, "sample-rate", &v)) c->rate = v;
+        if (b_AMediaFormat_getInt32(fmt, "channel-count", &v)) c->channels = v;
+    }
+    if (c->kind == MK_AVC || c->kind == MK_HEVC) {
+        bool haveCsd = false;
+        for (int i = 0; i < 3; i++) {
+            char key[8]; snprintf(key, sizeof(key), "csd-%d", i);
+            void *data; size_t size;
+            if (fmt && b_AMediaFormat_getBuffer(fmt, key, &data, &size)) {
+                haveCsd = true;
+                mnal_walk w = { c, NULL, 0, 0 };
+                meach_nal(c, data, size, &w);
+                free(w.out);
+            }
+        }
+        if (c->params_changed) { c->params_changed = false; msession_make(c); }
+        if (haveCsd && !c->vt) { tl_log_line("amediacodec: configure refused: parameter sets did not form a decoder"); return MEDIA_ERR; }
+    } else {
+        void *data = NULL; size_t size = 0;
+        if (fmt) b_AMediaFormat_getBuffer(fmt, "csd-0", &data, &size);
+        if (!maudio_open(c, data, size)) return MEDIA_ERR;
+    }
+    return 0;
+}
+static int b_AMediaCodec_start(mcodec *c) { if (!c) return MEDIA_ERR; c->started = true; return 0; }
+static int b_AMediaCodec_stop(mcodec *c) { if (!c) return MEDIA_ERR; c->started = false; return 0; }
+static int b_AMediaCodec_flush(mcodec *c)
+{
+    if (!c) return MEDIA_ERR;
+    pthread_mutex_lock(&c->lock);
+    for (int i = 0; i < c->outn; i++) { if (c->outq[i]->pb) CFRelease(c->outq[i]->pb); free(c->outq[i]->pcm); free(c->outq[i]); }
+    c->outn = 0;
+    while (c->sorted) { mframe *o = c->sorted; c->sorted = o->next; CFRelease(o->pb); free(o); }
+    c->nsorted = 0;
+    for (int i = 0; i < 4; i++) c->inused[i] = false;
+    c->eos_in = false; c->eos_out = false;
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+static int b_AMediaCodec_delete(mcodec *c)
+{
+    if (!c) return MEDIA_ERR;
+    b_AMediaCodec_flush(c);
+    if (c->vt) { VTDecompressionSessionInvalidate(c->vt); CFRelease(c->vt); }
+    if (c->fmt) CFRelease(c->fmt);
+    if (c->conv) AudioConverterDispose(c->conv);
+    free(c->vps.d); free(c->sps.d); free(c->pps.d);
+    for (int i = 0; i < 4; i++) free(c->inbuf[i]);
+    free(c);
+    return 0;
+}
+static int64_t b_AMediaCodec_dequeueInputBuffer(mcodec *c, int64_t timeoutUs)
+{
+    if (!c || !c->started) return MEDIA_ERR;
+    struct timespec deadline; clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeoutUs / 1000000; deadline.tv_nsec += (timeoutUs % 1000000) * 1000;
+    if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+    pthread_mutex_lock(&c->lock);
+    for (;;) {
+        for (int i = 0; i < 4; i++) if (!c->inused[i]) { c->inused[i] = true; pthread_mutex_unlock(&c->lock); return i; }
+        if (timeoutUs <= 0 || pthread_cond_timedwait(&c->cv, &c->lock, &deadline)) { pthread_mutex_unlock(&c->lock); return -1; }
+    }
+}
+static uint8_t *b_AMediaCodec_getInputBuffer(mcodec *c, size_t idx, size_t *outSize)
+{
+    if (!c || idx >= 4) return NULL;
+    if (outSize) *outSize = c->incap;
+    return c->inbuf[idx];
+}
+static int b_AMediaCodec_queueInputBuffer(mcodec *c, size_t idx, size_t offset, size_t size, uint64_t ptsUs, uint32_t flags)
+{
+    if (!c || idx >= 4) return MEDIA_ERR;
+    const uint8_t *d = c->inbuf[idx] + offset;
+    if (offset + size > c->incap) size = c->incap - offset;
+    if (flags & 2) {   /* CODEC_CONFIG */
+        if (c->kind == MK_AVC || c->kind == MK_HEVC) { mnal_walk w = { c, NULL, 0, 0 }; meach_nal(c, d, size, &w); free(w.out); if (c->params_changed) { c->params_changed = false; msession_make(c); } }
+        else maudio_open(c, d, size);
+    } else if (size) {
+        if (c->kind == MK_AVC || c->kind == MK_HEVC) mvideo_decode(c, d, size, (int64_t)ptsUs);
+        else maudio_decode(c, d, size, (int64_t)ptsUs);
+    }
+    pthread_mutex_lock(&c->lock);
+    c->inused[idx] = false;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->lock);
+    if (flags & 4) {   /* END_OF_STREAM */
+        if (c->kind == MK_AVC || c->kind == MK_HEVC) mvideo_drain(c);
+        mframe *f = calloc(1, sizeof(*f)); f->flags = 4; f->pts = (int64_t)ptsUs;
+        mout_push(c, f);
+        c->eos_in = true;
+    }
+    return 0;
+}
+typedef struct { int32_t offset; int32_t size; int64_t presentationTimeUs; uint32_t flags; } mbufinfo;
+static int64_t b_AMediaCodec_dequeueOutputBuffer(mcodec *c, mbufinfo *info, int64_t timeoutUs)
+{
+    if (!c || !c->started) return MEDIA_ERR;
+    struct timespec deadline; clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeoutUs / 1000000; deadline.tv_nsec += (timeoutUs % 1000000) * 1000;
+    if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+    pthread_mutex_lock(&c->lock);
+    for (;;) {
+        if (c->outn > 0) {
+            mframe *f = c->outq[0];
+            if (info) {
+                info->offset = 0;
+                info->size = f->pcm ? f->pcm_len : (f->pb ? (int32_t)(CVPixelBufferGetWidth(f->pb) * CVPixelBufferGetHeight(f->pb) * 3 / 2) : 0);
+                info->presentationTimeUs = f->pts;
+                info->flags = (uint32_t)f->flags;
+            }
+            pthread_mutex_unlock(&c->lock);
+            return 0;   /* head of the queue is index 0; release pops it */
+        }
+        if (!c->fmt_sent) { c->fmt_sent = true; pthread_mutex_unlock(&c->lock); return -2; }   /* OUTPUT_FORMAT_CHANGED */
+        if (timeoutUs <= 0 || pthread_cond_timedwait(&c->cv, &c->lock, &deadline)) { pthread_mutex_unlock(&c->lock); return -1; }
+    }
+}
+static uint8_t *b_AMediaCodec_getOutputBuffer(mcodec *c, size_t idx, size_t *outSize)
+{
+    if (!c || idx != 0) return NULL;
+    pthread_mutex_lock(&c->lock);
+    mframe *f = c->outn > 0 ? c->outq[0] : NULL;
+    pthread_mutex_unlock(&c->lock);
+    if (!f) return NULL;
+    if (f->pcm) { if (outSize) *outSize = (size_t)f->pcm_len; return f->pcm; }
+    if (!f->pb) return NULL;
+    /* byte-buffer mode: I420 (BT.601 limited) */
+    size_t w = CVPixelBufferGetWidth(f->pb), h = CVPixelBufferGetHeight(f->pb);
+    static __thread uint8_t *buf; static __thread size_t cap;
+    size_t need = w * h * 3 / 2;
+    if (need > cap) { free(buf); buf = malloc(need); cap = buf ? need : 0; }
+    if (!buf) return NULL;
+    CVPixelBufferLockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *src = CVPixelBufferGetBaseAddress(f->pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(f->pb);
+    uint8_t *yp = buf, *up = buf + w * h, *vp = up + w * h / 4;
+    for (size_t y = 0; y < h; y++) {
+        const uint8_t *row = src + y * stride;
+        for (size_t x = 0; x < w; x++) {
+            int b = row[x * 4], g = row[x * 4 + 1], r = row[x * 4 + 2];
+            yp[y * w + x] = (uint8_t)(16 + ((66 * r + 129 * g + 25 * b + 128) >> 8));
+            if ((x & 1) == 0 && (y & 1) == 0) {
+                size_t ci = (y / 2) * (w / 2) + x / 2;
+                up[ci] = (uint8_t)(128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8));
+                vp[ci] = (uint8_t)(128 + ((112 * r - 94 * g - 18 * b + 128) >> 8));
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
+    if (outSize) *outSize = need;
+    return buf;
+}
+__attribute__((weak)) void tl_javaapp_app_pixels(const void *px, int w, int h);
+static void mrender(mcodec *c, mframe *f)
+{
+    if (!f->pb || !c->window) return;
+    size_t sw = CVPixelBufferGetWidth(f->pb), sh = CVPixelBufferGetHeight(f->pb);
+    int dw = tl_nwindow_width(c->window), dh = tl_nwindow_height(c->window);
+    if (dw <= 0 || dh <= 0) { dw = (int)sw; dh = (int)sh; }
+    static __thread uint8_t *rgba; static __thread size_t rcap;
+    size_t need = (size_t)dw * dh * 4;
+    if (need > rcap) { free(rgba); rgba = malloc(need); rcap = rgba ? need : 0; }
+    if (!rgba) return;
+    memset(rgba, 0, need);
+    float sc = fminf((float)dw / sw, (float)dh / sh);
+    int ow = (int)(sw * sc), oh = (int)(sh * sc), ox = (dw - ow) / 2, oy = (dh - oh) / 2;
+    CVPixelBufferLockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *src = CVPixelBufferGetBaseAddress(f->pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(f->pb);
+    vImage_Buffer sbuf = { (void *)src, (vImagePixelCount)sh, (vImagePixelCount)sw, stride };
+    vImage_Buffer dbuf = { rgba + ((size_t)oy * dw + ox) * 4, (vImagePixelCount)oh, (vImagePixelCount)ow, (size_t)dw * 4 };
+    const uint8_t perm[4] = { 2, 1, 0, 3 };
+    vImageScale_ARGB8888(&sbuf, &dbuf, NULL, kvImageHighQualityResampling);
+    vImagePermuteChannels_ARGB8888(&dbuf, &dbuf, perm, kvImageNoFlags);
+    CVPixelBufferUnlockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
+    for (size_t i = 3; i < need; i += 4) rgba[i] = 255;
+    if (tl_nwindow_texture(c->window)) {
+        tl_nwindow_post(c->window, rgba, dw, dh, false);
+    } else if (tl_javaapp_app_pixels) {
+        /* the compositor takes bottom-up rows */
+        static __thread uint8_t *flip; static __thread size_t fcap;
+        if (need > fcap) { free(flip); flip = malloc(need); fcap = flip ? need : 0; }
+        if (!flip) return;
+        for (int y = 0; y < dh; y++) memcpy(flip + (size_t)y * dw * 4, rgba + (size_t)(dh - 1 - y) * dw * 4, (size_t)dw * 4);
+        tl_javaapp_app_pixels(flip, dw, dh);
+    }
+}
+static int b_AMediaCodec_releaseOutputBuffer(mcodec *c, size_t idx, bool render)
+{
+    if (!c || idx != 0) return MEDIA_ERR;
+    pthread_mutex_lock(&c->lock);
+    mframe *f = c->outn > 0 ? c->outq[0] : NULL;
+    if (f) { memmove(&c->outq[0], &c->outq[1], sizeof(mframe *) * (c->outn - 1)); c->outn--; }
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->lock);
+    if (!f) return MEDIA_ERR;
+    if (render) mrender(c, f);
+    if (f->pb) CFRelease(f->pb);
+    free(f->pcm); free(f);
+    return 0;
+}
+static int b_AMediaCodec_releaseOutputBufferAtTime(mcodec *c, size_t idx, int64_t timestampNs)
+{
+    (void)timestampNs;   /* players pace releases themselves; render now */
+    return b_AMediaCodec_releaseOutputBuffer(c, idx, true);
+}
+static void *b_AMediaCodec_getOutputFormat(mcodec *c)
+{
+    if (!c) return NULL;
+    mfmt *m = b_AMediaFormat_new();
+    if (c->kind == MK_AVC || c->kind == MK_HEVC) {
+        b_AMediaFormat_setString(m, "mime", c->kind == MK_AVC ? "video/avc" : "video/hevc");
+        b_AMediaFormat_setInt32(m, "width", c->width);
+        b_AMediaFormat_setInt32(m, "height", c->height);
+        b_AMediaFormat_setInt32(m, "crop-left", 0); b_AMediaFormat_setInt32(m, "crop-top", 0);
+        b_AMediaFormat_setInt32(m, "crop-right", c->width - 1); b_AMediaFormat_setInt32(m, "crop-bottom", c->height - 1);
+        b_AMediaFormat_setInt32(m, "stride", c->width); b_AMediaFormat_setInt32(m, "slice-height", c->height);
+        b_AMediaFormat_setInt32(m, "color-format", c->window ? 2130708361 : 21);
+    } else {
+        b_AMediaFormat_setString(m, "mime", "audio/raw");
+        b_AMediaFormat_setInt32(m, "sample-rate", c->rate);
+        b_AMediaFormat_setInt32(m, "channel-count", c->channels);
+        b_AMediaFormat_setInt32(m, "pcm-encoding", 2);
+    }
+    return m;
+}
+static int b_AMediaCodec_getName(mcodec *c, const char **outName)
+{
+    if (!c || !outName) return MEDIA_ERR;
+    *outName = c->kind == MK_AVC ? "c2.husk.avc.decoder" : c->kind == MK_HEVC ? "c2.husk.hevc.decoder" : "c2.husk.audio.decoder";
+    return 0;
+}
+static int b_AMediaCodec_setOutputSurface(mcodec *c, void *window)
+{
+    if (!c) return MEDIA_ERR;
+    c->window = window;
+    return 0;
+}
 
 #define KEY(sym, text) static const char *g_##sym = text;
 KEY(AMEDIAFORMAT_KEY_CHANNEL_COUNT, "channel-count") KEY(AMEDIAFORMAT_KEY_COLOR_FORMAT, "color-format")
@@ -1170,19 +1746,22 @@ const tl_bionic_entry tl_tab_ndk[] = {
     TL_WRAP("ASensor_getName", b_ASensor_getName), TL_WRAP("ASensor_getVendor", b_ASensor_getVendor), TL_WRAP("ASensor_getType", b_ASensor_getType),
     TL_WRAP("ASensor_getResolution", b_ASensor_getResolution), TL_WRAP("ASensor_getMinDelay", b_ASensor_getMinDelay),
     /* media */
-    MEDIA_NULL("AMediaCodec_createDecoderByType"), MEDIA_NULL("AMediaExtractor_new"), MEDIA_NULL("AMediaCodec_getOutputFormat"),
-    MEDIA_NULL("AMediaExtractor_getTrackFormat"), MEDIA_NULL("AMediaCodec_getInputBuffer"), MEDIA_NULL("AMediaCodec_getOutputBuffer"),
-    MEDIA_ERRF("AMediaCodec_configure"), MEDIA_ERRF("AMediaCodec_start"), MEDIA_ERRF("AMediaCodec_stop"), MEDIA_ERRF("AMediaCodec_flush"),
-    MEDIA_ERRF("AMediaCodec_delete"), MEDIA_ERRF("AMediaCodec_dequeueInputBuffer"), MEDIA_ERRF("AMediaCodec_dequeueOutputBuffer"),
-    MEDIA_ERRF("AMediaCodec_queueInputBuffer"), MEDIA_ERRF("AMediaCodec_releaseOutputBuffer"),
+    TL_WRAP("AMediaCodec_createDecoderByType", b_AMediaCodec_createDecoderByType), MEDIA_NULL("AMediaExtractor_new"), TL_WRAP("AMediaCodec_getOutputFormat", b_AMediaCodec_getOutputFormat),
+    MEDIA_NULL("AMediaExtractor_getTrackFormat"), TL_WRAP("AMediaCodec_getInputBuffer", b_AMediaCodec_getInputBuffer), TL_WRAP("AMediaCodec_getOutputBuffer", b_AMediaCodec_getOutputBuffer),
+    TL_WRAP("AMediaCodec_configure", b_AMediaCodec_configure), TL_WRAP("AMediaCodec_start", b_AMediaCodec_start), TL_WRAP("AMediaCodec_stop", b_AMediaCodec_stop), TL_WRAP("AMediaCodec_flush", b_AMediaCodec_flush),
+    TL_WRAP("AMediaCodec_delete", b_AMediaCodec_delete), TL_WRAP("AMediaCodec_dequeueInputBuffer", b_AMediaCodec_dequeueInputBuffer), TL_WRAP("AMediaCodec_dequeueOutputBuffer", b_AMediaCodec_dequeueOutputBuffer),
+    TL_WRAP("AMediaCodec_queueInputBuffer", b_AMediaCodec_queueInputBuffer), TL_WRAP("AMediaCodec_releaseOutputBuffer", b_AMediaCodec_releaseOutputBuffer),
     MEDIA_ERRF("AMediaExtractor_setDataSource"), MEDIA_ERRF("AMediaExtractor_setDataSourceFd"), MEDIA_ERRF("AMediaExtractor_selectTrack"),
     MEDIA_ERRF("AMediaExtractor_seekTo"), MEDIA_ERRF("AMediaExtractor_delete"), MEDIA_ERRF("AMediaExtractor_advance"),
     MEDIA_ERRF("AMediaExtractor_readSampleData"), MEDIA_ERRF("AMediaExtractor_getSampleTime"), MEDIA_ERRF("AMediaExtractor_getSampleTrackIndex"),
-    TL_WRAP("AMediaExtractor_getTrackCount", b_media_zero), MEDIA_ERRF("AMediaFormat_delete"), MEDIA_ERRF("AMediaFormat_getFloat"),
-    MEDIA_ERRF("AMediaFormat_getInt32"), MEDIA_ERRF("AMediaFormat_getInt64"), MEDIA_ERRF("AMediaFormat_getString"),
-    MEDIA_ERRF("AMediaFormat_setInt32"), TL_WRAP("AMediaFormat_new", b_AMediaFormat_new), TL_WRAP("AMediaFormat_setInt64", b_media_noop),
-    TL_WRAP("AMediaFormat_setFloat", b_media_noop), TL_WRAP("AMediaFormat_setDouble", b_media_noop), TL_WRAP("AMediaFormat_setString", b_media_noop),
-    TL_WRAP("AMediaFormat_setBuffer", b_media_noop), TL_WRAP("AMediaFormat_setSize", b_media_noop),
+    TL_WRAP("AMediaExtractor_getTrackCount", b_media_zero), TL_WRAP("AMediaFormat_delete", b_AMediaFormat_delete), TL_WRAP("AMediaFormat_getFloat", b_AMediaFormat_getFloat),
+    TL_WRAP("AMediaFormat_getInt32", b_AMediaFormat_getInt32), TL_WRAP("AMediaFormat_getInt64", b_AMediaFormat_getInt64), TL_WRAP("AMediaFormat_getString", b_AMediaFormat_getString),
+    TL_WRAP("AMediaFormat_setInt32", b_AMediaFormat_setInt32), TL_WRAP("AMediaFormat_new", b_AMediaFormat_new), TL_WRAP("AMediaFormat_setInt64", b_AMediaFormat_setInt64),
+    TL_WRAP("AMediaFormat_setFloat", b_AMediaFormat_setFloat), TL_WRAP("AMediaFormat_setDouble", b_AMediaFormat_setDouble), TL_WRAP("AMediaFormat_setString", b_AMediaFormat_setString),
+    TL_WRAP("AMediaFormat_setBuffer", b_AMediaFormat_setBuffer), TL_WRAP("AMediaFormat_setSize", b_media_noop),
+    TL_WRAP("AMediaCodec_createCodecByName", b_AMediaCodec_createCodecByName), TL_WRAP("AMediaCodec_releaseOutputBufferAtTime", b_AMediaCodec_releaseOutputBufferAtTime),
+    TL_WRAP("AMediaCodec_getName", b_AMediaCodec_getName), TL_WRAP("AMediaCodec_setOutputSurface", b_AMediaCodec_setOutputSurface),
+    TL_WRAP("AMediaFormat_getBuffer", b_AMediaFormat_getBuffer), TL_WRAP("AMediaFormat_toString", b_AMediaFormat_toString),
     MEDIA_DATA(AMEDIAFORMAT_KEY_BIT_RATE), MEDIA_DATA(AMEDIAFORMAT_KEY_I_FRAME_INTERVAL), MEDIA_DATA(AMEDIAFORMAT_KEY_MAX_INPUT_SIZE),
     MEDIA_DATA(AMEDIAFORMAT_KEY_PROFILE), MEDIA_DATA(AMEDIAFORMAT_KEY_LEVEL), MEDIA_DATA(AMEDIAFORMAT_KEY_BITRATE_MODE),
     MEDIA_DATA(AMEDIAFORMAT_KEY_CHANNEL_COUNT), MEDIA_DATA(AMEDIAFORMAT_KEY_COLOR_FORMAT), MEDIA_DATA(AMEDIAFORMAT_KEY_COLOR_RANGE),

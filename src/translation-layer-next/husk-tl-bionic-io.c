@@ -113,6 +113,7 @@ static int synth_file_n(const void *content, size_t n)
  * first split/equals on it kills the app before its first frame. */
 static char g_proc_name[256] = "app_process64";
 void tl_set_process_name(const char *n) { if (n && n[0]) snprintf(g_proc_name, sizeof(g_proc_name), "%s", n); }
+const char *tl_process_name(void) { return g_proc_name; }
 static bool is_proc_leaf(const char *path, const char *leaf)
 {
     if (!path || strncmp(path, "/proc/", 6)) return false;
@@ -338,7 +339,10 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
             size_t l = strlen(roots[i]);
             if (strncmp(path, roots[i], l) || !path[l] || path[l] == '/') continue;
             const char *rest = strchr(path + l, '/');
-            snprintf(buf, n, "%s%s", tl_data_dir(), rest ? rest : "");
+            if (rest && (!strcmp(rest, "/lib/arm64") || !strncmp(rest, "/lib/arm64/", 11)))
+                snprintf(buf, n, "%s/lib%s", tl_data_dir(), rest + 10);
+            else
+                snprintf(buf, n, "%s%s", tl_data_dir(), rest ? rest : "");
             return buf;
         }
     }
@@ -403,6 +407,14 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
             size_t plen = slash ? (size_t)(slash - pkg) : strlen(pkg);
             const char *dash = memchr(pkg, '-', plen);
             if (dash) plen = (size_t)(dash - pkg);
+            /* the running app's extracted libraries: /data/app/<pkg>/lib/arm64/<soname>
+               (the path maps and dl_iterate_phdr report) is the library directory's file */
+            if (slash && g_proc_name[0] && plen == strlen(g_proc_name) && !strncmp(pkg, g_proc_name, plen)
+                && (!strcmp(slash, "/lib") || !strcmp(slash, "/lib/arm64") || !strncmp(slash, "/lib/", 5))) {
+                const char *f = !strncmp(slash, "/lib/arm64/", 11) ? slash + 10 : slash;
+                snprintf(buf, n, "%s%s", dd, f);
+                return buf;
+            }
             snprintf(buf, n, "%.*s/%.*s%s", (int)al, dd, (int)plen, pkg, slash ? slash : "");
             /* the running app's own base.apk, when the folder's copy is not there: the APK this process runs from */
             if (slash && !strcmp(slash, "/base.apk") && g_proc_name[0] && plen == strlen(g_proc_name) && !strncmp(pkg, g_proc_name, plen)) {
@@ -764,12 +776,18 @@ static void fill_lib_standin(const char *real)
     if (strcmp(given, data)) { snprintf(given, sizeof(given), "%s", data); if (!realpath(data, canon)) canon[0] = 0; }
     if (canon[0] && !strncmp(real, canon, strlen(canon)) && strncmp(real, data, strlen(data))) data = canon;
     size_t dl = strlen(data); const char *nm = strrchr(real, '/');
+    if (!nm || strncmp(real, data, dl) || strncmp(real + dl, "/lib/", 5)) return;
+    if (real + dl + 4 != nm && !(real + dl + 10 == nm && !strncmp(real + dl, "/lib/arm64/", 11))) return;
+    if (strlen(nm) <= 4 || strcmp(nm + strlen(nm) - 3, ".so")) return;
+    bool tl_ld_has_lib(const char *name); bool tl_ld_extract_lib(const char *name, const char *dest);
+    if (!tl_ld_has_lib(nm + 1)) return;
+    /* protectors stat and hash their own .so at startup: a 0-byte stand-in reads as a
+       tampered library and the app aborts itself. Fill the canonical lib/<name> and,
+       when the guest spelled it lib/arm64/<name>, that path too. */
+    char canon[1400]; snprintf(canon, sizeof(canon), "%s/lib/%s", data, nm + 1);
     struct stat lst;
-    if (nm && !strncmp(real, data, dl) && !strncmp(real + dl, "/lib/", 5) && real + dl + 4 == nm && strlen(nm) > 4
-        && !strcmp(nm + strlen(nm) - 3, ".so") && stat(real, &lst) == 0 && lst.st_size == 0) {
-        bool tl_ld_has_lib(const char *name); bool tl_ld_extract_lib(const char *name, const char *dest);
-        if (tl_ld_has_lib(nm + 1)) tl_ld_extract_lib(nm + 1, real);
-    }
+    if (stat(canon, &lst) != 0 || lst.st_size == 0) tl_ld_extract_lib(nm + 1, canon);
+    if (strcmp(real, canon) && (stat(real, &lst) != 0 || lst.st_size == 0)) tl_ld_extract_lib(nm + 1, real);
 }
 /* The same for a name relative to a directory descriptor. */
 static void fill_lib_standin_at(int dirfd, const char *name)
@@ -1161,7 +1179,7 @@ static int b_stat(const char *p, guest_stat *g)
         if (vr == 0) { fill_stat(g, &s); g->st_size = (int64_t)vf->size; g->st_mode = S_IFREG | 0444; }
         return vr;
     }
-    TL_ERRNO_BEGIN(); int r = stat(tl_path_resolve(p, b, sizeof(b)), &s); int e = errno; TL_ERRNO_END();
+    { const char *rp = tl_path_resolve(p, b, sizeof(b)); fill_lib_standin(rp); TL_ERRNO_BEGIN(); int r = stat(rp, &s); int e = errno; TL_ERRNO_END();
     ftrace("stat", p, r, e);
     if (r != 0 && e == ENOENT) tl_note_missing_file(p);
     if (r == 0) { fill_stat(g, &s); if (path_is_system(p)) { g->st_uid = 0; g->st_gid = 0; } }
@@ -1179,9 +1197,9 @@ static int b_lstat(const char *p, guest_stat *g)
     }
     { int pfd = -1;
       if (proc_dir_kind(p, &pfd)) { memset(g, 0, sizeof(*g)); g->st_mode = (pfd >= 0 ? S_IFLNK | 0777 : S_IFDIR | 0555); g->st_nlink = 1; g->st_uid = TL_APP_UID; g->st_gid = TL_APP_UID; return 0; } }
-    TL_ERRNO_BEGIN(); int r = lstat(tl_path_resolve(p, b, sizeof(b)), &s); TL_ERRNO_END();
+    { const char *rp = tl_path_resolve(p, b, sizeof(b)); fill_lib_standin(rp); TL_ERRNO_BEGIN(); int r = lstat(rp, &s); TL_ERRNO_END();
     if (r == 0) fill_stat(g, &s);
-    return r;
+    return r; }
 }
 /* fstatat: Android's AT_FDCWD is -100 and AT_SYMLINK_NOFOLLOW is 0x100 (macOS: -2 and 0x20). */
 static int b_fstatat(int dirfd, const char *p, guest_stat *g, int flags)

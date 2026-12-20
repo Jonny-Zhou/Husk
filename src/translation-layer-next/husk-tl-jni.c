@@ -1409,6 +1409,26 @@ void tl_jni_each_declared(void (*fn)(tl_jclass *jc))
     free(list);
 }
 
+/* Every materialised class's mirror (its java.lang.Class object), for
+   JavaVMExt::VisitRoots: shells scan the roots for classes. The list is
+   snapshotted under the lock and visited outside it -- the visitor is
+   guest code and may call back into JNI. */
+void tl_jni_visit_class_mirrors(void (*cb)(jobj *mirror, void *user), void *user)
+{
+    jobj **list = NULL; int n = 0, cap = 0;
+    pthread_mutex_lock(&g_lock);
+    for (int b = 0; b < NBUCKETS; b++) {
+        for (tl_jclass *jc = g_classes[b]; jc; jc = jc->next) {
+            if (!jc->mirror) continue;
+            if (n == cap) { cap = cap ? cap * 2 : 256; list = realloc(list, (size_t)cap * sizeof(*list)); if (!list) { pthread_mutex_unlock(&g_lock); return; } }
+            list[n++] = jc->mirror;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    for (int i = 0; i < n; i++) cb(list[i], user);
+    free(list);
+}
+
 void tl_jni_forget_if(bool (*drop)(tl_jclass *jc, void *user), void *user)
 {
     pthread_mutex_lock(&g_lock);

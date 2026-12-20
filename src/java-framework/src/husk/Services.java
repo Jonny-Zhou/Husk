@@ -20,6 +20,7 @@ public final class Services {
     private static Service create(Manifest.Component c) throws Exception {
         Service s = sRunning.get(c.name);
         if (s == null) {
+            if (!AppRunner.isMainProcess(c.process)) android.util.Log.d("Husk", "service " + c.name + " (process " + c.process + ") running in-process");
             s = (Service) Class.forName(c.name, true, AppRunner.classLoader()).newInstance();
             s.huskAttach(AppRunner.application() != null ? AppRunner.application() : ContextImpl.app());
             sRunning.put(c.name, s);
@@ -30,6 +31,10 @@ public final class Services {
     public static ComponentName start(Context from, Intent i) {
         Manifest.Component c = find(i);
         if (c == null) return null;
+        if (c.isolatedProcess) {
+            android.util.Log.w("Husk", "service " + c.name + " is isolated-process; not started in-process");
+            return new ComponentName(Native.packageName(), c.name);
+        }
         new Handler(Looper.getMainLooper()).post(() -> {
             try { Service s = create(c); s.onStartCommand(i, 0, 1); } catch (Throwable t) { android.util.Log.e("Husk", "service " + c.name + " failed", t); }
         });
@@ -53,13 +58,26 @@ public final class Services {
         Manifest.Component c = find(i);
         if (c == null) return false;
         new Handler(Looper.getMainLooper()).post(() -> {
+            ComponentName cn = new ComponentName(Native.packageName(), c.name);
+            /* An isolated-process service (Chromium's sandboxed children) cannot be
+               created in this process: its init expects a sandboxed identity and
+               aborts. A clean null binding lets the caller degrade instead. */
+            if (c.isolatedProcess) {
+                android.util.Log.w("Husk", "service " + c.name + " is isolated-process; answering with a null binding");
+                try { conn.onNullBinding(cn); } catch (Throwable ignored) {}
+                return;
+            }
             try {
                 Service s = create(c);
                 IBinder b = s.onBind(i);
                 sBound.put(conn, c.name);
-                ComponentName cn = new ComponentName(Native.packageName(), c.name);
                 if (b != null) conn.onServiceConnected(cn, b); else conn.onNullBinding(cn);
-            } catch (Throwable t) { android.util.Log.e("Husk", "binding " + c.name + " failed", t); }
+            } catch (Throwable t) {
+                /* A bind that throws must still answer: IPC clients wait forever on a
+                   connection that never reports, then their watchdog kills the app. */
+                android.util.Log.e("Husk", "binding " + c.name + " failed", t);
+                try { conn.onNullBinding(cn); } catch (Throwable ignored) {}
+            }
         });
         return true;
     }

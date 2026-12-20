@@ -150,6 +150,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case stretchedFill      // retired in 1.0.20 (squeezed content); presentation() never returns it
     }
     private var presentationMode: PresentationMode = .upright
+    private var presentationApplied = false
+    private var pendingKey: String?
+    private var pendingSince: Date?
+    private var pendingWork: DispatchWorkItem?
     /// The window-space rect the surface occupies (the full bounds except
     /// when letterboxed), and the surface size in pixels.
     private var presentationRect: CGRect = .zero
@@ -235,6 +239,8 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     /// Called when three fingers tap at once: the way back to the interface while it is hidden.
     var onThreeFingerTap: (() -> Void)?
+    /// The app hid/showed its system bars: the host (ZC) hides/shows its own chrome to match.
+    var onBarsHidden: ((Bool) -> Void)?
 
     init(apk: String, extraApks: [String] = [], dataDir: String, engine: TLNativeEngine, portrait: Bool = false, scale: CGFloat = 2) {
         self.apk = apk
@@ -586,6 +592,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     override func safeAreaInsetsDidChange() {
         super.safeAreaInsetsDidChange()
+        if pendingKey != nil { setNeedsLayout(); return }
         applyInsets()
     }
 
@@ -619,6 +626,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             // host stops relaunching instead of loop-restarting a crasher)
             // and exit promptly rather than lingering as a zombie window.
             if husk_java_ended() != 0 {
+                if husk_java_clean_exit() != 0 {
+                    HuskLog.markCleanExit("app-finished")
+                    exit(0)
+                }
                 let reason = husk_java_fatal_reason().map { String(cString: $0) } ?? "java main thread ended"
                 HuskLog.markFatalExit(reason)
                 exit(70)
@@ -770,12 +781,33 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// right -- Android's ROTATION_90; a clockwise turn mirrors it
     /// (ROTATION_270). Flat or portrait defaults to ROTATION_90, the
     /// emulator's landscape.
+    private var tiltMode: PresentationMode = .rotatedTopRight
+    private var tiltCandidate: PresentationMode?
+    private var tiltSince: Date?
     private func rotatedMode() -> PresentationMode {
         switch landscapeSide {
         case .rotation90: return .rotatedTopRight
         case .rotation270: return .rotatedTopLeft
         case .sensor:
-            return UIDevice.current.orientation == .landscapeRight ? .rotatedTopLeft : .rotatedTopRight
+            // Hysteresis: a candidate side must hold 300 ms before the
+            // picture flips, and a flat phone keeps the last facing
+            // instead of snapping to ROTATION_90 (the direction
+            // flip-flop Jonny saw in landscape video).
+            let candidate: PresentationMode?
+            switch UIDevice.current.orientation {
+            case .landscapeLeft: candidate = .rotatedTopRight
+            case .landscapeRight: candidate = .rotatedTopLeft
+            default: candidate = nil
+            }
+            guard let candidate else { tiltCandidate = nil; tiltSince = nil; return tiltMode }
+            if candidate == tiltMode { tiltCandidate = nil; tiltSince = nil; return tiltMode }
+            if tiltCandidate != candidate { tiltCandidate = candidate; tiltSince = Date() }
+            if let since = tiltSince, Date().timeIntervalSince(since) >= 0.3 {
+                tiltMode = candidate; tiltCandidate = nil; tiltSince = nil
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.31) { [weak self] in self?.setNeedsLayout() }
+            }
+            return tiltMode
         }
     }
 
@@ -855,6 +887,26 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         stats.frame = CGRect(x: bounds.width - 148, y: bounds.height - 22, width: 142, height: 16)
         guard bounds.width > 0, bounds.height > 0 else { return }
         let (w, h, mode, rect) = presentation()
+        // One authority, debounced: during a turn, bounds/interface/safe-area
+        // candidates arrive in sequence and each intermediate one used to be
+        // applied at once -- the surface rotated twice and the insets
+        // flip-flopped (l=118 t=48 <-> l=0 t=118 within milliseconds),
+        // which is what broke immersive fill and safe-area following. A
+        // changed presentation must hold for 100 ms before it applies; the
+        // first one applies at once.
+        if presentationApplied, mode != presentationMode || rect != presentationRect || presentationSurface.w != w || presentationSurface.h != h {
+            let key = "\(w)x\(h)/\(mode)/\(rect)"
+            if pendingKey != key { pendingKey = key; pendingSince = Date() }
+            if let since = pendingSince, Date().timeIntervalSince(since) < 0.1 {
+                if pendingWork == nil {
+                    let work = DispatchWorkItem { [weak self] in self?.pendingWork = nil; self?.setNeedsLayout() }
+                    pendingWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: work)
+                }
+                return
+            }
+            pendingKey = nil; pendingSince = nil
+        }
         if mode != presentationMode || rect != presentationRect || presentationSurface.w != w || presentationSurface.h != h {
             // Rotation re-registers input (1.0.32): a gesture that
             // straddles the turn has coordinates in the old
@@ -870,6 +922,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             presentationMode = mode
             presentationRect = rect
             presentationSurface = (w, h)
+            presentationApplied = true
             applyInsets(force: true)
             let iface = window?.windowScene?.interfaceOrientation.rawValue ?? -1
             HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) rect=\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height)) class=\(orientationClass) manifest=\(husk_apk_orientation(apk)) side=\(husk_apk_orientation_side(apk)) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
@@ -925,7 +978,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             if engine == .flutter { husk_flutter_resize(Int32(w), Int32(h)) }
             if engine == .java { husk_java_resize(Int32(w), Int32(h)) }
         }
-        if launched { applyInsets() }
+        applyInsets()
         // A landscape game is told its size once, when it starts, so it must not start while the screen is still
         // turning: wait for a surface that is wider than it is tall. In a window that cannot turn the rotated
         // presentation is that surface, so it is ready at once.
@@ -972,6 +1025,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     private func launch(width: Int, height: Int) {
+        husk_set_surface_density(Float(contentScaleFactor))
         launched = true
         launchedSize = bounds.size
         let angle = (Bundle.main.privateFrameworksPath ?? "") + "/libANGLE-shared.dylib"
@@ -1261,6 +1315,13 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// A Java app's views (Husk's framework): a focused text field asks for the keyboard with Android's EditorInfo input type and
     /// IME options; the clipboard is the iPhone's; sharing opens the share sheet.
     static func installJavaHandlers() {
+        husk_java_set_bars_host { hidden in
+            DispatchQueue.main.async {
+                guard let view = TLUnityUIView.cocosView else { return }
+                HuskLog.log("tl", "java: the app \(hidden != 0 ? "hid" : "showed") the system bars")
+                view.onBarsHidden?(hidden != 0)
+            }
+        }
         husk_java_set_host({ show, inputType, imeOptions in
             DispatchQueue.main.async {
                 guard let view = TLUnityUIView.cocosView, view.engine == .java else { return }
@@ -1781,8 +1842,15 @@ final class TLUnityModel: ObservableObject {
             // the present path's business, not this one's; the initial
             // clear swap (1.0.29) completes once and must not mask a
             // wedge, hence completed <= 1 rather than attempts == 0.
+            // A 32-bit guest still executing in the interpreter (a game
+            // preloading assets inside nativeInit) is alive, not wedged:
+            // its progress tick defers the verdict until 45 s after the
+            // last tick, capped at 180 s from launch (the JNI budget).
+            let a32Tick = tl_a32_progress_ms()
+            let a32Alive = a32Tick > 0 && Date().timeIntervalSince(launchAt) < 180
+                && (ProcessInfo.processInfo.systemUptime * 1000 - Double(a32Tick)) < 45000
             if frames == 0, !firstFrame, Date().timeIntervalSince(launchAt) > 45,
-               tl_egl_swap_completed() <= 1, inflightMs == 0, !presentFailed {
+               tl_egl_swap_completed() <= 1, inflightMs == 0, !presentFailed, !a32Alive {
                 presentFailed = true
                 HuskLog.log("surface", "startup failure: no first frame in 45s and no swap attempted (jitHeld=\(husk_ios_jit_mapping_held())); exiting cleanly in 2s")
                 framesAtFailure = frames

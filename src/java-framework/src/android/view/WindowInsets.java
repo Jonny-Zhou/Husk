@@ -32,18 +32,29 @@ public final class WindowInsets {
      * children of a view that fits system windows (with nothing left in them); only consumeDisplayCutout ends that */
     private boolean mCutoutConsumed;
     public WindowInsets(Insets system, Insets ime, boolean consumed) { mSystem = system; mIme = ime; mConsumed = consumed; }
-    public WindowInsets(WindowInsets o) { this(o.mSystem, o.mIme, o.mConsumed); mCutout = o.mCutout; mCutoutConsumed = o.mCutoutConsumed; }
+    public WindowInsets(WindowInsets o) { this(o.mSystem, o.mIme, o.mConsumed); mCutout = o.mCutout; mCutoutConsumed = o.mCutoutConsumed; mStatusVisible = o.mStatusVisible; mNavVisible = o.mNavVisible; mStable = o.mStable; }
     public WindowInsets(Rect r) { this(Insets.of(r), Insets.NONE, false); }
     /** Husk: the window's insets (the status bar and home indicator areas, the keyboard). */
     public static WindowInsets huskOf(int l, int t, int r, int b, int imeBottom, DisplayCutout cutout) { WindowInsets i = new WindowInsets(Insets.of(l, t, r, b), Insets.of(0, 0, 0, imeBottom), false); i.mCutout = cutout; return i; }
+    /* Which bars are actually showing, and the insets as if they were (the stable
+       insets): apps ask isVisible(systemBars) and getInsetsIgnoringVisibility to
+       decide padding, and both must tell the truth when a bar is hidden. */
+    private boolean mStatusVisible = true, mNavVisible = true;
+    private Insets mStable;
+    public static WindowInsets huskOf(int l, int t, int r, int b, int imeBottom, DisplayCutout cutout,
+                                      boolean statusVisible, boolean navVisible, Insets stable) {
+        WindowInsets i = huskOf(l, t, r, b, imeBottom, cutout);
+        i.mStatusVisible = statusVisible; i.mNavVisible = navVisible; i.mStable = stable;
+        return i;
+    }
     public int getSystemWindowInsetLeft() { return mConsumed ? 0 : mSystem.left; }
     public int getSystemWindowInsetTop() { return mConsumed ? 0 : mSystem.top; }
     public int getSystemWindowInsetRight() { return mConsumed ? 0 : mSystem.right; }
     public int getSystemWindowInsetBottom() { return mConsumed ? 0 : Math.max(mSystem.bottom, mIme.bottom); }
     public Insets getSystemWindowInsets() { return mConsumed ? Insets.NONE : Insets.of(mSystem.left, mSystem.top, mSystem.right, getSystemWindowInsetBottom()); }
-    public int getStableInsetLeft() { return mSystem.left; } public int getStableInsetTop() { return mSystem.top; }
-    public int getStableInsetRight() { return mSystem.right; } public int getStableInsetBottom() { return mSystem.bottom; }
-    public Insets getStableInsets() { return mSystem; }
+    public int getStableInsetLeft() { return mStable != null ? mStable.left : mSystem.left; } public int getStableInsetTop() { return mStable != null ? mStable.top : mSystem.top; }
+    public int getStableInsetRight() { return mStable != null ? mStable.right : mSystem.right; } public int getStableInsetBottom() { return mStable != null ? mStable.bottom : mSystem.bottom; }
+    public Insets getStableInsets() { return mStable != null ? mStable : mSystem; }
     public boolean hasSystemWindowInsets() { return !mConsumed && (mSystem.left | mSystem.top | mSystem.right | mSystem.bottom | mIme.bottom) != 0; }
     public boolean hasInsets() { return hasSystemWindowInsets(); }
     public boolean hasStableInsets() { return (mSystem.left | mSystem.top | mSystem.right | mSystem.bottom) != 0; }
@@ -62,12 +73,32 @@ public final class WindowInsets {
         if ((types & 1) != 0) t = mSystem.top;
         if ((types & 2) != 0) { b = mSystem.bottom; l = mSystem.left; r = mSystem.right; }
         if ((types & 8) != 0) b = Math.max(b, mIme.bottom);
-        if ((types & 128) != 0 && mCutout != null) { t = Math.max(t, mCutout.getSafeInsetTop()); }
+        if ((types & 128) != 0 && mCutout != null) {
+            l = Math.max(l, mCutout.getSafeInsetLeft()); t = Math.max(t, mCutout.getSafeInsetTop());
+            r = Math.max(r, mCutout.getSafeInsetRight()); b = Math.max(b, mCutout.getSafeInsetBottom());
+        }
         if ((types & (16 | 32 | 64)) != 0) { t = Math.max(t, mSystem.top); b = Math.max(b, mSystem.bottom); }
         return Insets.of(l, t, r, b);
     }
-    public Insets getInsetsIgnoringVisibility(int types) { return getInsets(types); }
-    public boolean isVisible(int types) { return (types & 8) == 0 || mIme.bottom > 0; }
+    public Insets getInsetsIgnoringVisibility(int types) {
+        if (mStable == null) return getInsets(types);
+        int l = 0, t = 0, r = 0, b = 0;
+        if ((types & 1) != 0) t = mStable.top;
+        if ((types & 2) != 0) { b = mStable.bottom; l = mStable.left; r = mStable.right; }
+        if ((types & 8) != 0) b = Math.max(b, mIme.bottom);
+        if ((types & 128) != 0 && mCutout != null) {
+            l = Math.max(l, mCutout.getSafeInsetLeft()); t = Math.max(t, mCutout.getSafeInsetTop());
+            r = Math.max(r, mCutout.getSafeInsetRight()); b = Math.max(b, mCutout.getSafeInsetBottom());
+        }
+        return Insets.of(l, t, r, b);
+    }
+    public boolean isVisible(int types) {
+        if ((types & 1) != 0 && mStatusVisible) return true;
+        if ((types & 2) != 0 && mNavVisible) return true;
+        if ((types & 8) != 0 && mIme.bottom > 0) return true;
+        if ((types & 128) != 0 && mCutout != null) return true;
+        return (types & (1 | 2 | 8 | 128)) == 0;
+    }
     public DisplayCutout getDisplayCutout() { return mCutout; }
     public Insets getSystemGestureInsets() { return getInsets(Type.systemGestures()); }
     public Insets getMandatorySystemGestureInsets() { return getInsets(Type.mandatorySystemGestures()); }
