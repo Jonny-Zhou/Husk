@@ -2627,7 +2627,7 @@ static long linux_syscall_impl(long a0, long a1, long a2, long a3, long a4, long
             if (nr == 129) return tl_rt_send_process(sig, 0, 0) ? -3 : 0;
             pthread_t t = tl_rt_thread_by_tid((uint32_t)tid);
             if (t) return tl_rt_send_thread(t, sig, 0, 0) ? -3 : 0;
-            if (tid == (long)gettid()) return tl_rt_send_thread(pthread_self(), sig, 0, 0) ? -3 : 0;
+            { uint64_t selftid = 0; pthread_threadid_np(NULL, &selftid); if (tid == (long)selftid) return tl_rt_send_thread(pthread_self(), sig, 0, 0) ? -3 : 0; }
             return tl_rt_send_process(sig, 0, 0) ? -3 : 0;
         }
         if (sig == 10) { rtq *q = rtq_self(); if (q) { pthread_mutex_lock(&g_rt_mu); q->usr1 = true; pthread_mutex_unlock(&g_rt_mu); } }
