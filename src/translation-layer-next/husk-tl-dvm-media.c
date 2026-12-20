@@ -772,7 +772,7 @@ static bool audio_open(codec *c, const uint8_t *asc, size_t asc_n, int rate, int
      * or it plays the stream at half speed against the video */
     {
         AudioStreamBasicDescription actual; UInt32 sz = sizeof(actual);
-        if (AudioConverterGetProperty(c->conv, kAudioConverterPropertyCurrentOutputStreamDescription, &sz, &actual) == noErr
+        if (AudioConverterGetProperty(c->conv, kAudioConverterCurrentOutputStreamDescription, &sz, &actual) == noErr
             && actual.mSampleRate > 0 && ((int)actual.mSampleRate != c->rate || (int)actual.mChannelsPerFrame != c->channels)) {
             AudioConverterDispose(c->conv); c->conv = NULL;
             c->rate = (int)actual.mSampleRate; c->channels = (int)actual.mChannelsPerFrame;
@@ -788,7 +788,7 @@ static bool audio_open(codec *c, const uint8_t *asc, size_t asc_n, int rate, int
     c->prime_left = 0;
     {
         AudioConverterPrimeInfo pi; UInt32 sz = sizeof(pi);
-        if (AudioConverterGetProperty(c->conv, kAudioConverterPropertyPrimeInfo, &sz, &pi) == noErr) c->prime_left = pi.leadingFrames;
+        if (AudioConverterGetProperty(c->conv, kAudioConverterPrimeInfo, &sz, &pi) == noErr) c->prime_left = pi.leadingFrames;
     }
     c->have_clock = false;
     tl_log_line("media: %s decoder, %d Hz, %d channels, priming %ld frames", kind_name(c->kind), c->rate, c->channels, c->prime_left);
@@ -1148,7 +1148,7 @@ NAT(M_flush)
         AudioConverterReset(c->conv);
         c->prime_left = 0;
         AudioConverterPrimeInfo pi; UInt32 sz = sizeof(pi);
-        if (AudioConverterGetProperty(c->conv, kAudioConverterPropertyPrimeInfo, &sz, &pi) == noErr) c->prime_left = pi.leadingFrames;
+        if (AudioConverterGetProperty(c->conv, kAudioConverterPrimeInfo, &sz, &pi) == noErr) c->prime_left = pi.leadingFrames;
     }
     drop_outputs(c);
     pthread_mutex_lock(&c->lock);
