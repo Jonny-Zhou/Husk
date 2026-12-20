@@ -630,7 +630,7 @@ template = read(os.path.join(ROOT, "scripts", "zcdroid_version_template.json"))
 
 # --- version surfaces 1.0.31 / build 32
 check("131 version plist", "<string>1.0.31</string>" in info_plist and "<string>32</string>" in info_plist)
-check("131 version package", '"1.0.31"' in package_sh and '"build": 32' in package_sh and '"1.0.30"' not in package_sh)
+check("131 version package", '"1.0.31"' in package_sh and '"build": 32' in package_sh and '"1.0.30"' not in package_sh and 'CFBundleVersion") != "32"' in package_sh and 'manifest.get("build") != 32' in package_sh)
 check("131 version workflow", "zcdroid-1.0.31" in workflow and "ZCDroid-1.0.31.ipa" in workflow and "1.0.30" not in workflow.replace("保留 1.0.30", "").replace("1.0.30 已知", "").replace("回滚 1.0.28", "").replace("1.0.29 回归", "").replace("1.0.30 已修复", "").replace("回滚 1.0.30/", ""))
 check("131 version template", '"latest":"1.0.31"' in template and '"build":32' in template)
 
