@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.36.ipa as
-# the zcdroid-1.0.36 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.37.ipa as
+# the zcdroid-1.0.37 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.36.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.37.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.36 build report"
+            echo "## ZC Droid core 1.0.37 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,16 +102,16 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新版本：1.0.36
-          更新时间：2026-12-21 05:55
+          notes = f"""更新版本：1.0.37
+          更新时间：2026-12-21 06:10
 
-          ZC Droid 安卓转译核心 1.0.36（ZC 客体包，com.jonny.zcdroid）。
+          ZC Droid 安卓转译核心 1.0.37（ZC 客体包，com.jonny.zcdroid）。
 
-          修复：
-          - 文字标签裁剪：文本运行进宽测量接口此前是空实现（恒返回 0），导致部分应用的文字布局宽度算错、居中文字被容器裁掉边缘。本版补齐逐字进宽与运行进宽测量，断行测量与整行测量统一计入字距，无墨迹文本（空格等）的边界改报排版前进框。
-          - 长时间运行被杀：1.0.35 已加入标记-清除垃圾回收，本版继续包含（对象分配登记、按可达性回收、内存紧张自动回收）；真机若仍在旧核心上，更新到本版即生效。
+          更新：
+          - 安卓数据目录分离（配合 ZC 2.0.0.57）：安卓应用数据改放 Data/Android/<包名>/，与 iOS 应用的 Data/Application 分开。已装应用在打开时惰性迁移（同卷改名，失败回退旧目录、下次打开重试，数据不丢）；新装应用直接进新目录。核心的安卓设置页（数据大小、清除数据、卸载）同时覆盖新旧两处目录。
+          - 包含 1.0.36 的文字标签裁剪修复与 1.0.35 的标记-清除垃圾回收。
 
-          说明：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；日志 Documents/Logs/zcdroid.log 出现「gc: collected」行即回收生效。回滚 1.0.35/1.0.34/1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
+          说明：本版未经真机测试（CI 构建通过，需 ZC 2.0.0.57 真机验证）；核心低于 1.0.37 时 ZC 保持旧数据布局，更新核心后打开应用即迁移。回滚 1.0.36/1.0.35/1.0.34/1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
 
           构建报告：
           ```
@@ -171,19 +171,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.36
+          name: ZCDroid-1.0.37
           path: |
-            ZCDroid-1.0.36.ipa
+            ZCDroid-1.0.37.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.36
+      - name: Publish GitHub release zcdroid-1.0.37
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.36 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.36 --title "ZC Droid core 1.0.36" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.37 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.37 --title "ZC Droid core 1.0.37" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.36 ZCDroid-1.0.36.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.36 --notes-file notes.md
-          gh release view zcdroid-1.0.36 --json url,assets
+          gh release upload zcdroid-1.0.37 ZCDroid-1.0.37.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.37 --notes-file notes.md
+          gh release view zcdroid-1.0.37 --json url,assets

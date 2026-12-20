@@ -8,7 +8,9 @@
 //   file is absent)
 //     { "package": "com.example.app",
 //       "apkFiles": ["ZCModules/ZCDroid/Apps/com.example.app/base.apk", ...],
-//       "dataDir": "ZCModules/ZCDroid/Apps/com.example.app/data",
+//       "dataDir": "/…/Data/Android/com.example.app",  (ZC 2.0.0.57+: absolute,
+//         the app's data root beside Data/Application; older hosts wrote the
+//         relative "ZCModules/ZCDroid/Apps/com.example.app/data")
 //       "displayName": "Example",                       (optional, loading screen)
 //       "iconPath": "ZCModules/ZCDroid/Apps/com.example.app/icon.png",  (optional)
 //       "edgeBack": false,                              (optional; ignored since 1.0.8, gesture removed)
@@ -466,6 +468,30 @@ final class ZCDroidModel: ObservableObject {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
+    /// The Android data root (core 1.0.36, ZC 2.0.0.57):
+    /// Data/Android, beside the Data/Application the core
+    /// guest's own container sits in. The guest's Documents
+    /// is <root>/Data/Application/<container>/Documents, so
+    /// three steps up is <root>/Data — the same derivation
+    /// for a private or a shared (app-group) container,
+    /// whose trees share the Data/Application shape. ZC
+    /// names each app's folder here by absolute path in
+    /// launch.json; this root is how the core finds the
+    /// same folders on its own (settings page, dataDir-less
+    /// fallback).
+    nonisolated static var androidDataRoot: URL {
+        documents
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Android", isDirectory: true)
+    }
+
+    /// One package's Android data folder under the root.
+    nonisolated static func androidDataDir(package: String) -> URL {
+        androidDataRoot.appendingPathComponent(package, isDirectory: true)
+    }
+
     /// Scan-cache helpers (1.0.29). The cache file lives with the core's
     /// other state; entries are pruned to the newest handful.
     /// The key carries a scan-logic version, NOT the core version: keying on
@@ -765,8 +791,15 @@ final class ZCDroidModel: ObservableObject {
         let dataDir: String
         if let dataDirRel, !dataDirRel.isEmpty {
             // ZC's dataDir is authoritative and used exactly as given
-            // (ZC .25: ZCModules/ZCDroid/Apps/<pkg>/data).
+            // (ZC 2.0.0.57+: the absolute Data/Android/<pkg>; ZC .25:
+            // ZCModules/ZCDroid/Apps/<pkg>/data, relative to Documents).
             dataDir = Self.resolve(dataDirRel)
+        } else if FileManager.default.fileExists(atPath: Self.androidDataDir(package: package).path) {
+            // No dataDir in the launch file, but ZC 2.0.0.57 already
+            // migrated this app's data to Data/Android/<pkg>: run on
+            // it, never on a fresh folder that would read as data loss.
+            dataDir = Self.androidDataDir(package: package).path
+            HuskLog.log("zcdroid", "dataDir absent; using migrated Data/Android/\(package)")
         } else {
             // No dataDir in the launch file (legacy writers): keep the data
             // beside the staged APKs under the .25 layout, per engine.

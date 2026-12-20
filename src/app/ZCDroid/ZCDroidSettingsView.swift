@@ -5,7 +5,10 @@
  * clear data, uninstall), the font-size setting, and core version
  * info. Everything reads and writes the core's own Documents state
  * (ZCModules/ZCDroid/Apps/<pkg>/ and settings.json) -- no engine, no
- * JIT, no extra weight.
+ * JIT, no extra weight. App data itself sits at Data/Android/<pkg>
+ * since ZC 2.0.0.57 (core 1.0.36): sizes, clear-data and uninstall
+ * cover that folder and the pre-.57 in-container one alike, so a
+ * not-yet-migrated app is managed exactly where its data still is.
  */
 import SwiftUI
 
@@ -188,6 +191,18 @@ struct ZCDroidSettingsView: View {
         ZCDroidModel.documents.appendingPathComponent("ZCModules/ZCDroid/Apps")
     }
 
+    /// Every folder one package's data may sit in (1.0.36):
+    /// Data/Android/<pkg> (ZC 2.0.0.57+) and the pre-.57
+    /// in-container Apps/<pkg>/data. Sizes sum both;
+    /// clear-data and uninstall remove both, so no layout
+    /// leaves data behind.
+    private func dataDirs(package: String) -> [URL] {
+        [
+            ZCDroidModel.androidDataDir(package: package),
+            appsRoot.appendingPathComponent(package).appendingPathComponent("data"),
+        ]
+    }
+
     private func reloadApps() {
         let fm = FileManager.default
         let kids = (try? fm.contentsOfDirectory(at: appsRoot, includingPropertiesForKeys: nil)) ?? []
@@ -200,7 +215,7 @@ struct ZCDroidSettingsView: View {
             found.append(ZCDroidInstalledApp(
                 package: dir.lastPathComponent,
                 apkSize: (attrs?[.size] as? NSNumber)?.int64Value ?? 0,
-                dataSize: Self.directorySize(dir.appendingPathComponent("data")),
+                dataSize: dataDirs(package: dir.lastPathComponent).reduce(0) { $0 + Self.directorySize($1) },
                 installedAt: attrs?[.modificationDate] as? Date,
                 icon: icon))
         }
@@ -220,6 +235,10 @@ struct ZCDroidSettingsView: View {
     private func uninstall(_ app: ZCDroidInstalledApp) {
         let dir = appsRoot.appendingPathComponent(app.package)
         try? FileManager.default.removeItem(at: dir)
+        // The data at Data/Android/<pkg> (1.0.36) goes
+        // with the staged copy: an uninstall leaves no
+        // orphaned Android data behind.
+        try? FileManager.default.removeItem(at: ZCDroidModel.androidDataDir(package: app.package))
         ZCDroidModel.pruneScanCache(package: app.package)
         HuskLog.log("settings", "uninstalled \(app.package)")
         reloadApps()
@@ -227,9 +246,13 @@ struct ZCDroidSettingsView: View {
     }
 
     private func clearData(_ app: ZCDroidInstalledApp) {
-        let data = appsRoot.appendingPathComponent(app.package).appendingPathComponent("data")
-        try? FileManager.default.removeItem(at: data)
-        try? FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        // Both layouts (1.0.36), recreated empty: whichever
+        // folder the next launch resolves, it starts clean
+        // instead of resurrecting the copy left behind.
+        for data in dataDirs(package: app.package) {
+            try? FileManager.default.removeItem(at: data)
+            try? FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        }
         HuskLog.log("settings", "cleared data of \(app.package)")
         reloadApps()
         showToast("已清除 \(app.package) 的数据")
