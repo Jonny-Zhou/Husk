@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.30.ipa as
-# the zcdroid-1.0.30 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.31.ipa as
+# the zcdroid-1.0.31 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.30.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.31.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.30 build report"
+            echo "## ZC Droid core 1.0.31 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,19 +102,24 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 21:35
+          notes = f"""更新时间：2026-12-20 21:55
 
-          ZC Droid 安卓转译核心 1.0.30（ZC 客体包，com.jonny.zcdroid）。
+          ZC Droid 安卓转译核心 1.0.31（ZC 客体包，com.jonny.zcdroid）。
 
-          修复：
-          - 应用卡在启动界面（1.0.29 回归，真机日志定位）：运行时准备线程等待 JIT 映射时用错了等待方式——映射只在加载库时打开，等待方与打开方互相等死，运行时永远就绪不了，所有安卓应用卡在「正在启动…」。改为准备线程主动打开映射并重试到认领完成；同时补上数据目录先行设置（libart 写入不再落到沙盒拒绝的临时路径）、启动完成门（运行时全部就绪才放行应用）、等待点日志命名（卡住时日志能直接指出卡在哪段）。JIT 认领、识别缓存、运行时并行预备等启动优化保留。
-          - 框架类预热改单线程并在应用放行前完成：并发类初始化可能形成互相等待的环路；另加环路兜底，两个线程互相等待对方的类初始化时自动打破等待并记录日志，不再永久卡死。
-          - 老应用联网兜底：未设置超时的 HTTP 请求默认 5 秒连接、10 秒读取超时，服务器早已停服的老游戏不再因更新检查堵死主线程卡在启动界面。
-          - 方法签名缓存竞态：多线程同时链接类时签名缓存改为原子发布，消除偶发空指针风险。
-          - 首帧判定补全：WebView 内容计入首帧；画面已在呈现但首帧信号未到时自动撤下启动界面，不再遮住已启动的应用。
-          - 保留 1.0.29 全部优化与 1.0.28 全部修复：启动并行化与分段计时、横屏方向、应用互读、旋转稳定、中文字体、字体大小、内建设置页、微信 hook 备份头调用、视频解码、ES 密度判定、画面卡住看门狗与恢复、版本兼容门。
+          修复（32 位老游戏适配，以《奶牛大战外星人》为基准逐项定位）：
+          - 32 位原生库的静态构造函数此前从不运行，游戏的全局对象（引擎单例）没有构造，场景永不创建、首帧永不出现。现按库顺序真正执行全部构造函数并记录日志。
+          - C++ 运行时补齐：operator new/delete、静态局部初始化守卫、纯虚调用处理。此前所有 C++ 分配返回空指针且对象互相覆盖，单例与调度器状态全乱。
+          - 文件与压缩桥补齐：stdio 全家（含旧版 bionic 的 __sF/__srget/__swbuf 内部入口）、zlib inflate/deflate 与 gz 家族、stat 结构回填、ctype 真表。此前游戏读不到任何资源（zip 打开失败、解压不出数据、纹理路径被空表截断）。
+          - 原生 GLES1 桥：50 个 gl* 入口按签名封送到 ANGLE ES1 前端（浮点位模式、指针与出参、客户端顶点数组、字符串返回、帧缓冲扩展名映射）。此前全部是空操作，画面必然黑屏。
+          - 导入与 JNI 槽位分离：真实导入曾越过 JNI 表基址被误路由成 JNI 调用（含误触发 ThrowNew 毒化后续调用）。JNI 槽移到 4096 起，JavaVM 补 Attach/Detach。
+          - 跨库符号重绑定：依赖库晚于引用库映射时，此前被 stub 的符号在新库映射后自动重绑到真实实现。
+          - 指令预算改墙钟上限（25 秒）并记录截断点：此前每次原生调用 200 万条指令硬截断，游戏初始化（纹理预载、脚本执行）在中途被静默砍掉。
+          - 解释器修正：Thumb-16 半字/有符号加载存储误译（PNG/JPEG 解码像素写坏、STRH 按字写踩相邻字节）、CLZ 缺失（整数除法错误）、ARM 双字加载存储、Thumb-32 除法与数据处理标志位、条件宽跳转、跳转表、符号扩展与字节反转。
+          - JNI 补齐：V/A 变体调用（老游戏实际走的变体此前全部空转）、数组区读写与数组创建、字段访问全类型、非虚拟调用；原生方法栈上参数错位修正（触摸 Y 恒为 0、多参方法参数错乱）；64 位返回值高字不再丢失。
+          - setjmp/longjmp 用解释器寄存器快照实现（图片解码错误处理与脚本错误路径依赖它）；realloc 真正拷贝旧数据；静态初始化的互斥锁首次使用时自动建宿主锁；libm、时间、字符串、随机数等常用库函数补齐。
+          - 保留 1.0.30 全部修复与优化：启动卡死回归修复、框架预热顺序化、HTTP 默认超时、启动并行化、横屏方向、应用互读、旋转稳定、中文字体、字体大小、内建设置页、视频解码、版本兼容门。
 
-          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.29 已知卡启动请勿停留，回滚 1.0.28（电视应用可开）/1.0.27/1.0.22 保留。
+          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；回滚 1.0.30/1.0.28（电视应用可开）/1.0.27/1.0.22 保留，1.0.29 已知卡启动请勿停留。
 
           构建报告：
           ```
@@ -149,7 +154,12 @@ jobs:
           except Exception:
               prev = None
           if prev:
-              size_line = f"文件大小：{size/1000000:.1f} MB（较上版 {(size-prev)/1000000:+.1f} MB）"
+              d = size - prev
+              if abs(d) < 50000:
+                  dtxt = f"{d/1000:+.1f} KB" if abs(d) >= 1000 else f"{d:+d} B"
+              else:
+                  dtxt = f"{d/1000000:+.1f} MB"
+              size_line = f"文件大小：{size/1000000:.1f} MB（较上版 {dtxt}）"
           else:
               size_line = f"文件大小：{size/1000000:.1f} MB"
           lines = open("notes.md").read().split("\n")
@@ -163,19 +173,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.30
+          name: ZCDroid-1.0.31
           path: |
-            ZCDroid-1.0.30.ipa
+            ZCDroid-1.0.31.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.30
+      - name: Publish GitHub release zcdroid-1.0.31
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.30 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.30 --title "ZC Droid core 1.0.30" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.31 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.31 --title "ZC Droid core 1.0.31" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.30 ZCDroid-1.0.30.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.30 --notes-file notes.md
-          gh release view zcdroid-1.0.30 --json url,assets
+          gh release upload zcdroid-1.0.31 ZCDroid-1.0.31.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.31 --notes-file notes.md
+          gh release view zcdroid-1.0.31 --json url,assets
