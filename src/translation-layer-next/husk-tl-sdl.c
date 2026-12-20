@@ -775,8 +775,12 @@ int tl_manifest_orientation(const char *apk)
     }
     if (owned) free((void *)data);
     tl_zip_close(&z);
-    if (launcher_class != -2) return launcher_class;
-    return first_locked;
+    int cls = launcher_class != -2 ? launcher_class : first_locked;
+    /* A TV app (leanback feature or LEANBACK_LAUNCHER) lays out for a television: unless its
+     * launcher explicitly declares portrait, it is landscape-only. Left to follow the window it
+     * takes a portrait surface on a phone and its TV layout is squeezed into it (MarcoTV). */
+    if (cls != 1 && tl_manifest_is_tv(apk)) return 0;
+    return cls;
 }
 
 /* The highest OpenGL ES version the manifest's <uses-feature android:glEsVersion> asks for (0x00030002 for 3.2), 0 if none. */

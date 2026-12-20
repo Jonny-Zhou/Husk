@@ -168,7 +168,7 @@ enum HuskLog {
             log("boot", "previous run: no death marker (first run with markers, or marker lost)")
         } else if previousMarker.hasPrefix("clean") {
             log("boot", "previous run ended cleanly (\(previousMarker))")
-        } else if previousMarker.hasPrefix("crash") {
+        } else if previousMarker.hasPrefix("fatal") || previousMarker.hasPrefix("crash") {
             log("boot", "previous run crashed (\(previousMarker)); see zcdroid-prev.log tail")
         } else {
             log("boot", "previous run died WITHOUT a crash handler (\(previousMarker)) -- SIGKILL: jetsam, watchdog, or host kill; last heartbeat in zcdroid-prev.log bounds the time and footprint")
@@ -198,6 +198,16 @@ enum HuskLog {
         log("boot", "clean exit (\(why))")
         flushNow()
         writeMarker("clean \(why)")
+    }
+
+    /// Record an unrecoverable app crash (the Java main thread died on an
+    /// uncaught exception, or a native fatal): the marker's "fatal" prefix
+    /// is the host's signal to stop relaunching this app instead of
+    /// loop-restarting a crasher. The caller exits right after.
+    static func markFatalExit(_ why: String) {
+        log("boot", "fatal exit (\(why))")
+        flushNow()
+        writeMarker("fatal \(why)")
     }
 
     /// Heartbeat (1.0.11): one fsync'd line every ~2 s with uptime, engine
@@ -447,7 +457,7 @@ enum HuskLog {
                 // Death marker: fsync'd, so the next boot can tell a handled
                 // crash from a SIGKILL even if the log tail is lost.
                 if HuskLog.rawMarkerFD >= 0 {
-                    let marker = "crash signal=\(received)"
+                    let marker = "fatal crash signal=\(received)"
                     marker.withCString { p in
                         _ = lseek(HuskLog.rawMarkerFD, 0, SEEK_SET)
                         _ = write(HuskLog.rawMarkerFD, p, strlen(p))

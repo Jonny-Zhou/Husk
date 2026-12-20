@@ -39,6 +39,7 @@ static struct {
     int32_t q[4096]; int qn;                    /* packed input events: phase, id, x bits, y bits */
     atomic_ulong frames;
     atomic_bool ended, paused, render_requested, force_present, gl_surface_recreated, app_done, gl_done;
+    char fatal_reason[256];   /* set when ended: why the app's main thread died, for the host's death marker */
     jobj *gl_view, *gl_renderer;
     int gl_version;
     pthread_t gl_thread, app_thread;
@@ -1224,6 +1225,7 @@ static void *app_main(void *arg)
     if (!ok) {
         char buf[800];
         tl_log_line("javaapp: the app's main thread ended with %s", tl_dvm_describe_pending(buf, sizeof(buf)) ? buf : "?");
+        snprintf(A.fatal_reason, sizeof(A.fatal_reason), "java %s", buf);
         log_pending_stack();
         atomic_store(&A.ended, true);
     }
@@ -1339,3 +1341,4 @@ void tl_javaapp_set_paused(bool p)
 }
 unsigned long tl_javaapp_frames(void) { return atomic_load(&A.frames); }
 bool tl_javaapp_ended(void) { return atomic_load(&A.ended); }
+const char *tl_javaapp_fatal_reason(void) { return A.fatal_reason[0] ? A.fatal_reason : "java main thread ended"; }

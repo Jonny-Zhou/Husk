@@ -42,6 +42,11 @@ public final class ViewTreeObserver {
 
         public Object[] getArray() { return mData; }
 
+        /** AOSP's iteration bracket: start() hands out the snapshot, end() closes the bracket. */
+        public Object[] start() { return mData; }
+
+        public void end() { }
+
         public void clear() { mData = new Object[0]; }
 
         public boolean contains(T item) {

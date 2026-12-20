@@ -87,6 +87,11 @@ void husk_java_set_locale(const char *tag);
    horizontal accuracy in metres, fix time in epoch milliseconds. Call whenever a
    fix arrives; never called when iOS location is not authorized for the host. */
 void husk_java_set_location(double latitude, double longitude, double accuracy, long long time_ms);
+/* 1 once the Java app's main thread has died on an uncaught exception (an app crash, not a clean
+   finish): the host records a fatal death marker with husk_java_fatal_reason() and exits, so the
+   container does not relaunch-loop a crashing app. */
+int husk_java_ended(void);
+const char *husk_java_fatal_reason(void);
 void husk_java_insert_text(const char *utf8);
 void husk_java_delete_backward(void);
 void husk_java_text_action(void);

@@ -501,7 +501,18 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     private func updateStats() {
         applyAppearance()
-        if engine == .java { Self.pollBarSample() }
+        if engine == .java {
+            Self.pollBarSample()
+            // The app's main thread died on an uncaught exception: an app
+            // crash, unrecoverable in this process. Mark it fatal (the
+            // host stops relaunching instead of loop-restarting a crasher)
+            // and exit promptly rather than lingering as a zombie window.
+            if husk_java_ended() != 0 {
+                let reason = husk_java_fatal_reason().map { String(cString: $0) } ?? "java main thread ended"
+                HuskLog.markFatalExit(reason)
+                exit(70)
+            }
+        }
         lastFramesSample = husk_unity_frames()
         HuskLog.heartbeat(frames: lastFramesSample)
         var p = husk_unity_perf()

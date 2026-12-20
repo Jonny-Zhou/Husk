@@ -554,6 +554,15 @@ static bool attach(tl_jclass *jc)
 
 /* ---- lookups */
 
+/* Method names newer libcore renamed: an app compiled against the public name must still resolve
+ * on the jar this core ships. Unsafe.copyMemory(Object,J,Object,J,J) is copyMemory0 here. */
+static const char *dvm_method_alias(dvm_class *c, const char *name, const char *sig)
+{
+    if (c && !strcmp(c->name, "sun/misc/Unsafe") && !strcmp(name, "copyMemory")
+        && !strcmp(sig, "(Ljava/lang/Object;JLjava/lang/Object;JJ)V")) return "copyMemory0";
+    return NULL;
+}
+
 dvm_method *dvm_find_method(dvm_class *c, const char *name, const char *sig, bool want_static)
 {
     for (dvm_class *k = c; k; k = k->super) {
@@ -574,6 +583,8 @@ dvm_method *dvm_find_method(dvm_class *c, const char *name, const char *sig, boo
             dvm_method *m = dvm_find_method(ic, name, sig, false);
             if (m) return m;
         }
+    const char *alias = dvm_method_alias(c, name, sig);
+    if (alias) return dvm_find_method(c, alias, sig, false);
     return NULL;
 }
 
@@ -598,6 +609,10 @@ dvm_method *dvm_find_virtual(tl_jclass *receiver, const char *name, const char *
             if (m && !(m->flags & 0x400)) return m;
             if (m && !abstract_hit) abstract_hit = m;
         }
+    if (!abstract_hit) {
+        const char *alias = dvm_method_alias(c, name, sig);
+        if (alias) return dvm_find_virtual(receiver, alias, sig);
+    }
     return abstract_hit;
 }
 

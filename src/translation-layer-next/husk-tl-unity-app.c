@@ -573,6 +573,8 @@ void husk_java_set_night_mode(int night)
     if (java_running()) tl_javaapp_set_night_mode(g_java_night);
 }
 void husk_java_resize(int width, int height) { if (java_running()) tl_javaapp_resize(width, height); }
+int husk_java_ended(void) { bool tl_javaapp_ended(void); return tl_javaapp_ended() ? 1 : 0; }
+const char *husk_java_fatal_reason(void) { const char *tl_javaapp_fatal_reason(void); return tl_javaapp_fatal_reason(); }
 void husk_java_set_locale(const char *tag) { tl_set_locale_override(tag); }
 void husk_java_set_location(double latitude, double longitude, double accuracy, long long time_ms) { tl_set_host_location(latitude, longitude, accuracy, time_ms); }
 void husk_java_insert_text(const char *utf8) { if (java_running()) tl_javaapp_text(utf8); }

@@ -2943,6 +2943,16 @@ static bool fetch_from_dirs(const char *name, bool app, uint8_t **file, size_t *
     return false;
 }
 
+/* Whether bytes could be a library this loader maps: a 64-bit little-endian AArch64 ELF, or a
+ * 32-bit ARM ELF for the translator. Anything else (a packed stub, a text file) is not a load
+ * candidate, however it was found. */
+static bool tl_ld_bytes_loadable(const uint8_t *file, size_t flen)
+{
+    if (tl_a32_is_elf(file, flen)) return true;
+    if (flen < 64 || memcmp(file, "\x7f" "ELF", 4) != 0) return false;
+    return file[4] == 2 && file[5] == 1 && (file[18] | (file[19] << 8)) == 183;   /* ELF64, little-endian, EM_AARCH64 */
+}
+
 /* A path inside one of the runtime's folders: libcore's Runtime.loadLibrary0 hands nativeLoad the full path of the APEX's copy. */
 static bool in_system_dir(const char *path)
 {
@@ -2967,15 +2977,29 @@ static tl_lib *load_locked(const char *name, int depth, bool system)
     uint8_t *file; size_t flen;
     bool got = false;
     if (!system) {
-        /* the app's: its APKs, a path it names, the folders it unpacked libraries into; then the runtime's */
-        got = fetch_from_apks(base_name(name), &file, &flen);
-        if (!got && fetch_from_file(name, &file, &flen)) {
-            got = true;
-            /* a library the app unpacked itself (SoLoader's Superpack, an update): what it needs is next to it */
-            char dir[1024]; snprintf(dir, sizeof(dir), "%s", name);
-            char *sl = strrchr(dir, '/'); if (sl && sl != dir) { *sl = 0; add_search_dir(dir, true); }
+        /* the app's: a path it names (System.load loads exactly that file), its APKs, the folders it
+         * unpacked libraries into; then the runtime's. A candidate whose bytes are not an ELF image
+         * at all (WeChat's CSO stub libapp.so is 21 bytes of CSOS magic; the real library is the one
+         * its CsoLoader decompressed to a file) is passed over for the next source instead of
+         * shadowing the app's own copy and failing the load. */
+        if (strchr(name, '/') && fetch_from_file(name, &file, &flen)) {
+            if (tl_ld_bytes_loadable(file, flen)) {
+                got = true;
+                /* a library the app unpacked itself (SoLoader's Superpack, an update): what it needs is next to it */
+                char dir[1024]; snprintf(dir, sizeof(dir), "%s", name);
+                char *sl = strrchr(dir, '/'); if (sl && sl != dir) { *sl = 0; add_search_dir(dir, true); }
+            } else free(file);
         }
-        if (!got) got = fetch_from_dirs(name, true, &file, &flen);
+        if (!got && fetch_from_apks(base_name(name), &file, &flen)) {
+            if (tl_ld_bytes_loadable(file, flen)) got = true;
+            else { tl_log_line("ld: %s in the APK is not an ELF image (a packed stub?); trying the app's own copy", base_name(name)); free(file); }
+        }
+        if (!got && !strchr(name, '/') && fetch_from_file(name, &file, &flen)) {
+            if (tl_ld_bytes_loadable(file, flen)) got = true; else free(file);
+        }
+        if (!got && fetch_from_dirs(name, true, &file, &flen)) {
+            if (tl_ld_bytes_loadable(file, flen)) got = true; else free(file);
+        }
         if (!got && (L = find_loaded_ns(name, NS_SYSTEM))) return L;
     }
     if (!got && system && strchr(name, '/')) got = fetch_from_file(name, &file, &flen);
