@@ -129,6 +129,44 @@ jobs:
           """
           open("notes.md", "w").write(notes)
           PY
+      - name: Insert file-size line into release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          # 文件大小行（Jonny 2026-12-20）：「更新时间」下一行加本版大小与较上版增减
+          import glob, json, os, re, subprocess
+          ipas = sorted(glob.glob("ZCDroid-*.ipa"))
+          assert ipas, "no core IPA found"
+          ipa = ipas[-1]
+          size = os.path.getsize(ipa)
+          m = re.search(r"ZCDroid-(.+)\.ipa$", ipa)
+          cur_tag = "zcdroid-" + m.group(1) if m else ""
+          prev = None
+          try:
+              out = subprocess.check_output(["gh", "api", "repos/Jonny-Zhou/Husk/releases?per_page=30"], text=True)
+              for r in json.loads(out):
+                  if r["tag_name"].startswith("zcdroid-") and r["tag_name"] != cur_tag:
+                      for a in r["assets"]:
+                          if a["name"].endswith(".ipa"):
+                              prev = a["size"]
+                              break
+                  if prev:
+                      break
+          except Exception:
+              prev = None
+          if prev:
+              size_line = f"文件大小：{size/1000000:.1f} MB（较上版 {(size-prev)/1000000:+.1f} MB）"
+          else:
+              size_line = f"文件大小：{size/1000000:.1f} MB"
+          lines = open("notes.md").read().split("\n")
+          if len(lines) > 1 and lines[1].startswith("文件大小："):
+              lines[1] = size_line
+          else:
+              lines.insert(1, size_line)
+          open("notes.md", "w").write("\n".join(lines))
+          print(size_line)
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
