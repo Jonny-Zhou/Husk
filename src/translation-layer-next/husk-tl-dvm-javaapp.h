@@ -63,6 +63,11 @@ void tl_javaapp_resize(int width, int height);
 /* Night mode flipped on the phone: the app's configuration follows. */
 void tl_javaapp_set_night_mode(bool night);
 unsigned long tl_javaapp_frames(void);
+/* True once a frame with actual content has been presented (1.0.29). */
+bool tl_javaapp_first_frame(void);
+/* The runtime-ready gate (1.0.29): 0 preparing, 1 ready, 2 failed. The
+ * app thread waits for 1 before running app code. */
+void tl_javaapp_set_runtime_state(int state);
 bool tl_javaapp_ended(void);
 /* Why the app ended fatally (uncaught exception on its main thread); valid once tl_javaapp_ended(). */
 const char *tl_javaapp_fatal_reason(void);

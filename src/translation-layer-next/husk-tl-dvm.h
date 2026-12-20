@@ -26,6 +26,22 @@ extern "C" {
 
 /* Start the runtime with these boot class path entries (.jar/.apk/.dex files, searched in order). Call after tl_jni_init. */
 bool tl_dvm_start(const char *const *boot, int nboot);
+/* The two halves of tl_dvm_start (1.0.29): open_boot only indexes the boot
+ * DEXes (pure data work, safe before the JIT region is claimed);
+ * finish_start links the core classes and brings up ART support (the
+ * libart load inside waits for executable memory). Splitting them lets
+ * the caller overlap DEX indexing with the JIT claim. tl_dvm_start is
+ * open_boot + finish_start. */
+bool tl_dvm_open_boot(const char *const *boot, int nboot);
+bool tl_dvm_finish_start(void);
+/* Milliseconds since this process first asked (the boot clock every
+ * startup stage logs against, 1.0.29). */
+long tl_boot_elapsed_ms(void);
+/* Link (and, for the pure-data subset, initialise) the framework classes
+ * startup always touches, on worker threads, so the app thread finds
+ * them ready (1.0.29). Fire-and-forget; safe to call once after
+ * tl_dvm_finish_start. */
+void tl_dvm_prewarm_hot(void);
 /* True when a boot/app dex already defines this JNI class name (no <clinit>). */
 bool tl_dvm_defines_class(const char *jni_name);
 /* Add an app's DEX files (every classesN.dex in the APK), after the boot class path. */

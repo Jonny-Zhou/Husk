@@ -251,11 +251,22 @@ static bool manifest_launcher_activity(const char *apk, const char *package, cha
  * Start the Dalvik runtime on the bundled boot class path (libcore, ICU, conscrypt and Husk's framework) and load libcore's
  * natives. Java recursion is C recursion in the interpreter, and class initialisation runs deep, so this runs on its own
  * thread with a big stack rather than on the launch thread.
+ *
+ * 1.0.29: the boot is split so it can run ahead of the launch
+ * (husk_java_prepare): DEX indexing needs no executable memory and
+ * overlaps the host's JIT claim; the libart load inside finish_start
+ * waits for the mapping itself. When the launch arrives, the runtime
+ * is usually already ready and the app thread's gate (dvm-android.c)
+ * passes at once. The inline path (no prepare call) runs the same
+ * steps on the launch thread's join, as before.
  */
-static void *java_boot(void *arg)
+static atomic_int g_java_prepare_state;   /* 0 idle, 1 running, 2 done */
+static bool g_java_prepare_ok;
+static char g_java_prepare_data[1200];
+
+static bool java_boot_run(const char *data_dir)
 {
-    bool *ok = arg;
-    if (tl_dvm_running()) { *ok = true; return NULL; }
+    if (tl_dvm_running()) { tl_javaapp_set_runtime_state(1); return true; }
     const char *r = g_java_root;
     static char paths[20][1200];
     const char *boot[20];
@@ -265,10 +276,11 @@ static void *java_boot(void *arg)
     snprintf(v, sizeof(v), "%s/com.android.art", r); setenv("ANDROID_ART_ROOT", v, 1);
     snprintf(v, sizeof(v), "%s/com.android.i18n", r); setenv("ANDROID_I18N_ROOT", v, 1);
     snprintf(v, sizeof(v), "%s/com.android.tzdata", r); setenv("ANDROID_TZDATA_ROOT", v, 1);
-    snprintf(v, sizeof(v), "%s", A.data); setenv("ANDROID_ROOT", v, 1);
-    snprintf(v, sizeof(v), "%s", A.data); setenv("ANDROID_DATA", v, 1);
+    snprintf(v, sizeof(v), "%s", data_dir); setenv("ANDROID_ROOT", v, 1);
+    snprintf(v, sizeof(v), "%s", data_dir); setenv("ANDROID_DATA", v, 1);
     tl_jni_init();
-    if (!tl_dvm_start(boot, nb)) { tl_log_line("java: the runtime did not start"); *ok = false; return NULL; }
+    if (!tl_dvm_open_boot(boot, nb)) { tl_log_line("java: the runtime did not start"); tl_javaapp_set_runtime_state(2); return false; }
+    if (!tl_dvm_finish_start()) { tl_log_line("java: the runtime did not start"); tl_javaapp_set_runtime_state(2); return false; }
     snprintf(v, sizeof(v), "%s/com.android.i18n/lib64", r); tl_ld_add_search_dir(v);
     snprintf(v, sizeof(v), "%s/com.android.conscrypt/lib64", r); tl_ld_add_search_dir(v);
     snprintf(v, sizeof(v), "%s/com.android.art/lib64", r);
@@ -277,8 +289,41 @@ static void *java_boot(void *arg)
         snprintf(v, sizeof(v), "%s/aosp/lib64", r); tl_ld_add_search_dir(v);
         snprintf(v, sizeof(v), "%s/lib64", r); tl_ld_add_search_dir(v);
     }
-    *ok = true;
+    tl_javaapp_set_runtime_state(1);
+    tl_log_line("boot: stage=natives-ready t=%ldms", tl_boot_elapsed_ms());
+    tl_dvm_prewarm_hot();
+    return true;
+}
+
+static void *java_boot(void *arg)
+{
+    bool *ok = arg;
+    *ok = java_boot_run(A.data);
     return NULL;
+}
+
+static void *java_prepare_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("husk-java-prepare");
+    g_java_prepare_ok = java_boot_run(g_java_prepare_data);
+    atomic_store(&g_java_prepare_state, 2);
+    tl_log_line("boot: stage=java-prepare-done t=%ldms ok=%d", tl_boot_elapsed_ms(), g_java_prepare_ok ? 1 : 0);
+    return NULL;
+}
+
+void husk_java_prepare(const char *data_dir)
+{
+    if (!g_java_root[0]) { tl_log_line("java: prepare skipped (no runtime folder set)"); return; }
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_java_prepare_state, &expected, 1)) return;
+    snprintf(g_java_prepare_data, sizeof(g_java_prepare_data), "%s", data_dir ? data_dir : "");
+    tl_log_line("boot: stage=java-prepare-start t=%ldms", tl_boot_elapsed_ms());
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+    pthread_t t;
+    if (pthread_create(&t, &at, java_prepare_thread, NULL) == 0) pthread_detach(t);
+    else { atomic_store(&g_java_prepare_state, 0); tl_log_line("java: prepare thread did not start; the launch will boot inline"); }
+    pthread_attr_destroy(&at);
 }
 
 static void *launch_thread(void *arg)
@@ -344,7 +389,15 @@ static void *launch_thread(void *arg)
     } else if (A.engine == ENGINE_JAVA) {
         tl_log_line("java: starting %s as %s, %dx%d (runtime %s)", A.apk, A.package, A.width, A.height, g_java_root);
         ok = false;
-        if (g_java_root[0]) {
+        /* ANGLE's dlopen overlaps the runtime's natives load (1.0.29);
+         * tl_javaapp_start's own call no-ops once EGL is ready. */
+        if (A.angle[0]) { bool tl_egl_init(const char *, const char *, const char *, int); tl_egl_init(A.angle, NULL, NULL, 0); }
+        if (atomic_load(&g_java_prepare_state) != 0) {
+            /* Prepared ahead of the launch: the app thread gates on the
+             * runtime state, so proceed unless preparation already failed. */
+            ok = !(atomic_load(&g_java_prepare_state) == 2 && !g_java_prepare_ok);
+            tl_log_line("boot: stage=java-launch t=%ldms prepare=%d", tl_boot_elapsed_ms(), atomic_load(&g_java_prepare_state));
+        } else if (g_java_root[0]) {
             pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
             pthread_t t;
             if (pthread_create(&t, &at, java_boot, &ok) == 0) pthread_join(t, NULL);
@@ -420,6 +473,7 @@ static void *launch_thread(void *arg)
         return NULL;
     }
     atomic_store(&A.state, HUSK_UNITY_RUNNING);
+    tl_log_line("boot: stage=engine-running t=%ldms", tl_boot_elapsed_ms());
     pthread_t hb;
     if (pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0) pthread_detach(hb);
     /*
@@ -741,6 +795,13 @@ static unsigned long engine_frames(void)
     return A.engine == ENGINE_JAVA ? tl_javaapp_frames() : A.engine == ENGINE_GAMEMAKER ? tl_gm_frames() : A.engine == ENGINE_FLUTTER ? tl_flutter_frames() : A.engine == ENGINE_GODOT ? tl_godot_frames() : A.engine == ENGINE_GTA ? tl_gta_frames() : A.engine == ENGINE_UE4 ? tl_na_frames() : A.engine == ENGINE_SDL ? tl_sdl_frames() : A.engine == ENGINE_GAMEACTIVITY ? tl_ga_frames() : A.engine == ENGINE_COCOS ? tl_cocos_frames() : tl_unity_frames();
 }
 unsigned long husk_unity_frames(void) { return engine_frames(); }
+int husk_unity_first_frame(void)
+{
+    /* Java reports content frames precisely; the native engines present
+     * only real frames, so their frame counter is the same signal. */
+    if (A.engine == ENGINE_JAVA) return tl_javaapp_first_frame() ? 1 : 0;
+    return engine_frames() > 0 ? 1 : 0;
+}
 void husk_unity_perf_snapshot(husk_unity_perf *out)
 {
     if (A.engine == ENGINE_GAMEACTIVITY || A.engine == ENGINE_SDL || A.engine == ENGINE_UE4 || A.engine == ENGINE_GTA || A.engine == ENGINE_FLUTTER || A.engine == ENGINE_JAVA) {

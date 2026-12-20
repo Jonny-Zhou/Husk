@@ -1542,6 +1542,10 @@ final class TLUnityModel: ObservableObject {
     nonisolated(unsafe) static weak var active: TLUnityModel?
     @Published var state: Int32 = 0
     @Published var frames: UInt = 0
+    /// A frame with actual content has been presented (1.0.29): the run
+    /// view's loading overlay lifts on this instead of leaving the user
+    /// staring at a black surface while the app initialises.
+    @Published var firstFrame = false
     @Published var logText = ""
     /// A swap is blocked in ANGLE and recovery is walking its ladder: the
     /// run view shows a "recovering" pill instead of silent black.
@@ -1605,6 +1609,10 @@ final class TLUnityModel: ObservableObject {
         ticks += 1
         state = husk_unity_state()
         frames = husk_unity_frames()
+        if !firstFrame, husk_unity_first_frame() != 0 {
+            firstFrame = true
+            HuskLog.bootStage("first-frame")
+        }
         if frames != lastFrames {
             lastFrames = frames
             lastAdvance = Date()
@@ -1633,15 +1641,17 @@ final class TLUnityModel: ObservableObject {
                 firstFrameDumped = true
                 HuskLog.log("surface", "first-frame stall dump: frames=0 attempts=\(tl_egl_swap_attempts()) completed=\(tl_egl_swap_completed()) skipped=\(tl_egl_swap_skipped()) inflightMs=\(inflightMs) presentFailed=\(tl_egl_present_failed()) jitHeld=\(husk_ios_jit_mapping_held())")
             }
-            // No first frame in 45 s and not even a swap attempted: the
-            // engine is wedged before its render loop (guest init deadlock,
-            // a loader wait). Declare startup failure and exit cleanly
-            // (retryable) -- the alternative is the silent black screen
-            // this line exists to kill. Swaps attempted but skipped (layer
-            // not presentable) or in flight are the present path's
-            // business, not this one's.
-            if frames == 0, Date().timeIntervalSince(launchAt) > 45,
-               tl_egl_swap_attempts() == 0, inflightMs == 0, !presentFailed {
+            // No first frame in 45 s and nothing beyond the initial clear
+            // ever presented: the engine is wedged before its render loop
+            // (guest init deadlock, a loader wait). Declare startup
+            // failure and exit cleanly (retryable) -- the alternative is
+            // the silent black screen this line exists to kill. Swaps in
+            // flight or repeatedly skipped (layer not presentable) are
+            // the present path's business, not this one's; the initial
+            // clear swap (1.0.29) completes once and must not mask a
+            // wedge, hence completed <= 1 rather than attempts == 0.
+            if frames == 0, !firstFrame, Date().timeIntervalSince(launchAt) > 45,
+               tl_egl_swap_completed() <= 1, inflightMs == 0, !presentFailed {
                 presentFailed = true
                 HuskLog.log("surface", "startup failure: no first frame in 45s and no swap attempted (jitHeld=\(husk_ios_jit_mapping_held())); exiting cleanly in 2s")
                 framesAtFailure = frames

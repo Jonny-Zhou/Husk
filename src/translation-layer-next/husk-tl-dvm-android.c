@@ -41,6 +41,8 @@ static struct {
     int32_t q[4096]; int qn;                    /* packed input events: phase, id, x bits, y bits */
     atomic_ulong frames;
     atomic_bool ended, paused, render_requested, force_present, gl_surface_recreated, app_done, gl_done;
+    atomic_bool first_content;   /* a frame with actual content has been presented (1.0.29): the host's loading overlay lifts on this, not on the initial clear */
+    atomic_int runtime_state;    /* 0: the Dalvik runtime is still preparing, 1: ready, 2: failed (1.0.29 prepare gate) */
     char fatal_reason[256];   /* set when ended: why the app's main thread died, for the host's death marker */
     jobj *gl_view, *gl_renderer;
     int gl_version;
@@ -1269,7 +1271,13 @@ static void *gl_main(void *arg)
         uint64_t q = app_frame_seq();
         bool app_fresh = q != app_seq;
         app_seq = q;
-        if (drew || fresh || app_fresh || atomic_exchange(&A.force_present, false)) {
+        /* Content vs the initial clear (1.0.29): the render thread presents
+         * a clear frame immediately (force_present at start) so the surface
+         * is live from the first tick, but only a frame carrying actual
+         * content counts as a frame -- the host's loading overlay and the
+         * no-first-frame watchdog key off content, not the clear. */
+        bool content = drew || fresh || app_fresh;
+        if (content || atomic_exchange(&A.force_present, false)) {
             makeCurrent(dpy, surf, surf, ui);
             if (!app) { clearColor(0, 0, 0, tl_web_any_visible() && !app_frame_on() ? 0 : 1); clear(0x4000); }     /* web views show through from under the screen */
             if (!app) app_frame_draw(&appov, &appup, A.cfg.width, A.cfg.height);
@@ -1291,7 +1299,13 @@ static void *gl_main(void *arg)
                 if (tl_ui_has_frame()) ov_draw(&ov, A.cfg.width, A.cfg.height);
                 swapBuffers(dpy, surf);
             }
-            atomic_fetch_add(&A.frames, 1);
+            if (content) {
+                atomic_fetch_add(&A.frames, 1);
+                if (!atomic_exchange(&A.first_content, true)) {
+                    long tl_boot_elapsed_ms(void);
+                    tl_log_line("boot: stage=first-frame t=%ldms", tl_boot_elapsed_ms());
+                }
+            }
         }
         next += 1000000000ll / 60;
         int64_t late = now_ns() - next;
@@ -1404,11 +1418,31 @@ static void log_pending_stack(void)
     }
 }
 
+/* The runtime-ready gate (1.0.29): the runtime prepares on its own
+ * thread (husk_java_prepare) while this driver parses the manifest,
+ * brings EGL up and loads resources; the app's main thread waits here
+ * for the natives instead of the whole launch serialising on them. */
+void tl_javaapp_set_runtime_state(int state) { atomic_store(&A.runtime_state, state); }
+
 static void *app_main(void *arg)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
     (void)arg;
     pthread_setname_np("main");
+    {
+        long tl_boot_elapsed_ms(void);
+        long from = tl_boot_elapsed_ms();
+        while (atomic_load(&A.runtime_state) == 0 && tl_boot_elapsed_ms() - from < 60000) usleep(2000);
+        if (atomic_load(&A.runtime_state) != 1) {
+            tl_log_line("javaapp: the Dalvik runtime did not become ready (state=%d after %ldms)", atomic_load(&A.runtime_state), tl_boot_elapsed_ms() - from);
+            snprintf(A.fatal_reason, sizeof(A.fatal_reason), "java runtime failed to start");
+            atomic_store(&A.ended, true);
+            atomic_store(&A.app_done, true);
+            return NULL;
+        }
+        if (tl_boot_elapsed_ms() - from >= 100)
+            tl_log_line("boot: stage=runtime-waited t=%ldms waited=%ldms", tl_boot_elapsed_ms(), tl_boot_elapsed_ms() - from);
+    }
     jvalue r;
     bool ok = false;
     if (tl_dvm_defines_class("husk/AppRunner")) {
@@ -1449,6 +1483,8 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     atomic_store(&A.ended, false);
     atomic_store(&A.paused, false);
     atomic_store(&A.frames, 0);
+    atomic_store(&A.first_content, false);
+    atomic_store(&A.force_present, true);   /* present a clear frame at once; the host overlay covers it until first content (1.0.29) */
     A.qn = 0; A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL; A.gl_started = false;
     /* stores into a library's executable view (data sharing a page with its code, as Unity's does) go through the writable one */
     { void tl_codewrite_enable(void); tl_codewrite_enable(); }
@@ -1545,5 +1581,6 @@ void tl_javaapp_set_paused(bool p)
     if (!p) { atomic_store(&A.force_present, true); atomic_store(&A.render_requested, true); }   /* the Metal drawable does not survive backgrounding: present again at once */
 }
 unsigned long tl_javaapp_frames(void) { return atomic_load(&A.frames); }
+bool tl_javaapp_first_frame(void) { return atomic_load(&A.first_content); }
 bool tl_javaapp_ended(void) { return atomic_load(&A.ended); }
 const char *tl_javaapp_fatal_reason(void) { return A.fatal_reason[0] ? A.fatal_reason : "java main thread ended"; }

@@ -115,6 +115,13 @@ enum HuskLog {
         return Array(ring.suffix(n))
     }
 
+    /// One startup-stage line on the shared boot clock (1.0.29): native
+    /// stages log the same format, so a single log shows where the
+    /// black-screen time went, segment by segment.
+    static func bootStage(_ stage: String) {
+        log("boot", "stage=\(stage) t=\(tl_boot_elapsed_ms())ms")
+    }
+
     // MARK: - Startup
 
     static func start() {

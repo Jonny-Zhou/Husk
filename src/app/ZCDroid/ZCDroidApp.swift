@@ -47,8 +47,15 @@ enum ZCDroidJIT {
     /// 512 MiB, Husk's size: Minecraft's main library alone is a 354 MiB image.
     static let jitBytes = 512 * 1024 * 1024
     private static var claimed = false
-    private static var pollTimer: Timer?
-    private static var polls = 0
+    /// The claim runs on its own queue (1.0.29): the prewarm takes ~0.9 s
+    /// of debugger round-trips, and running it synchronously in App.init
+    /// held the first SwiftUI frame (and the loading screen) hostage for
+    /// all of it. The queue polls CS_DEBUGGED every 50 ms -- a cheap
+    /// syscall -- so a late attach is claimed within a frame or two of
+    /// landing instead of up to half a second later.
+    private static let claimQueue = DispatchQueue(label: "zcdroid.jit-claim")
+    private static let claimLock = NSLock()
+    private static var claimLoopRunning = false
     /// Failure classification for the log and the failure screen (1.0.28):
     /// whether a debugger attach was ever seen, how many prewarm attempts
     /// ran, and why the last wait failed. On cellular, "no-attach" almost
@@ -86,8 +93,13 @@ enum ZCDroidJIT {
     /// failure the gate exists to prevent. On TXM devices the MAP_JIT probe
     /// is not even run (Husk's rule: its fault goes to the debugger as a
     /// stop, and MAP_JIT cannot execute there anyway).
+    /// One claim attempt. Runs on claimQueue (and only there), so the
+    /// one-shot prewarm is never spent twice by racing callers.
     static func claimIfNeeded() {
-        if husk_ios_jit_mapping_held() { claimed = true; stopPolling(); return }
+        if husk_ios_jit_mapping_held() {
+            if !claimed { claimed = true; HuskLog.bootStage("jit-claimed") }
+            return
+        }
         if isDebuggerAttached {
             if !sawDebugger {
                 sawDebugger = true
@@ -103,7 +115,7 @@ enum ZCDroidJIT {
                 // debugger left attached would stall the process on its next stop event.
                 husk_ios_jit_detach()
                 HuskLog.log("jit", "debugger detached; the region persists")
-                stopPolling()
+                HuskLog.bootStage("jit-claimed")
             } else {
                 // CS_DEBUGGED flips when debugserver attaches; ZCJIT's script
                 // starts servicing traps a second or two later. A prewarm in
@@ -115,7 +127,7 @@ enum ZCDroidJIT {
                    husk_ios_jit_prewarm_self(jitBytes) {
                     claimed = true
                     HuskLog.log("jit", "JIT region made by the core itself via MAP_JIT (dual mapping held)")
-                    stopPolling()
+                    HuskLog.bootStage("jit-claimed")
                 }
             }
             return
@@ -126,20 +138,28 @@ enum ZCDroidJIT {
             if husk_ios_jit_prewarm_self(jitBytes) {
                 claimed = true
                 HuskLog.log("jit", "JIT region made by the core itself (no debugger)")
-                stopPolling()
+                HuskLog.bootStage("jit-claimed")
             }
         }
     }
 
-    /// ZCJIT attaches around spawn; poll briefly so a late attach still claims the
-    /// region before an engine asks for executable memory.
-    static func startPolling() {
-        guard pollTimer == nil, !claimed else { return }
-        polls = 0
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
-            polls += 1
-            claimIfNeeded()
-            if claimed || polls >= 40 { stopPolling() }   // 20 s is plenty for an attach
+    /// Start (or join) the background claim loop. Idempotent; safe to call
+    /// from App.init and again on reload. The loop polls CS_DEBUGGED
+    /// every 50 ms for up to 45 s -- long enough for a rapid-switch late
+    /// attach -- and stops the moment the mapping is held.
+    static func startClaiming() {
+        claimLock.lock()
+        if claimLoopRunning || claimed { claimLock.unlock(); return }
+        claimLoopRunning = true
+        claimLock.unlock()
+        claimQueue.async {
+            let deadline = Date().addingTimeInterval(45)
+            while Date() < deadline {
+                claimIfNeeded()
+                if claimed { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            claimLock.lock(); claimLoopRunning = false; claimLock.unlock()
         }
     }
 
@@ -151,32 +171,28 @@ enum ZCDroidJIT {
     /// and survives a failed test unless cleared.
     static var isClaimed: Bool { husk_ios_jit_mapping_held() }
 
-    /// Wait for the claim, polling like startPolling. Two cycles of about 20 s:
-    /// on a rapid APK switch the host's attach can land on the dying previous
-    /// process first and only reach this one on its retry, so a single short
-    /// wait used to stall at 正在等待 JIT and then fail. The second cycle gives
-    /// that late attach its chance. Returns false on timeout; the caller must
-    /// then refuse to start the engine.
+    /// Wait for the background claim loop to land the mapping. The loop
+    /// owns the attempts; this only watches, at 50 ms granularity so the
+    /// engine starts the moment the region exists. 40 s of patience: on a
+    /// rapid APK switch the host's attach can land on the dying previous
+    /// process first and only reach this one on its retry. Returns false
+    /// on timeout; the caller must then refuse to start the engine.
     @MainActor
     static func waitForClaim() async -> Bool {
         waitStartedAt = Date()
-        claimIfNeeded()
+        startClaiming()
         if isClaimed { return true }
-        for cycle in 0..<2 {
-            for attempt in 0..<40 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                claimIfNeeded()
-                if isClaimed {
-                    HuskLog.log("jit", "JIT mapping held after ~\(cycle * 20 + attempt / 2 + 1)s of waiting")
-                    return true
-                }
-                if attempt % 8 == 7 {
-                    HuskLog.log("jit", "still waiting for JIT mapping (debuggerAttached=\(isDebuggerAttached), cycle \(cycle + 1) attempt \(attempt + 1)/40)")
-                }
+        let deadline = Date().addingTimeInterval(40)
+        var ticks = 0
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            ticks += 1
+            if isClaimed {
+                HuskLog.log("jit", "JIT mapping held after ~\(String(format: "%.1f", Date().timeIntervalSince(waitStartedAt ?? Date())))s of waiting")
+                return true
             }
-            if cycle == 0 {
-                HuskLog.log("jit", "first JIT wait cycle timed out; retrying (a switch may have sent the attach to the previous process)")
-                startPolling()
+            if ticks % 80 == 0 {
+                HuskLog.log("jit", "still waiting for JIT mapping (debuggerAttached=\(isDebuggerAttached), attempts=\(prewarmAttempts))")
             }
         }
         // One conclusive line: the reason class, the wait, and the counts
@@ -192,11 +208,6 @@ enum ZCDroidJIT {
             HuskLog.log("jit", "jit: no attach seen in 40s -- on cellular this usually means the loopback debug channel is down (Clash TUN loopback 10.7.0.1 / LocalDevVPN); the attach does not arrive over the cellular interface itself")
         }
         return isClaimed
-    }
-
-    private static func stopPolling() {
-        pollTimer?.invalidate()
-        pollTimer = nil
     }
 }
 
@@ -439,6 +450,43 @@ final class ZCDroidModel: ObservableObject {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
+    /// Scan-cache helpers (1.0.29). The cache file lives with the core's
+    /// other state; entries are pruned to the newest handful.
+    static func scanCacheKey(_ apkPaths: [String]) -> String {
+        var parts = [ZCDroidCompat.coreVersion]
+        for path in apkPaths {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -1
+            parts.append("\(path)|\(size)|\(Int(mtime))")
+        }
+        return parts.joined(separator: ";")
+    }
+
+    private static var scanCacheURL: URL {
+        documents.appendingPathComponent("ZCModules/ZCDroid/scan-cache.json")
+    }
+
+    static func scanCacheRead(_ key: String) -> String? {
+        guard let data = try? Data(contentsOf: scanCacheURL),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
+        return dict[key]
+    }
+
+    static func scanCacheWrite(_ key: String, _ json: String) {
+        var dict: [String: String] = [:]
+        if let data = try? Data(contentsOf: scanCacheURL),
+           let existing = try? JSONDecoder().decode([String: String].self, from: data) { dict = existing }
+        dict[key] = json
+        if dict.count > 16 {
+            for k in dict.keys where k != key { dict.removeValue(forKey: k); if dict.count <= 16 { break } }
+        }
+        if let data = try? JSONEncoder().encode(dict) {
+            try? FileManager.default.createDirectory(at: scanCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: scanCacheURL, options: .atomic)
+        }
+    }
+
     /// A launch-JSON path: absolute paths stand, relative ones hang off Documents.
     static func resolve(_ path: String) -> String {
         path.hasPrefix("/") ? path : documents.appendingPathComponent(path).path
@@ -475,8 +523,7 @@ final class ZCDroidModel: ObservableObject {
     /// scan its APKs, and start the engine.
     func reload(reason: String, expectedPackage: String? = nil) {
         HuskLog.log("zcdroid", "reload (\(reason))")
-        ZCDroidJIT.claimIfNeeded()
-        ZCDroidJIT.startPolling()
+        ZCDroidJIT.startClaiming()
 
         if case .running(let spec) = phase {
             // The native runtime is a process singleton: one process, one app.
@@ -556,8 +603,24 @@ final class ZCDroidModel: ObservableObject {
         scanning = true
         phase = .scanning("正在识别应用…")
         let dataDirRel = launch.dataDir
+        // Scan cache (1.0.29): the scan result is a pure function of the
+        // APK files, so relaunching the same app reuses it instead of
+        // re-walking megabytes of ZIP central directories. Keyed by
+        // path+size+mtime per file plus the core version; any change
+        // misses and rescans.
+        let cacheKey = Self.scanCacheKey(apkPaths)
+        if let cached = Self.scanCacheRead(cacheKey) {
+            HuskLog.log("zcdroid", "scan cache hit")
+            HuskLog.bootStage("scan-done")
+            scanning = false
+            let report = try? JSONDecoder().decode(TLReport.self, from: Data(cached.utf8))
+            start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: false, locale: launch.locale, appearance: launch.appearance)
+            return
+        }
         Task.detached(priority: .userInitiated) {
             let json = TranslationLayer.scan(apkPaths)
+            Self.scanCacheWrite(cacheKey, json)
+            HuskLog.bootStage("scan-done")
             HuskLog.log("zcdroid", "scan report: \(json)")
             let report = try? JSONDecoder().decode(TLReport.self, from: Data(json.utf8))
             await MainActor.run {
@@ -644,6 +707,18 @@ final class ZCDroidModel: ObservableObject {
             dataDir = Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(safe)/data/\(tlDataFolder(engine))", isDirectory: true).path
         }
         try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        // Runtime prepare (1.0.29): with the engine known to be Java, boot
+        // the Dalvik runtime now, in parallel with the JIT claim below --
+        // DEX indexing and core linking need no executable memory, and
+        // the libart load waits for the mapping itself. By the time the
+        // claim lands, the runtime is ready and the launch goes straight
+        // to the app. (Never speculative before the engine is known:
+        // finish_start installs the DVM hooks the native engines must
+        // not see.)
+        if engine == .java {
+            husk_java_set_runtime((Bundle.main.resourcePath ?? "") + "/java-runtime", Float(UIScreen.main.scale))
+            husk_java_prepare(dataDir)
+        }
         // JIT gate (Husk's rule, restored): ZCJIT's attach lands a few seconds
         // after spawn, and starting the engine before the region is claimed
         // makes its native loads fail and the app end within seconds. Wait
@@ -665,6 +740,7 @@ final class ZCDroidModel: ObservableObject {
                 self.fail("JIT 未就绪：等待约 40 秒仍未获得可执行内存，核心没有启动应用。\n\(ZCDroidJIT.lastFailureHint)\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
                 return
             }
+            HuskLog.bootStage("engine-running")
             self.phase = .running(ZCDroidRunSpec(package: package, apkPaths: apkPaths,
                                                  dataDir: dataDir, engine: engine, portrait: portrait, edgeBack: edgeBack,
                                                  locale: locale, appearance: appearance))
@@ -702,13 +778,17 @@ struct ZCDroidApp: App {
     @StateObject private var model = ZCDroidModel()
 
     init() {
-        // Log first (it redirects stderr), then the trap guard, then claim JIT while
-        // ZCJIT's attach is fresh. Nothing may execute a brk before the guard is in.
+        // Log first (it redirects stderr), then the trap guard, then start
+        // the JIT claim on its background queue (1.0.29): the prewarm's
+        // ~0.9 s of debugger round-trips no longer sits between process
+        // start and the first SwiftUI frame. Nothing may execute a brk
+        // before the guard is in.
         HuskLog.start()
+        _ = tl_boot_elapsed_ms()   // stamp the shared boot clock at process start
         HuskLog.logFootprint("app-launch")
         ZCDroidJIT.installTrapGuard()
-        ZCDroidJIT.claimIfNeeded()
-        ZCDroidJIT.startPolling()
+        ZCDroidJIT.startClaiming()
+        HuskLog.bootStage("app-init")
     }
 
     var body: some Scene {
@@ -817,6 +897,27 @@ struct ZCDroidRunView: View {
             if unity.presentFailed {
                 failureOverlay(title: "画面呈现卡住",
                                text: "应用的画面无法送到屏幕（呈现通道阻塞，恢复已失败）。核心将自动退出，重新打开窗口即可重试。详情见下方日志（egl: swap blocked）。")
+            } else if !unity.firstFrame, unity.state != Int32(HUSK_UNITY_FAILED), unity.state != Int32(HUSK_UNITY_ENDED) {
+                // Until the first content frame lands (1.0.29), the app's
+                // own icon and name cover the surface: the window reads as
+                // "starting" instead of a black screen, and lifts the
+                // moment real content presents.
+                Color.black.ignoresSafeArea()
+                VStack(spacing: 16) {
+                    if let icon = model.appIcon {
+                        Image(uiImage: icon)
+                            .resizable()
+                            .frame(width: 88, height: 88)
+                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    }
+                    Text(model.appDisplayName ?? "ZC Droid").font(.title2.bold()).foregroundStyle(.white)
+                    ProgressView().tint(.white)
+                    Text("正在启动…")
+                        .font(.subheadline).foregroundStyle(.white.opacity(0.75))
+                }
+                .padding(24)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             } else if unity.state == Int32(HUSK_UNITY_FAILED) {
                 failureOverlay(title: "应用启动失败",
                                text: "引擎未能启动。常见原因：JIT 未就绪（ZC 设置里安卓核心的 JIT 未开）、应用用了核心还不支持的功能。详情见下方日志。")
@@ -871,6 +972,7 @@ struct ZCDroidRunView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             unity.start()
         }
+        .animation(.easeOut(duration: 0.15), value: unity.firstFrame)
         .onDisappear {
             unity.stop()
             UIApplication.shared.isIdleTimerDisabled = false

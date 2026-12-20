@@ -31,7 +31,7 @@ done
 BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")"
 [ "$BID" = "com.jonny.zcdroid" ] || { echo "  WRONG    bundle id $BID" >&2; rc=1; }
 VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")"
-[ "$VER" = "1.0.28" ] || { echo "  WRONG    version $VER" >&2; rc=1; }
+[ "$VER" = "1.0.29" ] || { echo "  WRONG    version $VER" >&2; rc=1; }
 CONTRACT="$(/usr/libexec/PlistBuddy -c "Print :ZCDroidContractVersion" "$PLIST" 2>/dev/null || true)"
 [ "$CONTRACT" = "1" ] || { echo "  WRONG    contract version $CONTRACT" >&2; rc=1; }
 MINHOST="$(/usr/libexec/PlistBuddy -c "Print :ZCDroidMinHostVersion" "$PLIST" 2>/dev/null || true)"
@@ -79,7 +79,7 @@ for rel in paths:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     files.append({"path": rel, "sha256": h.hexdigest(), "size": os.path.getsize(p)})
-# Compatibility surface (1.0.28): build + contract + host floor ride in the
+# Compatibility surface (1.0.29): build + contract + host floor ride in the
 # manifest so the host can judge an installed core without launching it.
 # contractVersion is the launch-contract version (ZCDroidCompat in
 # ZCDroidApp.swift); minHostVersion is the hard floor (a host below it must
@@ -87,7 +87,7 @@ for rel in paths:
 # floor (below it the core runs degraded). The same fields are emitted for
 # the Source repo's ZCDroid/core/version.json by the report step below —
 # see scripts/zcdroid_version_template.json for the full spec.
-manifest = {"version": "1.0.28", "build": 29, "contractVersion": 1,
+manifest = {"version": "1.0.29", "build": 30, "contractVersion": 1,
             "minHostVersion": "2.0.0.25", "recommendedHostVersion": "2.0.0.44",
             "files": files}
 with open(os.path.join(app, "core-manifest.json"), "w") as f:
@@ -143,7 +143,7 @@ with zipfile.ZipFile(ipa) as z:
     info = plistlib.loads(z.read(APP + "Info.plist"))
     if info.get("CFBundleIdentifier") != "com.jonny.zcdroid":
         fail(f"bundle id {info.get('CFBundleIdentifier')}")
-    if info.get("CFBundleShortVersionString") != "1.0.28":
+    if info.get("CFBundleShortVersionString") != "1.0.29":
         fail(f"version {info.get('CFBundleShortVersionString')}")
     if info.get("CFBundleVersion") != "29":
         fail(f"build {info.get('CFBundleVersion')}")
@@ -164,7 +164,7 @@ with zipfile.ZipFile(ipa) as z:
         if APP + required not in names:
             fail(f"missing {required}")
     manifest = json.loads(z.read(APP + "core-manifest.json"))
-    if manifest.get("version") != "1.0.28":
+    if manifest.get("version") != "1.0.29":
         fail(f"manifest version {manifest.get('version')}")
     if manifest.get("build") != 29:
         fail(f"manifest build {manifest.get('build')}")
@@ -230,7 +230,7 @@ with open(ipa, "rb") as f:
 print(f"ipa_bytes: {os.path.getsize(ipa)}")
 print(f"ipa_sha256: {h.hexdigest()}")
 # The Source repo's ZCDroid/core/version.json content for this build
-# (1.0.28): emitted here so size/SHA always describe the packaged IPA,
+# (1.0.29): emitted here so size/SHA always describe the packaged IPA,
 # never a hand-copied number. The integrator copies this file to the
 # Source repo unchanged. Field spec: scripts/zcdroid_version_template.json.
 # Update rule the host must apply: an update exists only when
@@ -238,8 +238,8 @@ print(f"ipa_sha256: {h.hexdigest()}")
 # (version, build) — numeric dotted compare, build breaks a version tie;
 # equal or lower is never an update (no downgrade prompts).
 fragment = {
-    "latest": "1.0.28",
-    "build": 29,
+    "latest": "1.0.29",
+    "build": 30,
     "contractVersion": 1,
     "minHostVersion": "2.0.0.25",
     "recommendedHostVersion": "2.0.0.44",

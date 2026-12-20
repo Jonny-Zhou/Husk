@@ -25,6 +25,9 @@ bool husk_ios_jit_mapping_held(void);
 bool husk_ios_jit_mapjit_works(void);
 void husk_ios_jit_log_footprint(const char *tag);
 
+/* --- Boot clock (husk-tl-dvm.c, 1.0.29): one clock for Swift and native startup stages --- */
+long tl_boot_elapsed_ms(void);
+
 /* --- Present watchdog (husk-tl-egl.c, 1.0.28) --- */
 void tl_egl_set_layer_state(int attached, int visible, int w, int h);
 void tl_egl_set_present_recovery(void (*cb)(int step, unsigned long swap_no, double blocked_s));

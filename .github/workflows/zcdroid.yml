@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.28.ipa as
-# the zcdroid-1.0.28 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.29.ipa as
+# the zcdroid-1.0.29 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.28.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.29.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.28 build report"
+            echo "## ZC Droid core 1.0.29 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,26 +102,20 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 19:24
+          notes = f"""更新时间：2026-12-20 20:50
 
-          ZC Droid 安卓转译核心 1.0.28（ZC 客体包，com.jonny.zcdroid）。
-
-          更新：
-          - 视频解码扩展：新增 AV1 硬件解码（支持的机型）、MPEG-4、Opus、FLAC、AC-3/E-AC-3 音频解码，均为硬件探针确认后才启用，不支持的机型可信报错不假装成功。
-          - 文件管理类应用的框架面补齐：真实文件状态/链接/权限位、存储卷与文档提供者、包管理与安装会话、上下文菜单与弹窗行为。
-
-          修复：
-          - 微信启动停滞：原生方法被应用内 hook 框架接管后，备份头调用此前被静默归零导致启动期原生不干活、主线程永久等待；现备份头经交叉校验后正确跑原实现，并加环路守卫。
-          - 画面卡住黑屏：呈现 drawable 池耗尽时 swap 永久阻塞；现 swap 有界等待+恢复阶梯（池重置）、帧停滞看门狗提示并可退出、关闭与切换不再被卡住的客体堵住。
-          - ES 文件浏览器密度误判平板：密度守卫覆盖小窗/分屏形状，资源选桶与配置同源刷新，手机形态判定正确；电视应用不受影响。
-          - 视频：seek 后花屏（参考帧未清）、预滚帧误渲染、帧提前呈现节奏抖动、音画漂移、竖拍视频旋转、倍速无效、不可解源黑屏假成功，均已修复。
-          - 停滞诊断：卡死时输出全部线程状态（等待对象/所在库/帧位置），日志可直接定位。
+          ZC Droid 安卓转译核心 1.0.29（ZC 客体包，com.jonny.zcdroid）。
 
           优化：
-          - 核心与 ZC 版本兼容：启动配置逐字段容错解析，契约/最低版本不满足时明确提示不崩溃；更新判定数值比较，降级不误报。
-          - 保留 1.0.27 加载提速与此前回归修复，本版不改动已修复的回归点。
+          - 启动速度：JIT 认领改为后台进行，不再挡住启动界面；识别结果缓存，同一应用重开免重复扫描；安卓运行时在等待 JIT 的同时并行预备（框架类索引/链接/原生库加载），认领一到即可直接启动应用。
+          - 首帧呈现：应用首帧到达前窗口显示应用图标与名称的启动界面，不再黑屏等待；首帧一到立即淡出。
+          - 类链接热路径：方法签名按原型缓存复用，大虚表覆盖查找改哈希索引，框架常用类多线程并行预热，启动期链接开销下降。
+          - 启动分段计时：日志新增 boot: 分段耗时（JIT 认领/扫描/运行时就绪/首帧），黑屏时间可直接定位到段。
 
-          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.27/1.0.22 回滚包保留。
+          修复：
+          - 保留 1.0.28 全部修复：微信 hook 备份头调用、文件管理框架面、视频解码与格式、ES 密度判定、画面卡住看门狗与恢复、版本兼容门，本版不改动已修复的回归点。
+
+          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.28/1.0.27/1.0.22 回滚包保留。
 
           构建报告：
           ```
@@ -170,19 +164,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.28
+          name: ZCDroid-1.0.29
           path: |
-            ZCDroid-1.0.28.ipa
+            ZCDroid-1.0.29.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.28
+      - name: Publish GitHub release zcdroid-1.0.29
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.28 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.28 --title "ZC Droid core 1.0.28" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.29 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.29 --title "ZC Droid core 1.0.29" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.28 ZCDroid-1.0.28.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.28 --notes-file notes.md
-          gh release view zcdroid-1.0.28 --json url,assets
+          gh release upload zcdroid-1.0.29 ZCDroid-1.0.29.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.29 --notes-file notes.md
+          gh release view zcdroid-1.0.29 --json url,assets

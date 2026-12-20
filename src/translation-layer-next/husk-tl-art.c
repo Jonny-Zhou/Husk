@@ -1343,6 +1343,19 @@ void tl_art_init(void)
         if (!art_write_libart(g_libart_path)) { tl_log_line("art: could not write libart.so"); return; }
     }
     atomic_store(&g_art_ready, 1);
+    /* The libart stub executes from the JIT dual mapping (1.0.29): when
+     * the runtime is prepared ahead of the JIT claim, wait for the
+     * mapping instead of failing the load and leaving hook frameworks
+     * without ART symbols for the whole run. The wait is bounded; on
+     * timeout the load proceeds and fails exactly as it did before. */
+    {
+        bool tl_xmem_is_open(void);
+        long tl_boot_elapsed_ms(void);
+        long waited_from = tl_boot_elapsed_ms();
+        while (!tl_xmem_is_open() && tl_boot_elapsed_ms() - waited_from < 45000) usleep(50000);
+        if (tl_xmem_is_open() && tl_boot_elapsed_ms() - waited_from >= 100)
+            tl_log_line("art: waited %ldms for the JIT mapping before loading libart.so", tl_boot_elapsed_ms() - waited_from);
+    }
     g_libart = tl_ld_load("/apex/com.android.art/lib64/libart.so");
     if (!g_libart) {
         tl_log_line("art: libart.so did not load (jit xmem open=%d); hook frameworks will see no ART symbols", tl_xmem_is_open() ? 1 : 0);

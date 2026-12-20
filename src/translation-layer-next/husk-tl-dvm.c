@@ -95,6 +95,38 @@ static void proto_sig(const dvm_dex *d, uint32_t pi, char *out, size_t n, char *
     if (nparams) *nparams = np;
 }
 
+/* A proto's signature strings, built once and shared by every method with
+ * that proto (1.0.29). Class linking used to run proto_sig plus two strdups
+ * per method; a dex has far fewer protos than methods, and startup links
+ * thousands of classes, so the per-method string building was pure repeat
+ * work on the cold path. The cached strings are never freed or mutated
+ * (method sig/shorty pointers were already treated as immortal). Fills race
+ * benignly (a duplicate build leaks one copy): shorty and nparams are
+ * written first and sig is published with release semantics, so a reader
+ * that sees sig sees the rest. */
+static void proto_sig_cached(dvm_dex *d, uint32_t pi, const char **sig, const char **shorty, int *nparams)
+{
+    if (pi >= d->nproto) { *sig = "()V"; *shorty = "V"; if (nparams) *nparams = 0; return; }
+    if (!d->psig) {
+        d->psig = calloc(d->nproto, sizeof(*d->psig));
+        d->pshorty = calloc(d->nproto, sizeof(*d->pshorty));
+        d->pnparams = calloc(d->nproto, sizeof(*d->pnparams));
+    }
+    const char *s = __atomic_load_n(&d->psig[pi], __ATOMIC_ACQUIRE);
+    if (!s) {
+        char sg[8192], sh[300];
+        int np = 0;
+        proto_sig(d, pi, sg, sizeof(sg), sh, sizeof(sh), &np);
+        d->pshorty[pi] = strdup(sh);
+        d->pnparams[pi] = np;
+        s = strdup(sg);
+        __atomic_store_n(&d->psig[pi], s, __ATOMIC_RELEASE);   /* published last */
+    }
+    *sig = s;
+    *shorty = d->pshorty[pi];
+    if (nparams) *nparams = d->pnparams[pi];
+}
+
 /* ---- the class index: every class any DEX defines, first definition wins (boot class path first) */
 
 typedef struct cdef { const char *name; dvm_dex *dex; uint32_t def; struct cdef *next; } cdef;
@@ -509,7 +541,7 @@ static bool attach(tl_jclass *jc)
                 m->cls = c; m->idx = idx; m->vidx = -1;
                 const uint8_t *mi = d->b + d->meth_off + 8 * idx;
                 m->name = dex_str(d, rd32(mi + 4));
-                { char sg[8192], sh[300]; proto_sig(d, rd16(mi + 2), sg, sizeof(sg), sh, sizeof(sh), &m->nparams); m->sig = strdup(sg); m->shorty = strdup(sh); }
+                proto_sig_cached(d, rd16(mi + 2), &m->sig, &m->shorty, &m->nparams);
                 if (code_off) {
                     const uint8_t *ci = d->b + code_off;
                     m->code = ci;
@@ -539,19 +571,54 @@ static bool attach(tl_jclass *jc)
     c->vtab = calloc((size_t)(sv_n + c->nvm + 1), sizeof(*c->vtab));
     if (sv_n) memcpy(c->vtab, c->super->vtab, (size_t)sv_n * sizeof(*c->vtab));
     c->nvtab = sv_n;
+    /* Override lookup (1.0.29): the linear scan costs nvm x sv_n strcmp
+     * pairs per class, and startup links framework classes whose vtables
+     * run to hundreds of entries (Activity, View, ...). Above a small
+     * threshold the superclass vtable is hashed by (name, sig) once and
+     * each override probe walks only its bucket. Chains are built in
+     * ascending slot order so the first match is the same slot the scan
+     * would have taken, package-private rule included. */
+    int *vhash = NULL, *vchain = NULL;
+    uint32_t vmask = 0;
+    if (sv_n >= 32 && c->nvm > 0) {
+        uint32_t vsz = 64;
+        while (vsz < (uint32_t)sv_n * 2) vsz <<= 1;
+        vmask = vsz - 1;
+        vhash = malloc(vsz * sizeof(*vhash));
+        vchain = malloc((size_t)sv_n * sizeof(*vchain));
+        for (uint32_t i = 0; i < vsz; i++) vhash[i] = -1;
+        for (int k = sv_n - 1; k >= 0; k--) {
+            dvm_method *o = c->vtab[k];
+            uint32_t h = (hstr(o->name) * 31u + hstr(o->sig)) & vmask;
+            vchain[k] = vhash[h];
+            vhash[h] = k;
+        }
+    }
     for (int i = 0; i < c->nvm; i++) {
         dvm_method *m = &c->vm[i];
         int slot = -1;
-        for (int k = 0; k < sv_n; k++) {
-            dvm_method *o = c->vtab[k];
-            if (strcmp(o->name, m->name) || strcmp(o->sig, m->sig)) continue;
-            if (!(o->flags & 0x7) && !same_package(o->cls->name, c->name)) continue;        /* package-private elsewhere */
-            slot = k; break;
+        if (vhash) {
+            uint32_t h = (hstr(m->name) * 31u + hstr(m->sig)) & vmask;
+            for (int k = vhash[h]; k >= 0; k = vchain[k]) {
+                dvm_method *o = c->super->vtab[k];
+                if (strcmp(o->name, m->name) || strcmp(o->sig, m->sig)) continue;
+                if (!(o->flags & 0x7) && !same_package(o->cls->name, c->name)) continue;
+                slot = k; break;
+            }
+        } else {
+            for (int k = 0; k < sv_n; k++) {
+                dvm_method *o = c->vtab[k];
+                if (strcmp(o->name, m->name) || strcmp(o->sig, m->sig)) continue;
+                if (!(o->flags & 0x7) && !same_package(o->cls->name, c->name)) continue;        /* package-private elsewhere */
+                slot = k; break;
+            }
         }
         if (slot < 0) slot = c->nvtab++;
         c->vtab[slot] = m;
         m->vidx = slot;
     }
+    free(vhash);
+    free(vchain);
     /* The ART headers guest code reads (husk-tl-art.h): built now that vidx is settled, before anything can hand one out. */
     tl_art_build_class_headers(c);
     if (g_dvm_trace >= 1) tl_log_line("dvm: linked %s (%d slots, %d vtable)", name, c->nslots, c->nvtab);
@@ -1671,7 +1738,7 @@ static mref *resolve_mref(dvm_dex *d, uint32_t idx, bool is_static)
     const uint8_t *mi = d->b + d->meth_off + 8 * idx;
     r->cls = resolve_type(d, rd16(mi));
     r->name = dex_str(d, rd32(mi + 4));
-    { char sg[8192], sh[300]; proto_sig(d, rd16(mi + 2), sg, sizeof(sg), sh, sizeof(sh), &r->nparams); r->sig = strdup(sg); r->shorty = strdup(sh); }
+    proto_sig_cached(d, rd16(mi + 2), &r->sig, &r->shorty, &r->nparams);
     dvm_class *c = dvm_class_of(r->cls);
     if (c) r->dm = dvm_find_method(c, r->name, r->sig, is_static);
     if (c && !r->dm) { dvm_method *dvm_shim_method(dvm_class *, const char *, const char *, bool); r->dm = dvm_shim_method(c, r->name, r->sig, is_static); }
@@ -2570,13 +2637,32 @@ bool tl_dvm_running(void) { return g_running; }
 /* java.boot.class.path: the boot jars, colon-separated, core-oj first (HiddenApiBypass reloads libcore's classes from it). */
 char g_dvm_boot_path[4096];
 
-bool tl_dvm_start(const char *const *boot, int nboot)
+/* The boot clock (1.0.29): every startup stage logs its offset from the
+ * first ask, so one device log shows where the black-screen time went. */
+static struct timespec g_boot_t0;
+static void boot_clock_stamp(void) { clock_gettime(CLOCK_MONOTONIC, &g_boot_t0); }
+long tl_boot_elapsed_ms(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, boot_clock_stamp);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)((now.tv_sec - g_boot_t0.tv_sec) * 1000 + (now.tv_nsec - g_boot_t0.tv_nsec) / 1000000);
+}
+
+bool tl_dvm_open_boot(const char *const *boot, int nboot)
 {
     size_t k = 0;
     for (int i = 0; i < nboot && k < sizeof(g_dvm_boot_path); i++)
         k += (size_t)snprintf(g_dvm_boot_path + k, sizeof(g_dvm_boot_path) - k, "%s%s", i ? ":" : "", boot[i]);
     for (int i = 0; i < nboot; i++) if (!open_path(boot[i])) tl_log_line("dvm: could not open %s", boot[i]);
     if (!cdef_find("java/lang/Object")) { tl_log_line("dvm: no java/lang/Object on the boot class path"); return false; }
+    tl_log_line("boot: stage=dvm-open t=%ldms", tl_boot_elapsed_ms());
+    return true;
+}
+
+bool tl_dvm_finish_start(void)
+{
     dvm_natives_init();
     tl_dvm = &k_hooks;
     g_running = true;
@@ -2597,7 +2683,120 @@ bool tl_dvm_start(const char *const *boot, int nboot)
     g_nboot_dex = g_ndex;
     g_nboot_cp = g_ncp;
     g_string_class = tl_jni_class("java/lang/String");
+    tl_log_line("boot: stage=dvm-ready t=%ldms", tl_boot_elapsed_ms());
     return true;
+}
+
+bool tl_dvm_start(const char *const *boot, int nboot)
+{
+    return tl_dvm_open_boot(boot, nboot) && tl_dvm_finish_start();
+}
+
+/* Hot framework classes (1.0.29): the classes every Java app's startup
+ * links and mostly initialises before its first frame (AppRunner, the
+ * activity bring-up, resources, the view system). Linking is serialized
+ * by the JNI link lock, so the workers below do not parallelise linking
+ * itself; what they buy is overlap -- the linking and the pure-data
+ * <clinit>s run while the app thread is still loading natives, parsing
+ * resources and bringing EGL up, instead of all of it queueing on the
+ * app thread between Activity launch and the first frame. Only the
+ * pure-data subset (java.*, org.json, a few android value classes) is
+ * initialised here; classes with thread-affinity (Looper, Activity,
+ * View...) are link-only, their <clinit> still runs on whichever thread
+ * first uses them, exactly as without prewarm. */
+static const char *const k_prewarm_link[] = {
+    "android/app/Activity", "android/app/Application", "android/app/ContextImpl",
+    "android/content/ComponentName", "android/content/Context", "android/content/ContextWrapper",
+    "android/content/Intent", "android/content/res/Configuration", "android/content/res/Resources",
+    "android/content/res/AssetManager", "android/graphics/Bitmap", "android/graphics/Canvas",
+    "android/graphics/Paint", "android/graphics/drawable/Drawable", "android/net/Uri",
+    "android/os/Bundle", "android/os/Handler", "android/os/Looper", "android/os/Message",
+    "android/os/Parcel", "android/os/Process", "android/os/SystemClock",
+    "android/text/TextUtils", "android/util/DisplayMetrics", "android/util/Log",
+    "android/util/SparseArray", "android/util/TypedValue", "android/view/View",
+    "android/view/ViewGroup", "android/view/Window", "android/widget/TextView",
+    "android/widget/ImageView", "android/widget/LinearLayout", "android/widget/FrameLayout",
+    "husk/AppRunner", "husk/ViewRoot", NULL
+};
+static const char *const k_prewarm_init[] = {
+    "java/lang/Math", "java/lang/StrictMath", "java/lang/Character", "java/lang/Integer",
+    "java/lang/Long", "java/lang/Float", "java/lang/Double", "java/lang/Boolean",
+    "java/lang/Byte", "java/lang/Short", "java/lang/StringBuilder", "java/lang/StringBuffer",
+    "java/lang/Throwable", "java/lang/Exception", "java/lang/RuntimeException",
+    "java/lang/NullPointerException", "java/lang/IllegalArgumentException",
+    "java/lang/IllegalStateException", "java/lang/IndexOutOfBoundsException",
+    "java/util/ArrayList", "java/util/LinkedList", "java/util/HashMap", "java/util/HashSet",
+    "java/util/LinkedHashMap", "java/util/LinkedHashSet", "java/util/TreeMap", "java/util/TreeSet",
+    "java/util/Arrays", "java/util/Collections", "java/util/Objects", "java/util/UUID",
+    "java/util/Random", "java/util/Locale", "java/util/TimeZone", "java/util/Calendar",
+    "java/util/Date", "java/util/regex/Pattern", "java/util/regex/Matcher",
+    "java/util/concurrent/ConcurrentHashMap", "java/util/concurrent/TimeUnit",
+    "java/util/concurrent/atomic/AtomicInteger", "java/util/concurrent/atomic/AtomicLong",
+    "java/util/concurrent/atomic/AtomicBoolean", "java/util/concurrent/atomic/AtomicReference",
+    "java/io/File", "java/io/IOException", "java/io/ByteArrayOutputStream",
+    "java/io/ByteArrayInputStream", "java/io/InputStream", "java/io/OutputStream",
+    "java/io/Reader", "java/io/Writer", "java/io/StringReader", "java/io/StringWriter",
+    "java/io/BufferedReader", "java/io/BufferedWriter", "java/io/PrintStream",
+    "java/nio/ByteBuffer", "java/nio/CharBuffer", "java/nio/charset/Charset",
+    "java/nio/charset/StandardCharsets", "java/net/URI", "java/net/URL",
+    "java/net/InetAddress", "java/text/SimpleDateFormat", "java/text/NumberFormat",
+    "org/json/JSONObject", "org/json/JSONArray", "org/json/JSONException",
+    "android/os/Build", "android/graphics/Color", "android/graphics/Rect",
+    "android/graphics/RectF", "android/graphics/Point", "android/graphics/PointF",
+    NULL
+};
+
+static atomic_int g_prewarm_left;
+static void *prewarm_worker(void *arg)
+{
+    (void)arg;
+    dvm_current_thread();   /* attach: <clinit> runs interpreted bytecode */
+    for (;;) {
+        int i = atomic_fetch_sub(&g_prewarm_left, 1);
+        if (i <= 0) break;
+        /* The init list is walked first (its classes are also linked by
+         * the init), then the link-only list: indices run over both. */
+        int ninit = (int)(sizeof(k_prewarm_init) / sizeof(k_prewarm_init[0])) - 1;
+        int idx = i - 1;
+        if (idx < ninit) {
+            dvm_class *c = dvm_class_of(dvm_class_named(k_prewarm_init[idx]));
+            if (c) dvm_ensure_init(c);
+            if (tl_jni_pending()) tl_jni_clear();
+        } else {
+            tl_jni_class(k_prewarm_link[idx - ninit]);
+        }
+    }
+    return NULL;
+}
+
+static pthread_t g_prewarm_th[3];
+static int g_prewarm_made;
+static void *prewarm_joiner(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < g_prewarm_made; i++) pthread_join(g_prewarm_th[i], NULL);
+    tl_log_line("boot: stage=prewarm-done t=%ldms", tl_boot_elapsed_ms());
+    return NULL;
+}
+
+void tl_dvm_prewarm_hot(void)
+{
+    static atomic_int once;
+    if (atomic_exchange(&once, 1)) return;
+    int total = (int)(sizeof(k_prewarm_init) / sizeof(k_prewarm_init[0])) - 1
+              + (int)(sizeof(k_prewarm_link) / sizeof(k_prewarm_link[0])) - 1;
+    atomic_store(&g_prewarm_left, total);
+    long t0 = tl_boot_elapsed_ms();
+    for (int i = 0; i < 3; i++) {
+        pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 32u << 20);
+        if (pthread_create(&g_prewarm_th[i], &at, prewarm_worker, NULL) == 0) g_prewarm_made++;
+        pthread_attr_destroy(&at);
+    }
+    if (!g_prewarm_made) { prewarm_worker(NULL); tl_log_line("boot: stage=prewarm-done t=%ldms (inline)", tl_boot_elapsed_ms()); return; }
+    /* The joiner only logs: the app thread never waits on prewarm. */
+    pthread_t j;
+    if (pthread_create(&j, NULL, prewarm_joiner, NULL) == 0) pthread_detach(j);
+    tl_log_line("boot: stage=prewarm-start t=%ldms classes=%d workers=%d", t0, total, g_prewarm_made);
 }
 
 bool tl_dvm_defines_class(const char *jni_name) { return jni_name && cdef_find(jni_name) != NULL; }

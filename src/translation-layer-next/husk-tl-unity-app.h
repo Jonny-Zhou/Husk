@@ -70,6 +70,17 @@ int  husk_gamemaker_orientation(const char *apk);                   /* from opti
 bool husk_java_launch(const char *apk, const char *data_dir, void *metal_layer, int width, int height,
                       const char *angle_dylib, const char *ca_bundle);
 void husk_java_set_runtime(const char *root, float density);
+/* Prepare the Dalvik runtime ahead of the launch (1.0.29): boot DEX
+ * indexing, core-class linking, libcore natives and hot-class prewarm
+ * run on a background thread while the host is still claiming the JIT
+ * region and scanning the APK, so husk_java_launch finds the runtime
+ * ready instead of paying all of it serially before the first frame.
+ * Call after husk_java_set_runtime; idempotent. data_dir is the app's
+ * data folder (the runtime's ANDROID_DATA). */
+void husk_java_prepare(const char *data_dir);
+/* 1 once the running engine has presented a frame with actual content
+ * (not the initial clear), for the host's loading overlay (1.0.29). */
+int husk_unity_first_frame(void);
 void husk_java_back(void);
 /* The host's side of a Java app's views: its keyboard (show, EditorInfo input type and IME options), the clipboard (get returns a
    malloc'd string or NULL), the share sheet, the orientation the activity asks for. Before husk_java_launch. */
