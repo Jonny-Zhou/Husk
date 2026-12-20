@@ -194,6 +194,9 @@ static long b_process_vm_readv(int pid, const void *l, unsigned long ln, const v
 static int b___libc_current_sigrtmin(void) { return 35; }
 static int b___libc_current_sigrtmax(void) { return 64; }
 
+int sigwait(const sigset_t *, int *);      /* the iOS SDK's signal.h visibility varies; the libc symbols exist */
+int sigpending(sigset_t *);
+
 /* sigwaitinfo: ART's signal catcher thread waits here for SIGQUIT and
    SIGUSR1; crash monitors wait on real-time signals. The RT half waits
    on the software queue; standard signals in the set wait on the host
@@ -215,22 +218,28 @@ static int sigwait_common(const uint64_t *set, void *info, const struct timespec
             if (sig > 0) return sig;
         }
         if (dm) {
+            /* The iOS SDK declares no sigtimedwait: poll the pending set
+               and take a pending signal with sigwait (which returns at
+               once for one), so the RT queue and the deadline keep
+               their slices. */
             sigset_t ds; memcpy(&ds, &dm, sizeof(dm));
-            siginfo_t hi;
-            struct timespec slice = { 0, 100000000 };
-            TL_ERRNO_BEGIN(); int r = sigtimedwait(&ds, &hi, &slice); int e = errno; TL_ERRNO_END();
+            sigset_t pend;
+            TL_ERRNO_BEGIN(); int pr = sigpending(&pend); TL_ERRNO_END();
+            int r = 0;
+            if (pr == 0) for (int s2 = 1; s2 < 32; s2++) if ((dm & (1u << (s2 - 1))) && sigismember(&pend, s2) == 1) { r = s2; break; }
             if (r > 0) {
+                int got = 0;
+                TL_ERRNO_BEGIN(); int wr = sigwait(&ds, &got); TL_ERRNO_END();
+                if (wr == 0 && got > 0) r = got;
                 int gsig = tl_signal_from_darwin(r);
                 if (info) {
                     memset(info, 0, 128);
                     *(int *)((char *)info + 0) = gsig;
-                    *(int *)((char *)info + 8) = hi.si_code;
-                    *(int *)((char *)info + 16) = hi.si_pid;
-                    *(int *)((char *)info + 20) = hi.si_uid;
+                    *(int *)((char *)info + 16) = getpid();
                 }
                 return gsig;
             }
-            if (e != EAGAIN && e != EINTR) { tl_set_guest_errno(tl_errno_to_guest(e)); return -1; }
+            if (!rt_bits) { struct timespec slice = { 0, 5000000 }; nanosleep(&slice, NULL); }
         }
         if (!rt_bits && !dm) { struct timespec slice = { 0, 100000000 }; nanosleep(&slice, NULL); }
         if (timeout) {
