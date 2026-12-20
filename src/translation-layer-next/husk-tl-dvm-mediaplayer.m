@@ -147,7 +147,7 @@ NAT(P_open)
     NSURL *u = [us hasPrefix:@"http://"] || [us hasPrefix:@"https://"] ? [NSURL URLWithString:us] : [NSURL fileURLWithPath:us];
     if (!u) { *ret = I(-2); return true; }
     NSDictionary *hd = parse_headers(headers);
-    NSDictionary *opts = hd ? @{ AVURLAssetHTTPHeaderFieldsKey: hd } : nil;
+    NSDictionary *opts = hd ? @{ @"AVURLAssetHTTPHeaderFieldsKey": hd } : nil;
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:u options:opts];
     /* AVPlayer's own chain does the playlist and segment work; what the log
      * needs is whether the source answered and whether its format plays */
