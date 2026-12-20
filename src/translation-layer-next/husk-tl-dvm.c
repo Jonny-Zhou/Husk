@@ -178,6 +178,7 @@ static uint32_t hstr(const char *s) { uint32_t h = 2166136261u; while (*s) { h ^
    boundary). Lock order: the JNI link lock, then this one;
    dex_add takes only this one. */
 static pthread_rwlock_t g_cdef_lock = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t g_open_lock = PTHREAD_MUTEX_INITIALIZER;   /* run-time dex opens; declared early for tl_dvm_add_dex_bytes */
 static cdef *cdef_find_locked(const char *name)
 {
     for (cdef *c = g_cdefs[hstr(name) % CBUCKETS]; c; c = c->next) if (!strcmp(c->name, name)) return c;
@@ -3024,7 +3025,6 @@ void dvm_set_app_loader(jobj *loader)
  * by name. The cookie is a long[] { first dex, count } into g_dex; a file already open is not read again. */
 static struct { char *path; int first, count; } g_opened[256];
 static int g_nopened;
-static pthread_mutex_t g_open_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static bool boot_dex(dvm_dex *d)
 {
