@@ -102,7 +102,8 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 23:20
+          notes = f"""更新版本：1.0.33
+更新时间：2026-12-20 23:20
 
           ZC Droid 安卓转译核心 1.0.33（ZC 客体包，com.jonny.zcdroid）。
 
@@ -157,10 +158,16 @@ jobs:
           else:
               size_line = f"文件大小：{size/1000000:.1f} MB"
           lines = open("notes.md").read().split("\n")
-          if len(lines) > 1 and lines[1].startswith("文件大小："):
-              lines[1] = size_line
+          # 更新版本行（Jonny 2026-12-21）：首行 更新版本：X.Y.Z，次行更新时间，第三行文件大小
+          _ver = cur_tag.replace("zcdroid-", "")
+          if lines and lines[0].startswith("更新版本："):
+              lines[0] = f"更新版本：{_ver}"
           else:
-              lines.insert(1, size_line)
+              lines.insert(0, f"更新版本：{_ver}")
+          if len(lines) > 2 and lines[2].startswith("文件大小："):
+              lines[2] = size_line
+          else:
+              lines.insert(2, size_line)
           open("notes.md", "w").write("\n".join(lines))
           print(size_line)
           PY
