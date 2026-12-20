@@ -6,4 +6,5 @@ public class SipManager {
     public static boolean isVoipSupported(android.content.Context context) { return false; }
     public void open(SipProfile localProfile) {}
     public void open(SipProfile localProfile, android.app.PendingIntent incomingCallPendingIntent, SipRegistrationListener listener) {}
+    public void close(String localProfileUri) {}
 }

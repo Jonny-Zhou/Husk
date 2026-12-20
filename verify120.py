@@ -149,6 +149,41 @@ plist = src("src/app/ZCDroid/Info.plist")
 check("Info.plist 1.0.20 build 21", "<string>1.0.20</string>" in plist and "<string>21</string>" in plist)
 pkg = src("scripts/zcdroid_package.sh")
 check("package gate 1.0.20", '"1.0.20"' in pkg)
+check("package gate build 21", 'CFBundleVersion") != "21"' in pkg)
+
+# ---- 7. MT / Kiwi / Wandoujia benchmark round
+for cls in ["android/content/pm/IPackageManager.java", "android/content/pm/IPackageInstaller.java",
+            "android/content/pm/IPackageInstallerSession.java", "android/content/IIntentSender.java",
+            "android/app/IIntentReceiver.java", "android/taobao/mulitenv/EnvironmentSwitcher.java",
+            "android/taobao/safemode/SafeModeManager.java", "android/taobao/safemode/StartupContext.java",
+            "android/taobao/util/TaoLog.java", "android/taobao/windvane/extra/uc/IOnSgHttpRequestCallback.java"]:
+    check(f"framework class {cls}", (ROOT / "src/java-framework/src" / cls).exists())
+sip = src("src/java-framework/src/android/net/sip/SipProfile.java")
+check("SipProfile.Builder", "class Builder" in sip and "setPassword" in sip)
+sipm = src("src/java-framework/src/android/net/sip/SipManager.java")
+check("SipManager.close(String)", "void close(String" in sipm)
+cp = src("src/java-framework/src/android/content/ContentProvider.java")
+check("ContentProvider.openTypedAssetFile(+signal)", "CancellationSignal signal" in cp)
+for s in ["getgrgid", "getgrgid_r", "getpwuid", "getpwnam", "execvpe", "isinf", "isnan",
+          "_ZTHN2gl20gCurrentValidContextE", "_ZTHN3egl14gCurrentThreadE",
+          "_ZTHN2v88internal12trap_handler21g_thread_in_wasm_codeE", "_ZTHN3re25hooks7contextE"]:
+    check(f"bionic provides {s}", f'TL_WRAP("{s}"' in io)
+strc = src("src/translation-layer-next/husk-tl-bionic-str.c")
+check("bionic provides isdigit", "TL_DIRECT(isdigit)" in strc)
+ld = src("src/translation-layer-next/husk-tl-ld.c")
+check("dl_iterate_phdr full paths", "lib_path(L, path, sizeof(path))" in ld)
+check("maps segment lines + system layout", "/system/lib64/%s" in ld and "[vdso]" in ld and "p->p_offset" in ld)
+check("status TracerPid 0", "TracerPid:\\t0" in io)
+# MT: libmtprotect load surface is clean (only system deps, standard relocs, JNI_OnLoad present)
+mt = zipfile.ZipFile(pathlib.Path.home() / "workspace/bench-apks/bin.mt.plus.apk")
+mp = mt.read("lib/arm64-v8a/libmtprotect.so")
+check("MT libmtprotect is ELF with JNI_OnLoad", mp[:4] == b"\x7fELF" and b"JNI_OnLoad" in mp)
+check("MT libmtprotect scans /proc/self/maps", b"/proc/self/maps" in mp)
+wdj = zipfile.ZipFile(pathlib.Path.home() / "workspace/bench-apks/com.wandoujia.phoenix2.apk")
+check("Wandoujia libsgmain.so is a zip container (SG extraction path)",
+      wdj.read("lib/arm64-v8a/libsgmain.so")[:2] == b"PK")
+kiwi = zipfile.ZipFile(pathlib.Path.home() / "workspace/bench-apks/com.kiwibrowser.browser.apk")
+check("Kiwi libchrome.so stored (vfd path)", kiwi.getinfo("lib/arm64-v8a/libchrome.so").compress_type == 0)
 wf = src(".github/workflows/zcdroid.yml")
 check("workflow publishes zcdroid-1.0.20", "zcdroid-1.0.20" in wf and "ZCDroid-1.0.20.ipa" in wf)
 

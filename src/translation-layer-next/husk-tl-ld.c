@@ -752,21 +752,71 @@ void *tl_ld_map_code(const char *path, uint64_t off, size_t len, void *at)
     return r;
 }
 
-/* /proc/self/maps as the app's code sees it: each library it loaded, at its address, under the path it was loaded by (Unity and
- * IL2CPP find their own library there; crash reporters list them). */
+/* The path a library is known by in maps and dl_iterate_phdr: Android reports the full
+ * path it was loaded from. A bare name (loadLibrary) becomes the native library dir's
+ * path, as an extracted library's would be; protectors (MT, SecurityGuard) locate their
+ * own files from these paths. */
+static const char *lib_path(const tl_lib *L, char *buf, size_t n)
+{
+    if (strchr(L->name, '/')) return L->name;
+    const char *tl_data_dir(void);
+    snprintf(buf, n, "%s/lib/%s", tl_data_dir(), L->soname[0] ? L->soname : L->name);
+    return buf;
+}
+
+/* /proc/self/maps as the app's code sees it: each library it loaded, one line per load
+ * segment at its address under its load path, plus the system libraries and special
+ * mappings Android always shows (Unity and IL2CPP find their own library there; crash
+ * reporters list them; protectors scan for the system layout). */
 size_t tl_ld_maps(char *buf, size_t n, const char *libdir)
 {
+    (void)libdir;
     size_t k = 0;
     if (n) buf[0] = 0;
     pthread_mutex_lock(&G.lock);
-    for (int i = 0; i < nlibs_acq() && k + 200 < n; i++) {
+    for (int i = 0; i < nlibs_acq() && k + 256 < n; i++) {
         tl_lib *L = G.libs[i];
         if (L->state < 2) continue;
-        uintptr_t lo = (uintptr_t)L->rx, hi = lo + L->npages * PAGE;
-        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 fd:00 %d %s/%s\n", (unsigned long)lo, (unsigned long)hi, 4000 + i,
-                              libdir, L->soname[0] ? L->soname : base_name(L->name));
+        char path[1100];
+        lib_path(L, path, sizeof(path));
+        uintptr_t base = (uintptr_t)(L->rx - L->base_vaddr);
+        bool any = false;
+        for (unsigned s = 0; s < L->phnum && k + 256 < n; s++) {
+            const elf_phdr *p = &L->phdr[s];
+            if (p->p_type != PT_LOAD_ || !p->p_memsz) continue;
+            char perms[5] = { (p->p_flags & 4) ? 'r' : '-', (p->p_flags & 2) ? 'w' : '-', (p->p_flags & 1) ? 'x' : '-', 'p', 0 };
+            k += (size_t)snprintf(buf + k, n - k, "%lx-%lx %s %08llx fd:00 %d %s\n",
+                                  (unsigned long)(base + p->p_vaddr), (unsigned long)(base + p->p_vaddr + p->p_memsz),
+                                  perms, (unsigned long long)p->p_offset, 4000 + i, path);
+            any = true;
+        }
+        if (!any) {
+            uintptr_t lo = (uintptr_t)L->rx, hi = lo + L->npages * PAGE;
+            k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 fd:00 %d %s\n", (unsigned long)lo, (unsigned long)hi, 4000 + i, path);
+        }
     }
     pthread_mutex_unlock(&G.lock);
+    /* The system layout around the guest: app_process and the bionic libraries at fixed
+     * high addresses, as a phone's maps show them. */
+    static const char *const syslibs[] = { "libc.so", "libdl.so", "libm.so", "liblog.so", "libstdc++.so", "linker64" };
+    uintptr_t sysbase = (uintptr_t)0x7f0000000000ull;
+    for (size_t i = 0; i < sizeof(syslibs) / sizeof(syslibs[0]) && k + 256 < n; i++) {
+        uintptr_t lo = sysbase + i * 0x400000;
+        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 fd:01 %d /system/lib64/%s\n",
+                              (unsigned long)lo, (unsigned long)(lo + 0x100000), 3000 + (int)i, syslibs[i]);
+    }
+    if (k + 256 < n)
+        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 fd:01 2000 /system/bin/app_process64\n",
+                              (unsigned long)(sysbase - 0x400000), (unsigned long)(sysbase - 0x300000));
+    if (k + 256 < n)
+        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx rw-p 00000000 00:00 0 [heap]\n",
+                              (unsigned long)(sysbase + 0x2000000), (unsigned long)(sysbase + 0x2100000));
+    if (k + 256 < n)
+        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx rw-p 00000000 00:00 0 [stack]\n",
+                              (unsigned long)(sysbase + 0x3000000), (unsigned long)(sysbase + 0x3080000));
+    if (k + 256 < n)
+        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 00:00 0 [vdso]\n",
+                              (unsigned long)(sysbase + 0x4000000), (unsigned long)(sysbase + 0x4001000));
     return k;
 }
 
@@ -776,7 +826,8 @@ int tl_ld_iterate(tl_ld_phdr_cb cb, void *user)
     for (int i = 0; i < nlibs_acq() && !r; i++) {
         tl_lib *L = G.libs[i];
         if (L->state < 2) continue;
-        r = cb((uintptr_t)(L->rx - L->base_vaddr), L->name, L->phdr, L->phnum, user);
+        char path[1100];
+        r = cb((uintptr_t)(L->rx - L->base_vaddr), lib_path(L, path, sizeof(path)), L->phdr, L->phnum, user);
     }
     return r;
 }

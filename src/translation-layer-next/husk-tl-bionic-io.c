@@ -132,7 +132,7 @@ static const char *synth_content(const char *path, char *buf, size_t n)
         return buf;
     }
     if (!strcmp(path, "/proc/self/status")) {
-        snprintf(buf, n, "Name:\tapp_process64\nState:\tR (running)\nTgid:\t%d\nPid:\t%d\nPPid:\t1\nUid:\t10001\t10001\t10001\t10001\nThreads:\t8\nVmRSS:\t  300000 kB\n", getpid(), getpid());
+        snprintf(buf, n, "Name:\tapp_process64\nUmask:\t0077\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\nUid:\t10001\t10001\t10001\t10001\nGid:\t10001\t10001\t10001\t10001\nFDSize:\t256\nGroups:\t10001 3003 9997\nVmPeak:\t  800000 kB\nVmSize:\t  800000 kB\nVmRSS:\t  300000 kB\nVmData:\t  200000 kB\nVmStk:\t    8192 kB\nThreads:\t8\nSigQ:\t0/10000\nSigPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t0\n", getpid(), getpid());
         return buf;
     }
     return NULL;
@@ -2267,11 +2267,77 @@ static int b_close_range(unsigned int first, unsigned int last, int flags)
     for (unsigned int fd = first; fd <= last; fd++) close((int)fd);
     return 0;
 }
+/* No password/group database in the guest: lookups answer "not found" (MT管理器 and
+ * Chromium probe getgrgid; a stub returning a garbage pointer would be worse). */
+static void *b_getgrgid(unsigned int gid) { (void)gid; tl_set_guest_errno(2); return NULL; }
+static int b_getgrgid_r(unsigned int gid, void *grp, char *buf, size_t len, void **result)
+{
+    (void)gid; (void)grp; (void)buf; (void)len;
+    if (result) *result = NULL;
+    return 2;
+}
+static void *b_getpwuid(unsigned int uid) { (void)uid; tl_set_guest_errno(2); return NULL; }
+static void *b_getpwnam(const char *name) { (void)name; tl_set_guest_errno(2); return NULL; }
+static int b_getpwuid_r(unsigned int uid, void *pwd, char *buf, size_t len, void **result)
+{
+    (void)uid; (void)pwd; (void)buf; (void)len;
+    if (result) *result = NULL;
+    return 2;
+}
+static int b_getpwnam_r(const char *name, void *pwd, char *buf, size_t len, void **result)
+{
+    (void)name; (void)pwd; (void)buf; (void)len;
+    if (result) *result = NULL;
+    return 2;
+}
+/* Executing another program would replace the core itself; Chromium's child-process
+ * spawn goes through services, not exec, so an honest ENOSYS is the right answer. */
+static int b_execvpe(const char *path, char *const argv[], char *const envp[])
+{
+    (void)path; (void)argv; (void)envp;
+    tl_set_guest_errno(38);
+    return -1;
+}
+static int b_isinf(double x) { return __builtin_isinf(x); }
+static int b_isnan(double x) { return __builtin_isnan(x); }
+static int b_isinff(float x) { return __builtin_isinf(x); }
+static int b_isnanf(float x) { return __builtin_isnan(x); }
+/* C++ thread_local init wrappers (_ZTH...) that a guest library expects from a sibling
+ * DSO (Kiwi's libchrome expects ANGLE's and V8's from libEGL/libchrome's other halves,
+ * which the core's own ANGLE replaces). Each wrapper returns the address of a
+ * zero-initialised per-thread slot; the guest code stores its pointer/flag there before
+ * reading, exactly as it does with the real variable. */
+static pthread_key_t g_tls_slot_keys[4];
+static void tl_tls_slot_keys_init(void)
+{
+    for (int i = 0; i < 4; i++) pthread_key_create(&g_tls_slot_keys[i], free);
+}
+static void *tl_tls_slot(int which)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, tl_tls_slot_keys_init);
+    void *p = pthread_getspecific(g_tls_slot_keys[which]);
+    if (!p) { p = calloc(1, 16); pthread_setspecific(g_tls_slot_keys[which], p); }
+    return p;
+}
+static void *b_zth_gl_context(void) { return tl_tls_slot(0); }
+static void *b_zth_egl_thread(void) { return tl_tls_slot(1); }
+static void *b_zth_v8_wasm(void) { return tl_tls_slot(2); }
+static void *b_zth_re2(void) { return tl_tls_slot(3); }
 
 const tl_bionic_entry tl_tab_io[] = {
     TL_WRAP("fts_open", b_fts_open), TL_WRAP("fts_read", b_fts_read), TL_WRAP("fts_set", b_fts_set), TL_WRAP("fts_close", b_fts_close),
     TL_WRAP("OPENSSL_memory_alloc", b_OPENSSL_memory_alloc), TL_WRAP("OPENSSL_memory_free", b_OPENSSL_memory_free), TL_WRAP("OPENSSL_memory_get_size", b_OPENSSL_memory_get_size),
     TL_WRAP("close_range", b_close_range),
+    TL_WRAP("getgrgid", b_getgrgid), TL_WRAP("getgrgid_r", b_getgrgid_r),
+    TL_WRAP("getpwuid", b_getpwuid), TL_WRAP("getpwnam", b_getpwnam),
+    TL_WRAP("getpwuid_r", b_getpwuid_r), TL_WRAP("getpwnam_r", b_getpwnam_r),
+    TL_WRAP("execvpe", b_execvpe),
+    TL_WRAP("isinf", b_isinf), TL_WRAP("isnan", b_isnan), TL_WRAP("isinff", b_isinff), TL_WRAP("isnanf", b_isnanf),
+    TL_WRAP("_ZTHN2gl20gCurrentValidContextE", b_zth_gl_context),
+    TL_WRAP("_ZTHN3egl14gCurrentThreadE", b_zth_egl_thread),
+    TL_WRAP("_ZTHN2v88internal12trap_handler21g_thread_in_wasm_codeE", b_zth_v8_wasm),
+    TL_WRAP("_ZTHN3re25hooks7contextE", b_zth_re2),
     TL_WRAP("open", b_open), TL_WRAP("__open_2", b___open_2), TL_WRAP("close", b_close), TL_WRAP("read", b_read),
     TL_WRAP("__read_chk", b___read_chk), TL_WRAP("write", b_write), TL_WRAP("__write_chk", b___write_chk), TL_WRAP("writev", b_writev),
     TL_WRAP("pread64", b_pread64), TL_WRAP("pwrite64", b_pwrite64), TL_WRAP("pread", b_pread64), TL_WRAP("pwrite", b_pwrite64), TL_WRAP("__pread64_chk", b___pread64_chk), TL_WRAP("__pwrite64_chk", b___pwrite64_chk), TL_WRAP("__pwrite_chk", b___pwrite64_chk), TL_WRAP("__pread_chk", b___pread64_chk), TL_WRAP("lseek", b_lseek), TL_WRAP("lseek64", b_lseek),

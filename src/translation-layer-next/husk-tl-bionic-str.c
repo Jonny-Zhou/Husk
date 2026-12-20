@@ -739,7 +739,7 @@ const tl_bionic_entry tl_tab_str[] = {
     TL_WRAP("__strlen_chk", b___strlen_chk), TL_WRAP("__strchr_chk", b___strchr_chk), TL_WRAP("__strncat_chk", b___strncat_chk),
     TL_WRAP("__strncpy_chk2", b___strncpy_chk2),
     /* ctype.h, wctype.h */
-    TL_DIRECT(isalnum), TL_DIRECT(isalpha), TL_DIRECT(islower), TL_DIRECT(isupper), TL_DIRECT(isxdigit),
+    TL_DIRECT(isalnum), TL_DIRECT(isalpha), TL_DIRECT(isdigit), TL_DIRECT(islower), TL_DIRECT(isupper), TL_DIRECT(isxdigit),
     TL_DIRECT(tolower), TL_DIRECT(toupper), TL_DIRECT(isdigit_l), TL_DIRECT(islower_l), TL_DIRECT(isupper_l),
     TL_DIRECT(isxdigit_l), TL_DIRECT(tolower_l), TL_DIRECT(toupper_l),
     TL_DIRECT(isspace), TL_DIRECT(isprint), TL_DIRECT(isgraph), TL_DIRECT(iscntrl), TL_DIRECT(ispunct), TL_DIRECT(isblank),
