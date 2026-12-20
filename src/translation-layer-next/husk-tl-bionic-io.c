@@ -105,8 +105,55 @@ static int synth_file_n(const void *content, size_t n)
     return fd;
 }
 
+/* The guest process's name (its package), as /proc reports it. Apps read /proc/<pid>/cmdline to learn
+ * which process they are (Wandoujia's AFU log class splits it in <clinit>; WeChat and Woodbox gate
+ * main-process init on it): with no cmdline file the read fails, the name comes back null, and the
+ * first split/equals on it kills the app before its first frame. */
+static char g_proc_name[256] = "app_process64";
+void tl_set_process_name(const char *n) { if (n && n[0]) snprintf(g_proc_name, sizeof(g_proc_name), "%s", n); }
+static bool is_proc_leaf(const char *path, const char *leaf)
+{
+    if (!path || strncmp(path, "/proc/", 6)) return false;
+    const char *p = path + 6;
+    if (!strncmp(p, "self/", 5)) return !strcmp(p + 5, leaf);
+    if (!isdigit((unsigned char)*p)) return false;
+    while (isdigit((unsigned char)*p)) p++;
+    return *p == '/' && !strcmp(p + 1, leaf);
+}
+
 static const char *synth_content(const char *path, char *buf, size_t n)
 {
+    if (is_proc_leaf(path, "cmdline")) { snprintf(buf, n, "%s", g_proc_name); return buf; }
+    if (is_proc_leaf(path, "comm")) { snprintf(buf, n, "%.15s\n", g_proc_name); return buf; }
+    if (is_proc_leaf(path, "stat")) {
+        int pid = getpid();
+        snprintf(buf, n, "%d (%.15s) R 1 %d %d 0 -1 4194304 1000 0 0 0 10 5 0 0 20 0 8 0 100 800000000 300000 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", pid, g_proc_name, pid, pid);
+        return buf;
+    }
+    if (is_proc_leaf(path, "statm")) { snprintf(buf, n, "200000 75000 10000 5000 0 100000 0\n"); return buf; }
+    if (is_proc_leaf(path, "schedstat")) { snprintf(buf, n, "1000000 500000 100\n"); return buf; }
+    if (is_proc_leaf(path, "cgroup")) { snprintf(buf, n, "0::/\n"); return buf; }
+    if (is_proc_leaf(path, "oom_adj")) { snprintf(buf, n, "0\n"); return buf; }
+    if (is_proc_leaf(path, "attr/current")) { snprintf(buf, n, "u:r:untrusted_app:s0:c512,c768\n"); return buf; }
+    if (is_proc_leaf(path, "smaps")) {
+        size_t tl_ld_maps(char *buf, size_t n, const char *libdir);
+        char dir[1024]; snprintf(dir, sizeof(dir), "%s/lib", tl_data_dir());
+        tl_ld_maps(buf, n, dir);
+        return buf;
+    }
+    if (!strcmp(path, "/proc/version")) { snprintf(buf, n, "Linux version 6.1.0-android14 (build@android) (clang version 17.0.2) #1 SMP PREEMPT\n"); return buf; }
+    if (!strcmp(path, "/proc/loadavg")) { snprintf(buf, n, "0.10 0.05 0.01 1/100 %d\n", getpid()); return buf; }
+    if (!strcmp(path, "/proc/stat")) {
+        long ncpu = getenv("TL_NCPU") ? atol(getenv("TL_NCPU")) : sysconf(_SC_NPROCESSORS_ONLN);
+        size_t l = (size_t)snprintf(buf, n, "cpu  1000 0 1000 90000 100 0 0 0 0 0\n");
+        for (long i = 0; i < ncpu && l < n; i++) l += (size_t)snprintf(buf + l, n - l, "cpu%ld 200 0 200 15000 20 0 0 0 0 0\n", i);
+        if (l < n) snprintf(buf + l, n - l, "intr 0\nctxt 100000\nbtime 1700000000\nprocesses 1000\nprocs_running 1\nprocs_blocked 0\n");
+        return buf;
+    }
+    if (!strcmp(path, "/proc/mounts")) { snprintf(buf, n, "rootfs / rootfs ro 0 0\n/dev/block/dm-0 /system ext4 ro 0 0\n/dev/block/dm-1 /data ext4 rw 0 0\n"); return buf; }
+    if (!strcmp(path, "/proc/net/xt_qtaguid/stats")) { snprintf(buf, n, "idx iface acct_tag_hex uid_tag_int cnt_set rx_bytes rx_packets tx_bytes tx_packets rx_tcp_bytes rx_tcp_packets rx_udp_bytes rx_udp_packets rx_other_bytes rx_other_packets tx_tcp_bytes tx_tcp_packets tx_udp_bytes tx_udp_packets tx_other_bytes tx_other_packets\n"); return buf; }
+    if (!strcmp(path, "/proc/tty/drivers")) { snprintf(buf, n, "/dev/tty /dev/tty 5 0 system:/dev/tty\n/dev/console /dev/console 5 1 system:console\n"); return buf; }
+    if (!strcmp(path, "/sys/fs/selinux/enforce")) { snprintf(buf, n, "1\n"); return buf; }
     if (!strcmp(path, "/proc/cpuinfo")) {
         buf[0] = 0;
         long ncpu = getenv("TL_NCPU") ? atol(getenv("TL_NCPU")) : sysconf(_SC_NPROCESSORS_ONLN);
@@ -131,8 +178,8 @@ static const char *synth_content(const char *path, char *buf, size_t n)
         tl_ld_maps(buf, n, dir);
         return buf;
     }
-    if (!strcmp(path, "/proc/self/status")) {
-        snprintf(buf, n, "Name:\tapp_process64\nUmask:\t0077\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\nUid:\t10001\t10001\t10001\t10001\nGid:\t10001\t10001\t10001\t10001\nFDSize:\t256\nGroups:\t10001 3003 9997\nVmPeak:\t  800000 kB\nVmSize:\t  800000 kB\nVmRSS:\t  300000 kB\nVmData:\t  200000 kB\nVmStk:\t    8192 kB\nThreads:\t8\nSigQ:\t0/10000\nSigPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t0\n", getpid(), getpid());
+    if (is_proc_leaf(path, "status")) {
+        snprintf(buf, n, "Name:\t%.15s\nUmask:\t0077\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\nUid:\t10001\t10001\t10001\t10001\nGid:\t10001\t10001\t10001\t10001\nFDSize:\t256\nGroups:\t10001 3003 9997\nVmPeak:\t  800000 kB\nVmSize:\t  800000 kB\nVmRSS:\t  300000 kB\nVmData:\t  200000 kB\nVmStk:\t    8192 kB\nThreads:\t8\nSigQ:\t0/10000\nSigPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t0\n", g_proc_name, getpid(), getpid());
         return buf;
     }
     return NULL;
@@ -149,6 +196,7 @@ int tl_synth_open(const char *path)
                          23, 0, 51, 4096, 0, 0 };
         return synth_file_n(v, sizeof(v));
     }
+    if (is_proc_leaf(path, "cmdline")) return synth_file_n(g_proc_name, strlen(g_proc_name) + 1);
     static __thread char content[65536];
     const char *s = synth_content(path, content, sizeof(content));
     return s ? synth_file(s) : -1;
@@ -593,6 +641,7 @@ static int b_open(const char *path, int flags, unsigned mode)
     const char *real = tl_path_resolve(path, buf, sizeof(buf));
     if (real && (flags & 3) == 0) fill_lib_standin(real);
     if (strstr(path, "/auxv")) { int afd = tl_synth_open(path); if (afd >= 0) return afd; }   /* binary, not text */
+    if (is_proc_leaf(path, "cmdline")) { int cfd = synth_file_n(g_proc_name, strlen(g_proc_name) + 1); if (cfd >= 0) return cfd; }   /* argv[0] NUL-terminated, as the kernel gives it */
     const char *s = synth_content(path, content, sizeof(content));
     if (s) {
         int fd = synth_file(s);

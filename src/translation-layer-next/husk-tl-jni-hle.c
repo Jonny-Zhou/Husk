@@ -1458,6 +1458,7 @@ static const tl_jhle k_hle[] = {
 void tl_hle_configure(const char *pkg, const char *apk, const char *data, int w, int h)
 {
     snprintf(H.pkg, sizeof(H.pkg), "%s", pkg);
+    { void tl_set_process_name(const char *n); tl_set_process_name(pkg); }
     snprintf(H.apk, sizeof(H.apk), "%s", apk);
     snprintf(H.data, sizeof(H.data), "%s", data);
     snprintf(H.files, sizeof(H.files), "%s/files", data);
