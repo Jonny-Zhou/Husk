@@ -120,8 +120,9 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// landscape in a landscape window, portrait in a portrait one).
     /// The host owns the scene's orientation; when the window's shape
     /// disagrees with a declared class, the surface is presented
-    /// upright in the window (letterboxed or stretch-filled), never
-    /// turned sideways and never resized into the wrong shape.
+    /// presented without squeezing: portrait surfaces letterboxed
+    /// upright, landscape surfaces rotated to fill (1.0.20), never
+    /// resized into the wrong shape.
     private enum OrientationClass: Equatable {
         case portraitOnly
         case landscapeOnly
@@ -139,7 +140,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case rotatedTopRight    // landscape surface turned so its top is on the window's right edge
         case rotatedTopLeft     // landscape surface turned so its top is on the window's left edge
         case letterboxed        // portrait surface upright, centred in a landscape window (fills the height)
-        case stretchedFill      // landscape surface stretched to fill a portrait window
+        case stretchedFill      // retired in 1.0.20 (squeezed content); presentation() never returns it
     }
     private var presentationMode: PresentationMode = .upright
     /// The window-space rect the surface occupies (the full bounds except
@@ -582,9 +583,12 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case .fixed(let landscape): return landscape
         case .followWindow: return windowLandscape
         case .sensor:
-            if let iface = window?.windowScene?.interfaceOrientation, iface != .unknown {
-                return iface.isLandscape
-            }
+            // The window's shape, not the interface's (1.0.20): in ZC window mode the guest
+            // window can be portrait-shaped while the device interface is landscape; taking
+            // the interface's shape demanded a landscape surface in a portrait window and
+            // squeezed the app (ES File Explorer). Fullscreen, window and interface agree,
+            // so sensor behaviour there is unchanged. A sensor app re-lays out on the
+            // configuration change, as Android multi-window does.
             return windowLandscape
         }
     }
@@ -603,7 +607,11 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case 0, 6, 8, 11: newClass = .landscapeOnly
         case 1, 7, 9, 12: newClass = .portraitOnly
         case 2, 4, 10, 13: newClass = .sensor
-        case -1, 3: newClass = Self.manifestClass(apk, portrait: portrait)
+        // Unspecified/behind from the top activity (1.0.20): the framework resolves -1 to the
+        // activity's own manifest declaration before it reaches here, so a -1 here means the
+        // activity declares nothing — the window decides, as Android's system does. Mapping
+        // to the launcher's class locked unspecified sub-activities to the launcher's shape.
+        case -1, 3: newClass = .followWindow
         case 5: newClass = .fixed(landscape: false)
         case 14:
             let landscape = presentationSurface.w != 0 ? presentationSurface.w > presentationSurface.h
@@ -642,19 +650,18 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// while the device is flat or face down.
     /// The presentation for the current bounds: surface size in pixels, the
     /// window-space rect it occupies, and how the layer turns it.
-    /// 1.0.15, one rule: a declared class decides the surface shape; the
-    /// window never overrides it. A declared surface keeps one pixel
-    /// pair (short x long) in both window shapes, so turning the phone
-    /// never resizes the engine for a declared app. When the window's
-    /// shape disagrees: a portrait surface is letterboxed upright —
-    /// aspect-fit, fills the height, side bars, NEVER stretched; a
-    /// landscape surface in a portrait window stretch-fills the whole
-    /// window (the fallback for a window that cannot turn; the user
-    /// normally rotates the device and gets the true landscape
-    /// surface). Sensor apps take the interface's shape and
-    /// declared-nothing apps take the window's shape; both resize with
-    /// a real configuration change and the app re-lays out, as on
-    /// Android. The surface is never turned sideways.
+    /// One rule (1.0.20): the presentation NEVER squeezes. A declared
+    /// class decides the surface shape; the window never overrides it.
+    /// When the window's shape disagrees: a portrait surface is
+    /// letterboxed upright — aspect-fit, fills the height, side bars; a
+    /// landscape surface in a portrait window is presented ROTATED to
+    /// fill the window (the surface is the window transposed, so the
+    /// turn is exact — no anamorphic scale), and the user turns the
+    /// phone to read it. The 1.0.15 stretch-fill squeezed MarcoTV's TV
+    /// UI and ES File Explorer horizontally (Jonny 09:02/09:07 CST).
+    /// Sensor and declared-nothing apps take the window's shape; both
+    /// resize with a real configuration change and the app re-lays out,
+    /// as on Android.
     private func presentation() -> (w: Int, h: Int, mode: PresentationMode, rect: CGRect) {
         let bw = Int((bounds.width * contentScaleFactor).rounded())
         let bh = Int((bounds.height * contentScaleFactor).rounded())
@@ -667,8 +674,12 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             return (bw, bh, .upright, bounds)
         }
         if surfaceLandscape {
-            // Landscape surface, portrait window: stretch-fill the window.
-            return (long, short, .stretchedFill, bounds)
+            // Landscape surface, portrait window: rotated to fill. Which
+            // way the top faces follows the device (turning the phone
+            // either way makes it upright); flat/portrait defaults to
+            // top-left, Android's ROTATION_90 landscape.
+            let mode: PresentationMode = UIDevice.current.orientation == .landscapeRight ? .rotatedTopRight : .rotatedTopLeft
+            return (long, short, mode, bounds)
         }
         // Portrait surface, landscape window: aspect-fit, fill the
         // height, centred with side bars. Never stretched.

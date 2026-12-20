@@ -19,6 +19,7 @@ bool tl_ld_covers(const void *addr, size_t bytes);
 
 #include <ctype.h>
 #include <dirent.h>
+#include <malloc/malloc.h>
 #include <errno.h>
 #include <execinfo.h>
 #include <TargetConditionals.h>
@@ -1450,6 +1451,38 @@ static void *b_mmap(void *addr, size_t len, int prot, int flags, int fd, long of
     int df = flags & 0x3;                                   /* MAP_SHARED / MAP_PRIVATE */
     if (flags & 0x10)   df |= MAP_FIXED;
     if (flags & 0x20)   df |= MAP_ANON;
+    /* A virtual file (a stored APK entry behind an fd: lib stand-ins, jar resources): the fd is the APK's own and the
+     * guest's offset is within the entry, so a plain mmap would map the APK's bytes at the wrong place (WeChat's CSO
+     * loader maps its .$cso.so inputs and read zip headers as CSO magic). Map the entry's bytes: directly when the
+     * effective offset is host-page-aligned and the mapping stays inside the entry, else anonymous memory filled
+     * from the entry (zero past its end, as a file mapping reads). */
+    if (!(flags & 0x20) && fd >= 0 && vfd_is(fd)) {
+        uint64_t voff = g_vfd[fd].off, vsize = g_vfd[fd].size;
+        if (off < 0 || (uint64_t)off > vsize) { tl_set_guest_errno(22); return MAP_FAILED; }
+        size_t avail = (size_t)(vsize - (uint64_t)off);
+        TL_ERRNO_BEGIN();
+        void *r;
+        if (len <= avail && !((voff + (uint64_t)off) & (uint64_t)(getpagesize() - 1)) && !(flags & 0x10)) {
+            r = mmap(addr, len, prot_filter(prot, "mmap"), MAP_PRIVATE, fd, (off_t)(voff + (uint64_t)off));
+        } else {
+            int mf = MAP_PRIVATE | MAP_ANON | ((flags & 0x10) && addr ? MAP_FIXED : 0);
+            r = mmap((flags & 0x10) ? addr : NULL, len, PROT_READ | PROT_WRITE, mf, -1, 0);
+            if (r != MAP_FAILED) {
+                size_t want = len < avail ? len : avail, got = 0;
+                while (got < want) { ssize_t n = pread(fd, (char *)r + got, want - got, (off_t)(voff + (uint64_t)off + got)); if (n <= 0) break; got += (size_t)n; }
+                if (prot_filter(prot, "mmap") != (PROT_READ | PROT_WRITE)) mprotect(r, len, prot_filter(prot, "mmap"));
+            }
+        }
+        TL_ERRNO_END();
+        if (r != MAP_FAILED && (prot & PROT_EXEC)) {
+            tl_note_once("a virtual file was mapped executable: refused, so anonymous executable memory is used");
+            TL_ERRNO_BEGIN(); munmap(r, len); TL_ERRNO_END();
+            tl_set_guest_errno(13); r = MAP_FAILED;
+        }
+        mm_trace("mmap-vfd", r, len, prot, flags);
+        if (r == MAP_FAILED) tl_log_line("mm: mmap of a virtual file FAILED len=%#zx prot=%d flags=%#x errno=%d", len, prot, flags, errno);
+        return r;
+    }
     TL_ERRNO_BEGIN();
     bool force_phantom = mm_force_phantom();
     bool refuse = false;
@@ -2063,7 +2096,182 @@ static int stub_enosys_i(const char *what)
 static int b_inotify_init(void) { return stub_enosys_i("inotify_init"); }
 static int b_inotify_add_watch(int a, const char *b, unsigned c) { (void)a; (void)b; (void)c; return stub_enosys_i("inotify_add_watch"); }
 
+/* fts(3): bionic's directory walk. WeChat's libwechatcommon imports it globally (cache/file sweeps at start-up);
+ * unbound it was a stub returning NULL, so the walk silently did nothing or faulted on the NULL. Entries carry
+ * bionic's FTSENT layout and a guest-layout stat. The walk never chdirs (FTS_NOCHDIR semantics always), honours
+ * PHYSICAL/LOGICAL stat choice, NOSTAT, SEEDOT and XDEV, and returns directories pre-order with a post-order
+ * FTS_DP, as bionic does. */
+typedef struct tl_ftsent {
+    struct tl_ftsent *cycle, *parent, *link;
+    long number;
+    void *pointer;
+    char *accpath;
+    char *path;
+    int err_no;
+    int symfd;
+    unsigned short pathlen, namelen;
+    uint64_t ino, dev, nlink;
+    short level;
+    unsigned short info, flags, instr;
+    guest_stat *statp;
+    char name[1];
+} tl_ftsent;
+typedef struct tl_fts {
+    int options;
+    dev_t root_dev;
+    struct tl_fts_node { char *path; short level; bool post; } *stack;
+    size_t nstack, cap;
+    tl_ftsent *cur;
+    guest_stat cur_stat;
+    char *cur_path;
+} tl_fts;
+static void fts_push(tl_fts *f, const char *path, short level, bool post)
+{
+    if (f->nstack == f->cap) { f->cap = f->cap ? f->cap * 2 : 64; f->stack = realloc(f->stack, f->cap * sizeof(*f->stack)); }
+    f->stack[f->nstack].path = strdup(path);
+    f->stack[f->nstack].level = level;
+    f->stack[f->nstack].post = post;
+    f->nstack++;
+}
+static tl_ftsent *fts_make(tl_fts *f, const char *path, short level, unsigned short info, const struct stat *st, int err)
+{
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!*base) base = path;
+    size_t nl = strlen(base);
+    tl_ftsent *e = calloc(1, sizeof(tl_ftsent) + nl);
+    memcpy(e->name, base, nl + 1);
+    free(f->cur_path);
+    f->cur_path = strdup(path);
+    e->path = f->cur_path;
+    e->accpath = f->cur_path;
+    e->pathlen = (unsigned short)strlen(path);
+    e->namelen = (unsigned short)nl;
+    e->level = level;
+    e->info = info;
+    e->err_no = err;
+    if (st) {
+        fill_stat(&f->cur_stat, st);
+        e->statp = &f->cur_stat;
+        e->ino = (uint64_t)st->st_ino; e->dev = (uint64_t)st->st_dev; e->nlink = (uint64_t)st->st_nlink;
+    }
+    free(f->cur);
+    f->cur = e;
+    return e;
+}
+static tl_fts *b_fts_open(char *const *paths, int options, void *compar)
+{
+    (void)compar;
+    if (!paths || !paths[0]) { tl_set_guest_errno(22); return NULL; }
+    tl_fts *f = calloc(1, sizeof(tl_fts));
+    f->options = options;
+    int n = 0;
+    while (paths[n]) n++;
+    for (int i = n - 1; i >= 0; i--) fts_push(f, paths[i], 0, false);
+    struct stat st;
+    f->root_dev = stat(paths[0], &st) == 0 ? st.st_dev : 0;
+    return f;
+}
+static tl_ftsent *b_fts_read(tl_fts *f)
+{
+    if (!f) return NULL;
+    while (f->nstack) {
+        struct tl_fts_node node = f->stack[--f->nstack];
+        if (node.post) {
+            struct stat st;
+            bool ok = stat(node.path, &st) == 0;
+            tl_ftsent *e = fts_make(f, node.path, node.level, 6 /* FTS_DP */, ok ? &st : NULL, 0);
+            free(node.path);
+            return e;
+        }
+        struct stat lst;
+        if (lstat(node.path, &lst) != 0) {
+            int e0 = errno;
+            tl_ftsent *e = fts_make(f, node.path, node.level, 10 /* FTS_NS */, NULL, e0);
+            free(node.path);
+            return e;
+        }
+        bool is_link = S_ISLNK(lst.st_mode);
+        struct stat st = lst;
+        if (is_link && (f->options & 0x001)) {           /* FTS_LOGICAL */
+            if (stat(node.path, &st) != 0) {
+                tl_ftsent *e = fts_make(f, node.path, node.level, 13 /* FTS_SLNONE */, &lst, errno);
+                free(node.path);
+                return e;
+            }
+            is_link = false;
+        }
+        bool is_dir = S_ISDIR(st.st_mode);
+        unsigned short info = is_link ? 12 /* FTS_SL */ : is_dir ? 1 /* FTS_D */ : S_ISREG(st.st_mode) ? 8 /* FTS_F */ : 3 /* FTS_DEFAULT */;
+        if (f->options & 0x004) { info = is_dir ? 1 : 11 /* FTS_NSOK */; }   /* FTS_NOSTAT */
+        tl_ftsent *e = fts_make(f, node.path, node.level, info, (f->options & 0x004) ? NULL : &st, 0);
+        if (is_dir && !(f->options & 0x020 && node.level > 0 && st.st_dev != f->root_dev)) {
+            DIR *d = opendir(node.path);
+            if (!d) { e->info = 4 /* FTS_DNR */; e->err_no = errno; free(node.path); return e; }
+            char **names = NULL; size_t nn = 0, nc = 0;
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (!(f->options & 0x010) && (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))) continue;
+                if (nn == nc) { nc = nc ? nc * 2 : 32; names = realloc(names, nc * sizeof(char *)); }
+                names[nn++] = strdup(de->d_name);
+            }
+            closedir(d);
+            fts_push(f, node.path, node.level, true);
+            for (size_t i = nn; i-- > 0;) {
+                char child[PATH_MAX];
+                snprintf(child, sizeof(child), "%s/%s", node.path, names[i]);
+                fts_push(f, child, (short)(node.level + 1), false);
+                free(names[i]);
+            }
+            free(names);
+        }
+        free(node.path);
+        return e;
+    }
+    return NULL;
+}
+static int b_fts_set(tl_fts *f, tl_ftsent *e, int instr)
+{
+    if (!f || !e) return -1;
+    if (instr == 4 /* FTS_SKIP */ && f->nstack) {
+        /* the top of the stack is this directory's post-order entry; drop its pending children */
+        char *dir = f->cur_path;
+        while (f->nstack) {
+            struct tl_fts_node *t = &f->stack[f->nstack - 1];
+            if (t->post && dir && !strcmp(t->path, dir)) break;
+            if (t->level <= e->level) break;
+            free(t->path);
+            f->nstack--;
+        }
+    }
+    return 0;
+}
+static int b_fts_close(tl_fts *f)
+{
+    if (!f) return -1;
+    for (size_t i = 0; i < f->nstack; i++) free(f->stack[i].path);
+    free(f->stack);
+    free(f->cur);
+    free(f->cur_path);
+    free(f);
+    return 0;
+}
+/* BoringSSL's allocator hooks (libflutter imports them weak from libcrypto): malloc-backed, as libcrypto's are. */
+static void *b_OPENSSL_memory_alloc(size_t n) { return malloc(n ? n : 1); }
+static void b_OPENSSL_memory_free(void *p) { free(p); }
+static size_t b_OPENSSL_memory_get_size(void *p) { return p ? malloc_size(p) : 0; }
+static int b_close_range(unsigned int first, unsigned int last, int flags)
+{
+    (void)flags;
+    if (last > (1u << 20)) last = 1u << 20;
+    for (unsigned int fd = first; fd <= last; fd++) close((int)fd);
+    return 0;
+}
+
 const tl_bionic_entry tl_tab_io[] = {
+    TL_WRAP("fts_open", b_fts_open), TL_WRAP("fts_read", b_fts_read), TL_WRAP("fts_set", b_fts_set), TL_WRAP("fts_close", b_fts_close),
+    TL_WRAP("OPENSSL_memory_alloc", b_OPENSSL_memory_alloc), TL_WRAP("OPENSSL_memory_free", b_OPENSSL_memory_free), TL_WRAP("OPENSSL_memory_get_size", b_OPENSSL_memory_get_size),
+    TL_WRAP("close_range", b_close_range),
     TL_WRAP("open", b_open), TL_WRAP("__open_2", b___open_2), TL_WRAP("close", b_close), TL_WRAP("read", b_read),
     TL_WRAP("__read_chk", b___read_chk), TL_WRAP("write", b_write), TL_WRAP("__write_chk", b___write_chk), TL_WRAP("writev", b_writev),
     TL_WRAP("pread64", b_pread64), TL_WRAP("pwrite64", b_pwrite64), TL_WRAP("pread", b_pread64), TL_WRAP("pwrite", b_pwrite64), TL_WRAP("__pread64_chk", b___pread64_chk), TL_WRAP("__pwrite64_chk", b___pwrite64_chk), TL_WRAP("__pwrite_chk", b___pwrite64_chk), TL_WRAP("__pread_chk", b___pread64_chk), TL_WRAP("lseek", b_lseek), TL_WRAP("lseek64", b_lseek),

@@ -99,7 +99,17 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         each(c -> c.onActivityPostStarted(this));
     }
     public final void huskRestart() { onRestart(); }
+    /* The orientation this activity imposes while it is on top: its runtime request, or (for
+     * UNSPECIFIED) its manifest declaration. Re-applied on every resume (1.0.20): returning to
+     * an activity after a landscape one finished must release the landscape lock — applying
+     * only at window creation left the host locked and the portrait UI squeezed into a
+     * landscape surface (ES File Explorer). */
+    private int huskEffectiveOrientation() {
+        if (mRequestedOrientation == -1 && mInfo != null) return mInfo.screenOrientation;
+        return mRequestedOrientation;
+    }
     public final void huskResume() {
+        husk.Native.setOrientation(huskEffectiveOrientation());
         each(c -> c.onActivityPreResumed(this));
         mCalled = false;
         onResume();
@@ -234,7 +244,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
              * activity's orientation governs, so an unspecified activity
              * releases a previous activity's lock. Skipping -1 left the host
              * locked to whatever an earlier activity asked for. */
-            husk.Native.setOrientation(mRequestedOrientation);
+            husk.Native.setOrientation(huskEffectiveOrientation());
         }
         return mWindow;
     }
@@ -286,7 +296,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         if (v) makeVisible();
         else if (mWindow != null && mWindow.peekDecorView() != null) mWindow.peekDecorView().setVisibility(View.INVISIBLE);
     }
-    public void setRequestedOrientation(int o) { mRequestedOrientation = o; husk.Native.setOrientation(o); }
+    public void setRequestedOrientation(int o) { mRequestedOrientation = o; husk.Native.setOrientation(huskEffectiveOrientation()); }
     public int getRequestedOrientation() { return mRequestedOrientation; }
     public void setShowWhenLocked(boolean b) {}
     public void setTurnScreenOn(boolean b) {}

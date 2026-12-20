@@ -37,6 +37,7 @@ typedef struct tl_lib tl_lib;
 /* Where libraries come from: the APKs' lib/arm64-v8a/ directories. */
 #define TL_LD_MAX_APKS 48   /* a big game ships a dozen asset-pack splits besides its config ones (Disney Speedstorm: 16) */
 bool tl_ld_add_apk(const char *path);
+const char *tl_ld_main_apk(void);   /* the base APK's path, or NULL before one is added */
 /* Forget the current app's APKs and libraries so another app can load. Runtime (system) libraries stay. */
 void tl_ld_reset_session(void);
 /* A split APK of the app about to start; added right after its base APK, whichever engine adds that. */

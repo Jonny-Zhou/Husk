@@ -27,6 +27,7 @@
 
 #include "husk-tl-internal.h"
 #include "husk-tl-ld.h"
+#include "husk-tl-sdl.h"
 #include "husk-tl-jni.h"
 
 /* ---------------------------------------------------------------- looper */
@@ -305,7 +306,9 @@ static void aconfig_fill(tl_aconfig *c)
     }
     c->orientation = tl_surface_orientation();
     c->ui_mode_night = tl_surface_night();
-    c->density = 480; c->screen_long = 2; c->screen_size = 2; c->ui_mode_type = 1;
+    c->density = 480; c->screen_long = 2; c->screen_size = 2;
+    /* A leanback app hears TELEVISION here too (1.0.20), matching Configuration.uiMode. */
+    { const char *apk = tl_ld_main_apk(); c->ui_mode_type = (apk && tl_manifest_is_tv(apk)) ? 4 : 1; }
 }
 static tl_aconfig *b_AConfiguration_new(void)
 {

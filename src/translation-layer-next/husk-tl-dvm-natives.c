@@ -2182,7 +2182,8 @@ NAT(System_loadLibrary)
     const char *n = tl_jni_string(a[0].l);
     if (!n) return npe("libname");
     char base[300]; snprintf(base, sizeof(base), "lib%s.so", n);
-    if (!tl_dvm_load_library(base)) return dvm_throw("java/lang/UnsatisfiedLinkError", "dlopen failed: library \"%s\" not found", base);
+    if (!tl_dvm_load_library(base)) { tl_log_line("javaapp: System.loadLibrary(%s) FAILED", base); return dvm_throw("java/lang/UnsatisfiedLinkError", "dlopen failed: library \"%s\" not found", base); }
+    tl_log_line("javaapp: System.loadLibrary(%s) ok", base);
     return !tl_jni_pending();
 }
 NAT(System_load)
@@ -2190,7 +2191,8 @@ NAT(System_load)
     (void)self; (void)ret;
     const char *n = tl_jni_string(a[0].l);
     if (!n) return npe("path");
-    if (!tl_dvm_load_library(n)) return dvm_throw("java/lang/UnsatisfiedLinkError", "dlopen failed: library \"%s\" not found", n);
+    if (!tl_dvm_load_library(n)) { tl_log_line("javaapp: System.load(%s) FAILED", n); return dvm_throw("java/lang/UnsatisfiedLinkError", "dlopen failed: library \"%s\" not found", n); }
+    tl_log_line("javaapp: System.load(%s) ok", n);
     return !tl_jni_pending();
 }
 

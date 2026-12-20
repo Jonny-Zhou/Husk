@@ -737,7 +737,7 @@ static void *dlopen_impl(const char *path, int flags)
     tl_lib *L = tl_ld_find_lib(base);
     if (!L) L = tl_ld_load(path[0] == '/' ? path : base);
     if (getenv("TL_DL_TRACE")) tl_log_line("dl: dlopen(%s) -> %s", path, L ? "ok" : "not found");
-    if (!L) { dl_fail("dlopen failed: library \"%s\" not found", path); return NULL; }
+    if (!L) { tl_log_line("dl: dlopen(%s) FAILED: not found (no loaded library, no APK entry, no file)", path); dl_fail("dlopen failed: library \"%s\" not found", path); return NULL; }
     tl_ld_init(L);
     return L;
 }

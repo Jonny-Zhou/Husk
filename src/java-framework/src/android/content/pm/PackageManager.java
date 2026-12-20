@@ -197,12 +197,16 @@ public class PackageManager {
                 || name.startsWith("android.hardware.sensor.accelerometer") || name.startsWith("android.hardware.audio")
                 || name.startsWith("android.software.webview") || name.startsWith("android.software.opengles"))
             return true;
-        if (name.equals(FEATURE_LEANBACK) || name.equals(FEATURE_TELEVISION) || name.equals(FEATURE_WATCH)
+        /* A leanback app runs as a TV (1.0.20): the TV features answer true for it, matching its
+         * TELEVISION uiMode, so TV-gated code paths are reachable consistently. */
+        if (name.equals(FEATURE_LEANBACK) || name.equals(FEATURE_TELEVISION)
+                || name.equals("android.software.live_tv") || name.equals("android.software.leanback_only"))
+            return husk.Native.uiModeType() == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+        if (name.equals(FEATURE_WATCH)
                 || name.equals(FEATURE_AUTOMOTIVE) || name.equals(FEATURE_PC) || name.equals(FEATURE_EMBEDDED)
                 || name.equals(FEATURE_NFC) || name.equals("android.hardware.consumerir") || name.equals(FEATURE_FINGERPRINT)
                 || name.equals("android.hardware.biometrics.face") || name.equals("android.hardware.biometrics.iris")
-                || name.equals("android.hardware.ethernet") || name.equals("android.software.live_tv")
-                || name.equals("android.software.leanback_only"))
+                || name.equals("android.hardware.ethernet"))
             return false;
         for (String y : FEATURES_YES) if (y.equals(name)) return true;
         return false;
