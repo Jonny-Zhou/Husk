@@ -9,6 +9,7 @@
  */
 #define _DARWIN_C_SOURCE
 #include "husk-tl-art.h"
+#include "husk-tl-bionic.h"
 
 #include <errno.h>
 #include <pthread.h>

@@ -9,6 +9,7 @@
  */
 #define _DARWIN_C_SOURCE
 #include "husk-tl-bionic.h"
+#include "husk-tl-art.h"
 const char *tl_ld_main_apk(void);
 bool tl_ld_aot_contains(const void *addr);
 bool tl_ld_covers(const void *addr, size_t bytes);
@@ -863,6 +864,7 @@ static int b_mknodat(int dirfd, const char *p, unsigned mode, unsigned long dev)
     return b_mknod(p, mode, dev);
 }
 static int b_mkfifoat(int dirfd, const char *p, unsigned mode) { return b_mknodat(dirfd, p, (mode & 0777) | 0010000, 0); }
+static bool proc_dir_kind(const char *p, int *fd_out);
 /* TL_FILE_TRACE also says what is asked of the file system without opening anything: which paths a game probes for, and whether they are there. */
 static void ftrace(const char *what, const char *path, int r, int e)
 {
@@ -895,7 +897,6 @@ static int b_fchmod(int fd, unsigned m) { TL_ERRNO_BEGIN(); int r = fchmod(fd, (
 static int b_link(const char *a, const char *b2) { char x[1024], y[1024]; TL_ERRNO_BEGIN(); int r = link(tl_path_resolve(a, x, sizeof(x)), tl_path_resolve(b2, y, sizeof(y))); TL_ERRNO_END(); return r; }
 static int b_symlink(const char *a, const char *b2) { char y[1024]; TL_ERRNO_BEGIN(); int r = symlink(a, tl_path_resolve(b2, y, sizeof(y))); TL_ERRNO_END(); return r; }
 static bool is_proc_exe(const char *p) { return p && (!strcmp(p, "/proc/self/exe") || (!strncmp(p, "/proc/", 6) && strstr(p, "/exe") && strlen(strstr(p, "/exe")) == 4)); }
-static bool proc_dir_kind(const char *p, int *fd_out);
 static long b_readlink(const char *p, char *buf, size_t n)
 {
     /* An Android app's executable is the zygote's app_process. The host has no /proc, and code that sizes a string with the result (DXVK's
