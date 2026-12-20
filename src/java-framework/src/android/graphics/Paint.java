@@ -273,14 +273,30 @@ public class Paint {
     public void getFontMetricsIntForLocale(android.graphics.Paint.FontMetricsInt p0) {}
     public java.lang.String getFontVariationOverride() { return (java.lang.String) huskFill.get("FontVariationOverride"); }
     public long getNativeInstance() { return 0L; }
-    public int getOffsetForAdvance(char[] p0, int p1, int p2, int p3, int p4, boolean p5, float p6) { return 0; }
-    public float getRunCharacterAdvance(java.lang.CharSequence p0, int p1, int p2, int p3, int p4, boolean p5, int p6, float[] p7, int p8) { return 0f; }
-    public float getRunCharacterAdvance(java.lang.CharSequence p0, int p1, int p2, int p3, int p4, boolean p5, int p6, float[] p7, int p8, android.graphics.RectF p9, android.graphics.Paint.RunInfo p10) { return 0f; }
-    public float getRunCharacterAdvance(char[] p0, int p1, int p2, int p3, int p4, boolean p5, int p6, float[] p7, int p8) { return 0f; }
-    public float getRunCharacterAdvance(char[] p0, int p1, int p2, int p3, int p4, boolean p5, int p6, float[] p7, int p8, android.graphics.RectF p9, android.graphics.Paint.RunInfo p10) { return 0f; }
+    public int getOffsetForAdvance(char[] p0, int p1, int p2, int p3, int p4, boolean p5, float p6) { return getOffsetForAdvance(new String(p0), p1, p2, p3, p4, p5, p6); }
+    public float getRunCharacterAdvance(java.lang.CharSequence p0, int p1, int p2, int p3, int p4, boolean p5, int p6, float[] p7, int p8) { return runCharAdvance(p0.toString(), p1, p2, p3, p4, p6, p7, p8); }
+    public float getRunCharacterAdvance(java.lang.CharSequence p0, int p1, int p2, int p3, int p4, boolean p5, int p6, float[] p7, int p8, android.graphics.RectF p9, android.graphics.Paint.RunInfo p10) { float r = runCharAdvance(p0.toString(), p1, p2, p3, p4, p6, p7, p8); if (p9 != null) { Rect b = new Rect(); getTextBounds(p0.toString(), p1, p2, b); p9.set(b.left, b.top, b.right, b.bottom); } if (p10 != null) p10.setClusterCount(Math.max(0, p2 - p1)); return r; }
+    public float getRunCharacterAdvance(char[] p0, int p1, int p2, int p3, int p4, boolean p5, int p6, float[] p7, int p8) { return runCharAdvance(new String(p0), p1, p2, p3, p4, p6, p7, p8); }
+    public float getRunCharacterAdvance(char[] p0, int p1, int p2, int p3, int p4, boolean p5, int p6, float[] p7, int p8, android.graphics.RectF p9, android.graphics.Paint.RunInfo p10) { float r = runCharAdvance(new String(p0), p1, p2, p3, p4, p6, p7, p8); if (p9 != null) { Rect b = new Rect(); getTextBounds(new String(p0), p1, p2, b); p9.set(b.left, b.top, b.right, b.bottom); } if (p10 != null) p10.setClusterCount(Math.max(0, p2 - p1)); return r; }
+    private float runCharAdvance(String s, int start, int end, int cs, int ce, int offset, float[] adv, int ai) {
+        if (s == null) return 0f;
+        int n = s.length();
+        cs = Math.max(0, Math.min(cs, n)); ce = Math.max(cs, Math.min(ce, n));
+        start = Math.max(cs, Math.min(start, ce)); end = Math.max(start, Math.min(end, ce));
+        offset = Math.max(start, Math.min(offset, end));
+        float[] w = new float[Math.max(1, ce - cs)];
+        husk.Gfx.txWidths(s, cs, ce, mP, huskFace(), w);
+        float total = 0f;
+        for (int i = start; i < end; i++) {
+            if (adv != null && ai + (i - start) >= 0 && ai + (i - start) < adv.length) adv[ai + (i - start)] = w[i - cs];
+            if (i < offset) total += w[i - cs];
+        }
+        return total;
+    }
     public long getShadowLayerColorLong() { return 0L; }
     public void getTextPath(char[] p0, int p1, int p2, float p3, float p4, android.graphics.Path p5) {}
-    public float getTextRunAdvances(char[] p0, int p1, int p2, int p3, int p4, boolean p5, float[] p6, int p7) { return 0f; }
+    public float getTextRunAdvances(char[] p0, int p1, int p2, int p3, int p4, boolean p5, float[] p6, int p7) { return runCharAdvance(new String(p0), p1, p2, p3, p4, p2, p6, p7); }
+    public float getTextRunAdvances(java.lang.CharSequence p0, int p1, int p2, int p3, int p4, boolean p5, float[] p6, int p7) { return runCharAdvance(p0.toString(), p1, p2, p3, p4, p2, p6, p7); }
     public int getTextRunCursor(java.lang.CharSequence p0, int p1, int p2, boolean p3, int p4, int p5) { return 0; }
     public int getTextRunCursor(java.lang.String p0, int p1, int p2, boolean p3, int p4, int p5) { return 0; }
     public int getTextRunCursor(char[] p0, int p1, int p2, boolean p3, int p4, int p5) { return 0; }

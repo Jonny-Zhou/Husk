@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.35.ipa as
-# the zcdroid-1.0.35 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.36.ipa as
+# the zcdroid-1.0.36 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.35.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.36.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.35 build report"
+            echo "## ZC Droid core 1.0.36 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,17 +102,16 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新版本：1.0.35
-          更新时间：2026-12-21 05:30
+          notes = f"""更新版本：1.0.36
+          更新时间：2026-12-21 05:55
 
-          ZC Droid 安卓转译核心 1.0.35（ZC 客体包，com.jonny.zcdroid）。
+          ZC Droid 安卓转译核心 1.0.36（ZC 客体包，com.jonny.zcdroid）。
 
           修复：
-          - 长时间运行被系统杀进程：核心此前不回收 Java 对象内存，高频分配的应用（如每帧生成大量对象的游戏）运行数分钟后内存耗尽被系统终止、进度丢失。本版加入标记-清除垃圾回收：对象分配登记、按可达性回收，回收的内存与对象壳复用；分配累计 48 MiB 或系统可用内存紧张时自动回收，System.gc() 同步生效。
-          - 回收安全：回收时冻结全部线程后从类静态字段、解释器帧、待处理异常与 C 侧持有引用等根集精确标记，并保守扫描线程寄存器、栈与数据段；连续两轮不可达才释放，任一线程状态读不到时本轮不释放。
-          - C 侧持有对象的引用计数补齐（输入事件队列、签名密钥、绑定代理、列表与存储回调等），回收不会误放仍被原生代码使用的对象。
+          - 文字标签裁剪：文本运行进宽测量接口此前是空实现（恒返回 0），导致部分应用的文字布局宽度算错、居中文字被容器裁掉边缘。本版补齐逐字进宽与运行进宽测量，断行测量与整行测量统一计入字距，无墨迹文本（空格等）的边界改报排版前进框。
+          - 长时间运行被杀：1.0.35 已加入标记-清除垃圾回收，本版继续包含（对象分配登记、按可达性回收、内存紧张自动回收）；真机若仍在旧核心上，更新到本版即生效。
 
-          说明：本版为 1.0.34 真机反馈的内存修复。注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；日志 Documents/Logs/zcdroid.log 出现「gc: collected」行即回收生效。回滚 1.0.34/1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
+          说明：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；日志 Documents/Logs/zcdroid.log 出现「gc: collected」行即回收生效。回滚 1.0.35/1.0.34/1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
 
           构建报告：
           ```
@@ -172,19 +171,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.35
+          name: ZCDroid-1.0.36
           path: |
-            ZCDroid-1.0.35.ipa
+            ZCDroid-1.0.36.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.35
+      - name: Publish GitHub release zcdroid-1.0.36
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.35 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.35 --title "ZC Droid core 1.0.35" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.36 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.36 --title "ZC Droid core 1.0.36" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.35 ZCDroid-1.0.35.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.35 --notes-file notes.md
-          gh release view zcdroid-1.0.35 --json url,assets
+          gh release upload zcdroid-1.0.36 ZCDroid-1.0.36.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.36 --notes-file notes.md
+          gh release view zcdroid-1.0.36 --json url,assets

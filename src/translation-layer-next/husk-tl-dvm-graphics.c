@@ -1292,8 +1292,14 @@ NAT(G_txBounds)
     int32_t *o = arr_data(a[5].l);
     if (o) {
         CGRect r = CTLineGetImageBounds(line, NULL);
-        if (CGRectIsNull(r) || CGRectIsEmpty(r)) { o[0] = o[1] = o[2] = o[3] = 0; }
-        else {
+        if (CGRectIsNull(r) || CGRectIsEmpty(r)) {
+            /* inkless runs (spaces): Android still reports the typographic advance box */
+            CGFloat asc = 0, desc = 0;
+            double w = CTLineGetTypographicBounds(line, &asc, &desc, NULL);
+            float sx = pf(p, P_SCALEX) > 0 ? pf(p, P_SCALEX) : 1;
+            o[0] = 0; o[2] = (int32_t)ceil(w * sx);
+            o[1] = (int32_t)floor(-asc); o[3] = (int32_t)ceil(desc);
+        } else {
             float sx = pf(p, P_SCALEX) > 0 ? pf(p, P_SCALEX) : 1;
             o[0] = (int32_t)floor(r.origin.x * sx); o[2] = (int32_t)ceil((r.origin.x + r.size.width) * sx);
             o[1] = (int32_t)floor(-(r.origin.y + r.size.height)); o[3] = (int32_t)ceil(-r.origin.y);
@@ -1309,15 +1315,17 @@ NAT(G_txBreak)
     CFStringRef s = cfstr(a[0].l, a[1].i, a[2].i);
     const int32_t *p = paint_of(a[4].l);
     CTFontRef f = sized((gface *)(uintptr_t)a[5].j, pf(p, P_TEXTSIZE));
-    const void *k[] = { kCTFontAttributeName }; const void *v[] = { f };
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    float ls = pf(p, P_LSPACE) * pf(p, P_TEXTSIZE);
+    CFNumberRef kern = CFNumberCreate(NULL, kCFNumberFloatType, &ls);
+    const void *k[] = { kCTFontAttributeName, kCTKernAttributeName }; const void *v[] = { f, kern };
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, ls != 0 ? 2 : 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFAttributedStringRef as = CFAttributedStringCreate(NULL, s, attrs);
     CTTypesetterRef ts = CTTypesetterCreateWithAttributedString(as);
     float sx = pf(p, P_SCALEX) > 0 ? pf(p, P_SCALEX) : 1;
     double w = a[3].f / sx;
     CFIndex n = a[6].z ? CTTypesetterSuggestLineBreak(ts, 0, w) : CTTypesetterSuggestClusterBreak(ts, 0, w);
     *ret = Ii((int32_t)n);
-    CFRelease(ts); CFRelease(as); CFRelease(attrs); CFRelease(s); CFRelease(f);
+    CFRelease(ts); CFRelease(as); CFRelease(attrs); CFRelease(kern); CFRelease(s); CFRelease(f);
     return true;
 }
 /* (String, int start, int end, int[] paint, long typeface, float[] out) -> advances per UTF-16 unit */
