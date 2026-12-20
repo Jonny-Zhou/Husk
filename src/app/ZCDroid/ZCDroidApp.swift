@@ -56,6 +56,7 @@ enum ZCDroidJIT {
     private static let claimQueue = DispatchQueue(label: "zcdroid.jit-claim")
     private static let claimLock = NSLock()
     private static var claimLoopRunning = false
+    private static let claimQueueKey = DispatchSpecificKey<Bool>()
     /// Failure classification for the log and the failure screen (1.0.28):
     /// whether a debugger attach was ever seen, how many prewarm attempts
     /// ran, and why the last wait failed. On cellular, "no-attach" almost
@@ -93,9 +94,14 @@ enum ZCDroidJIT {
     /// failure the gate exists to prevent. On TXM devices the MAP_JIT probe
     /// is not even run (Husk's rule: its fault goes to the debugger as a
     /// stop, and MAP_JIT cannot execute there anyway).
-    /// One claim attempt. Runs on claimQueue (and only there), so the
-    /// one-shot prewarm is never spent twice by racing callers.
+    /// One claim attempt, serialized on claimQueue so the one-shot
+    /// prewarm is never spent twice by racing callers (the background
+    /// loop, foreground recovery). Callers off the queue hop onto it.
     static func claimIfNeeded() {
+        if DispatchQueue.getSpecific(key: claimQueueKey) != true {
+            claimQueue.sync { claimIfNeeded() }
+            return
+        }
         if husk_ios_jit_mapping_held() {
             if !claimed { claimed = true; HuskLog.bootStage("jit-claimed") }
             return
@@ -148,6 +154,7 @@ enum ZCDroidJIT {
     /// every 50 ms for up to 45 s -- long enough for a rapid-switch late
     /// attach -- and stops the moment the mapping is held.
     static func startClaiming() {
+        claimQueue.setSpecific(key: claimQueueKey, value: true)
         claimLock.lock()
         if claimLoopRunning || claimed { claimLock.unlock(); return }
         claimLoopRunning = true
@@ -446,13 +453,13 @@ final class ZCDroidModel: ObservableObject {
         }
     }
 
-    static var documents: URL {
+    nonisolated static var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
     /// Scan-cache helpers (1.0.29). The cache file lives with the core's
     /// other state; entries are pruned to the newest handful.
-    static func scanCacheKey(_ apkPaths: [String]) -> String {
+    nonisolated static func scanCacheKey(_ apkPaths: [String]) -> String {
         var parts = [ZCDroidCompat.coreVersion]
         for path in apkPaths {
             let attrs = try? FileManager.default.attributesOfItem(atPath: path)
@@ -463,17 +470,17 @@ final class ZCDroidModel: ObservableObject {
         return parts.joined(separator: ";")
     }
 
-    private static var scanCacheURL: URL {
+    nonisolated private static var scanCacheURL: URL {
         documents.appendingPathComponent("ZCModules/ZCDroid/scan-cache.json")
     }
 
-    static func scanCacheRead(_ key: String) -> String? {
+    nonisolated static func scanCacheRead(_ key: String) -> String? {
         guard let data = try? Data(contentsOf: scanCacheURL),
               let dict = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
         return dict[key]
     }
 
-    static func scanCacheWrite(_ key: String, _ json: String) {
+    nonisolated static func scanCacheWrite(_ key: String, _ json: String) {
         var dict: [String: String] = [:]
         if let data = try? Data(contentsOf: scanCacheURL),
            let existing = try? JSONDecoder().decode([String: String].self, from: data) { dict = existing }

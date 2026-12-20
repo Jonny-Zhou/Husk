@@ -351,7 +351,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             HuskLog.log("surface", "returning to foreground after \(away) in background (frames=\(husk_unity_frames()) state=\(husk_unity_state()) jitHeld=\(husk_ios_jit_mapping_held()))")
             self.publishLayerState()
             ZCDroidJIT.claimIfNeeded()
-            ZCDroidJIT.startPolling()
+            ZCDroidJIT.startClaiming()
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.window != nil else { return }
@@ -367,7 +367,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// change), then verify frames advance.
     private func foregroundRecovery(reason: String) {
         ZCDroidJIT.claimIfNeeded()
-        ZCDroidJIT.startPolling()
+        ZCDroidJIT.startClaiming()
         husk_unity_set_paused(false)
         framesAtForeground = husk_unity_frames()
         recoveryAttempts = 0
