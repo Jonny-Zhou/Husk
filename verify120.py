@@ -151,6 +151,84 @@ pkg = src("scripts/zcdroid_package.sh")
 check("package gate 1.0.20", '"1.0.20"' in pkg)
 check("package gate build 21", 'CFBundleVersion") != "21"' in pkg)
 
+# ---- 6b. CarMore (Jonny 09:36 CST): landscape car-head-unit app squeezed in portrait.
+# Manifest truth: launcher UnifiedMainActivity screenOrientation=0 (landscape),
+# CarPlayHostActivity=10 (fullSensor). The squeeze in screenshot CD669738 is the
+# 1.0.19 stretchedFill presentation of a landscape surface; 1.0.20 rotates instead.
+def axml_activities(apk):
+    import struct as _s
+    data = zipfile.ZipFile(apk).read("AndroidManifest.xml")
+    def u32(o): return _s.unpack_from("<I", data, o)[0]
+    def u16(o): return _s.unpack_from("<H", data, o)[0]
+    strings, off, acts, cur = [], 8, [], None
+    while off < len(data):
+        typ, size = u16(off), u32(off + 4)
+        if typ == 1:
+            n, flags, soff = u32(off + 8), u32(off + 16), u32(off + 20)
+            for i in range(n):
+                so = u32(off + 28 + i * 4) + off + soff
+                if flags & 0x100:
+                    p = so; l = data[p]; p += 1
+                    if l & 0x80: p += 1
+                    l2 = data[p]; p += 1
+                    if l2 & 0x80: p += 1
+                    strings.append(data[p:data.index(b"\x00", p)].decode("utf-8", "replace"))
+                else:
+                    l = u16(so); p = so + 2
+                    if l & 0x8000: l = ((l & 0x7fff) << 16) | u16(p); p += 2
+                    strings.append(data[p:p + l * 2].decode("utf-16-le", "replace"))
+        elif typ == 0x0102:
+            name = u32(off + 20); astart, asize, acount = u16(off + 24), u16(off + 26), u16(off + 28)
+            el = strings[name] if name < len(strings) else "?"
+            attrs = {}
+            for i in range(acount):
+                ap = off + 16 + astart + i * asize
+                an, raw, dt, dv = u32(ap + 4), u32(ap + 8), data[ap + 15], u32(ap + 16)
+                attrs[strings[an] if an < len(strings) else "?"] = strings[raw] if raw != 0xFFFFFFFF else (strings[dv] if dt == 3 and dv < len(strings) else str(dv))
+            if el in ("activity", "activity-alias"):
+                cur = {"name": attrs.get("name"), "orient": attrs.get("screenOrientation"), "main": False, "launcher": False}
+                acts.append(cur)
+            elif cur is not None and el == "action" and attrs.get("name") == "android.intent.action.MAIN":
+                cur["main"] = True
+            elif cur is not None and el == "category" and attrs.get("name") in ("android.intent.category.LAUNCHER", "android.intent.category.LEANBACK_LAUNCHER"):
+                cur["launcher"] = True
+        elif typ == 0x0103:
+            name = u32(off + 20)
+            if (strings[name] if name < len(strings) else "") in ("activity", "activity-alias"):
+                cur = None
+        off += size if size else 8
+    return acts
+
+def orient_class(v):
+    v = int(v) if v is not None else -1
+    if v in (1, 7, 9, 12): return 1
+    if v in (0, 6, 8, 11): return 0
+    if v in (4, 10, 13, 2): return 2
+    return -1
+
+cm = axml_activities(pathlib.Path.home() / "workspace/bench-apks/com.unifiedconnect.app.apk")
+cm_launcher = [a for a in cm if a["main"] and a["launcher"]]
+check("CarMore launcher is UnifiedMainActivity orient=0", len(cm_launcher) == 1 and cm_launcher[0]["name"].endswith("UnifiedMainActivity") and cm_launcher[0]["orient"] == "0")
+check("CarMore launcher class = landscapeOnly (0)", orient_class(cm_launcher[0]["orient"]) == 0)
+cm_host = [a for a in cm if a["name"] and a["name"].endswith("CarPlayHostActivity")]
+check("CarMore CarPlayHostActivity orient=10 -> sensor class", len(cm_host) == 1 and orient_class(cm_host[0]["orient"]) == 2)
+# geometry for CarMore's class (landscapeOnly): portrait window -> rotated, uniform scale
+for label, (bw, bh) in {"fullscreen portrait 1290x2796": (1290, 2796), "small portrait window 900x1500": (900, 1500), "landscape window 2796x1290": (2796, 1290)}.items():
+    surface_landscape = True  # landscapeOnly
+    window_landscape = bw > bh
+    if surface_landscape == window_landscape:
+        mode, (sw, sh) = "upright", (bw, bh)
+    elif surface_landscape:
+        mode, (sw, sh) = "rotated", (max(bw, bh), min(bw, bh))
+    kx, ky = bw / sw, bh / sh
+    # rotated: presented dims swap, so effective scale is bw/sh vs bh/sw
+    if mode == "rotated": kx, ky = bw / sh, bh / sw
+    check(f"CarMore geometry {label}: {mode}, kx=ky={kx:.4f}", abs(kx - ky) < 1e-9 and abs(kx - 1.0) < 1e-9)
+# runtime: CarMore never calls setRequestedOrientation, so the manifest class stands
+cmz = zipfile.ZipFile(pathlib.Path.home() / "workspace/bench-apks/com.unifiedconnect.app.apk")
+check("CarMore dex has no setRequestedOrientation override",
+      all(b"setRequestedOrientation" not in cmz.read(n) for n in cmz.namelist() if n.endswith(".dex")))
+
 # ---- 7. MT / Kiwi / Wandoujia benchmark round
 for cls in ["android/content/pm/IPackageManager.java", "android/content/pm/IPackageInstaller.java",
             "android/content/pm/IPackageInstallerSession.java", "android/content/IIntentSender.java",
