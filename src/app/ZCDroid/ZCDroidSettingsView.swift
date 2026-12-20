@@ -50,6 +50,7 @@ struct ZCDroidInstalledApp: Identifiable {
 struct ZCDroidSettingsView: View {
     @ObservedObject var model: ZCDroidModel
     @State private var apps: [ZCDroidInstalledApp] = []
+    @State private var shellDirs: [String: URL] = [:]
     @State private var fontScale: Double = ZCDroidSettingsStore.fontScale ?? 1.0
     @State private var toast: String?
 
@@ -191,11 +192,11 @@ struct ZCDroidSettingsView: View {
         ZCDroidModel.documents.appendingPathComponent("ZCModules/ZCDroid/Apps")
     }
 
-    /// Every folder one package's data may sit in (1.0.38):
-    /// Data/Android/<pkg>/data (ZC 2.0.0.57+) and the
-    /// pre-.57 in-container Apps/<pkg>/data. Sizes sum
-    /// both; clear-data removes both, so no layout
-    /// leaves data behind.
+    /// Every folder one package's data may sit in (1.0.39):
+    /// Android/data/<pkg> (ZC 2.0.0.57+) and the pre-.57
+    /// in-container Apps/<pkg>/data. Sizes sum both;
+    /// clear-data removes both, so no layout leaves
+    /// data behind.
     private func dataDirs(package: String) -> [URL] {
         [
             ZCDroidModel.androidDataDir(package: package),
@@ -205,27 +206,44 @@ struct ZCDroidSettingsView: View {
 
     private func reloadApps() {
         let fm = FileManager.default
-        // Installed apps live in Data/Android/<pkg>
-        // since 1.0.38 (base.apk beside the data); the
-        // pre-.57 Apps root still lists apps whose
+        // Installed apps live as shells in Android/Apps
+        // since 1.0.39 (base.apk inside the shell; the
+        // package reads from the shell's LCAppInfo.plist).
+        // The pre-.57 Apps root still lists apps whose
         // first open hasn't migrated them yet. The new
         // root wins a package listed in both.
         var byPackage: [String: ZCDroidInstalledApp] = [:]
-        for root in [appsRoot, ZCDroidModel.androidDataRoot] {
-            let kids = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-            for dir in kids {
-                let apk = dir.appendingPathComponent("base.apk")
-                guard fm.fileExists(atPath: apk.path) else { continue }
-                let attrs = try? fm.attributesOfItem(atPath: apk.path)
-                let icon = UIImage(contentsOfFile: dir.appendingPathComponent("icon.png").path)
-                byPackage[dir.lastPathComponent] = ZCDroidInstalledApp(
-                    package: dir.lastPathComponent,
-                    apkSize: (attrs?[.size] as? NSNumber)?.int64Value ?? 0,
-                    dataSize: dataDirs(package: dir.lastPathComponent).reduce(0) { $0 + Self.directorySize($1) },
-                    installedAt: attrs?[.modificationDate] as? Date,
-                    icon: icon)
-            }
+        var shellDirs: [String: URL] = [:]
+        let shells = (try? fm.contentsOfDirectory(at: ZCDroidModel.androidAppsRoot, includingPropertiesForKeys: nil)) ?? []
+        for shell in shells where shell.pathExtension == "app" {
+            let apk = shell.appendingPathComponent("base.apk")
+            guard fm.fileExists(atPath: apk.path) else { continue }
+            let info = NSDictionary(contentsOf: shell.appendingPathComponent("LCAppInfo.plist"))
+            guard let package = info?["apkPackage"] as? String, !package.isEmpty else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: apk.path)
+            let icon = UIImage(contentsOfFile: shell.appendingPathComponent("LCAppHomeScreenIconLight.png").path)
+            shellDirs[package] = shell
+            byPackage[package] = ZCDroidInstalledApp(
+                package: package,
+                apkSize: (attrs?[.size] as? NSNumber)?.int64Value ?? 0,
+                dataSize: dataDirs(package: package).reduce(0) { $0 + Self.directorySize($1) },
+                installedAt: attrs?[.modificationDate] as? Date,
+                icon: icon)
         }
+        let kids = (try? fm.contentsOfDirectory(at: appsRoot, includingPropertiesForKeys: nil)) ?? []
+        for dir in kids where byPackage[dir.lastPathComponent] == nil {
+            let apk = dir.appendingPathComponent("base.apk")
+            guard fm.fileExists(atPath: apk.path) else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: apk.path)
+            let icon = UIImage(contentsOfFile: dir.appendingPathComponent("icon.png").path)
+            byPackage[dir.lastPathComponent] = ZCDroidInstalledApp(
+                package: dir.lastPathComponent,
+                apkSize: (attrs?[.size] as? NSNumber)?.int64Value ?? 0,
+                dataSize: dataDirs(package: dir.lastPathComponent).reduce(0) { $0 + Self.directorySize($1) },
+                installedAt: attrs?[.modificationDate] as? Date,
+                icon: icon)
+        }
+        self.shellDirs = shellDirs
         apps = byPackage.values.sorted { $0.package < $1.package }
     }
 
@@ -242,11 +260,14 @@ struct ZCDroidSettingsView: View {
     private func uninstall(_ app: ZCDroidInstalledApp) {
         let dir = appsRoot.appendingPathComponent(app.package)
         try? FileManager.default.removeItem(at: dir)
-        // The package folder at Data/Android/<pkg>
-        // (1.0.38: base.apk, icon and data together)
-        // goes with it: an uninstall leaves no
-        // orphaned Android files behind.
-        try? FileManager.default.removeItem(at: ZCDroidModel.androidPackageDir(package: app.package))
+        // The shell in Android/Apps and the data in
+        // Android/data/<pkg> (1.0.39) go with it: an
+        // uninstall leaves no orphaned Android files
+        // behind.
+        if let shell = shellDirs[app.package] {
+            try? FileManager.default.removeItem(at: shell)
+        }
+        try? FileManager.default.removeItem(at: ZCDroidModel.androidDataDir(package: app.package))
         ZCDroidModel.pruneScanCache(package: app.package)
         HuskLog.log("settings", "uninstalled \(app.package)")
         reloadApps()

@@ -8,7 +8,7 @@
 //   file is absent)
 //     { "package": "com.example.app",
 //       "apkFiles": ["ZCModules/ZCDroid/Apps/com.example.app/base.apk", ...],
-//       "dataDir": "/…/Data/Android/com.example.app",  (ZC 2.0.0.57+: absolute,
+//       "dataDir": "/…/Android/data/com.example.app",  (ZC 2.0.0.57+: absolute,
 //         the app's data root beside Data/Application; older hosts wrote the
 //         relative "ZCModules/ZCDroid/Apps/com.example.app/data")
 //       "displayName": "Example",                       (optional, loading screen)
@@ -468,36 +468,37 @@ final class ZCDroidModel: ObservableObject {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    /// The Android data root (core 1.0.36, ZC 2.0.0.57):
-    /// Data/Android, beside the Data/Application the core
-    /// guest's own container sits in. The guest's Documents
-    /// is <root>/Data/Application/<container>/Documents, so
-    /// three steps up is <root>/Data — the same derivation
-    /// for a private or a shared (app-group) container,
-    /// whose trees share the Data/Application shape. ZC
-    /// names each app's folder here by absolute path in
-    /// launch.json; this root is how the core finds the
-    /// same folders on its own (settings page, dataDir-less
-    /// fallback).
-    nonisolated static var androidDataRoot: URL {
+    /// The Android roots (core 1.0.39, ZC 2.0.0.57):
+    /// Android/Apps holds the shells, Android/data the
+    /// data, both under the document root. The guest's
+    /// Documents is <root>/Data/Application/<container>/
+    /// Documents, so four steps up is <root> — the same
+    /// derivation for a private or a shared (app-group)
+    /// container, whose trees share the Data/Application
+    /// shape. ZC names each app's folders by absolute
+    /// path in launch.json; these roots are how the core
+    /// finds the same folders on its own (settings page,
+    /// dataDir-less fallback).
+    nonisolated static var androidRoot: URL {
         documents
+            .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Android", isDirectory: true)
     }
 
-    /// One package's folder under the root: base.apk,
-    /// icon.png and the data subfolder live here
-    /// (1.0.38, ZC 2.0.0.57).
-    nonisolated static func androidPackageDir(package: String) -> URL {
-        androidDataRoot.appendingPathComponent(package, isDirectory: true)
+    nonisolated static var androidAppsRoot: URL {
+        androidRoot.appendingPathComponent("Apps", isDirectory: true)
     }
 
-    /// One package's Android data folder: the `data`
-    /// subfolder of its package folder (1.0.38).
+    nonisolated static var androidDataRoot: URL {
+        androidRoot.appendingPathComponent("data", isDirectory: true)
+    }
+
+    /// One package's Android data folder (1.0.39).
     nonisolated static func androidDataDir(package: String) -> URL {
-        androidPackageDir(package: package).appendingPathComponent("data", isDirectory: true)
+        androidDataRoot.appendingPathComponent(package, isDirectory: true)
     }
 
     /// Scan-cache helpers (1.0.29). The cache file lives with the core's
