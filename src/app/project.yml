@@ -104,6 +104,9 @@ targets:
           - "-framework"
           - "WebKit"
           # VideoToolbox (with CoreMedia and CoreVideo) decodes H.264/HEVC for Java apps' MediaCodec; Accelerate converts the frames.
+          # AVFoundation plays Java apps' MediaPlayer streams (HLS and progressive files) with hardware decode.
+          - "-framework"
+          - "AVFoundation"
           - "-framework"
           - "VideoToolbox"
           - "-framework"
@@ -370,6 +373,8 @@ targets:
           - "ImageIO"
           - "-framework"
           - "WebKit"
+          - "-framework"
+          - "AVFoundation"
           - "-framework"
           - "VideoToolbox"
           - "-framework"

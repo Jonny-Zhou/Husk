@@ -272,7 +272,35 @@ NAT(N_externalDir) { (void)self; (void)a; *ret = L(jstr(A.ext)); return true; }
 NAT(N_packageName) { (void)self; (void)a; *ret = L(jstr(A.pkg)); return true; }
 NAT(N_screenWidth) { (void)self; (void)a; *ret = I(A.cfg.width); return true; }
 NAT(N_screenHeight) { (void)self; (void)a; *ret = I(A.cfg.height); return true; }
-NAT(N_density) { (void)self; (void)a; *ret = F(A.cfg.density > 0 ? A.cfg.density : 3.0f); return true; }
+/* The density every Java surface reports (Configuration, DisplayMetrics,
+ * resource selection all read it here, so they cannot disagree). A
+ * phone-shaped window (tall aspect, normal uiMode) whose host density would
+ * make it a tablet -- smallestWidth >= 600dp -- is a density/window
+ * mismatch, not a tablet: ES File Explorer locked its drawer open and
+ * squeezed its content on exactly this. Floor the density so the smallest
+ * width stays a phone's (<= 480dp). Television uiMode and squarer windows
+ * (tablets, foldables) keep the host's density. */
+static float effective_density(void)
+{
+    float d = A.cfg.density > 0 ? A.cfg.density : 3.0f;
+    int w = A.cfg.width, h = A.cfg.height;
+    if (w <= 0 || h <= 0) return d;
+    int mn = w < h ? w : h, mx = w > h ? w : h;
+    int ui = A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1;
+    if (ui == 1 && mn * 5 < mx * 3 && mn / d >= 600.0f) d = mn / 480.0f;
+    return d;
+}
+static void log_display(const char *when)
+{
+    float d = effective_density();
+    int w = A.cfg.width, h = A.cfg.height;
+    int wdp = d > 0 ? (int)(w / d) : 0, hdp = d > 0 ? (int)(h / d) : 0;
+    int sw = wdp < hdp ? wdp : hdp;
+    const char *size = sw >= 720 ? "xlarge" : sw >= 600 ? "large" : sw >= 320 ? "normal" : "small";
+    tl_log_line("display: %s %dx%d density %.2f (%ddpi) sw%ddp w%ddp h%ddp screenLayout %s uiMode %d",
+                when, w, h, d, (int)(d * 160), sw, wdp, hdp, size, A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1);
+}
+NAT(N_density) { (void)self; (void)a; *ret = F(effective_density()); return true; }
 NAT(N_requestRender) { (void)self; (void)a; (void)ret; atomic_store(&A.render_requested, true); return true; }
 NAT(N_setContentView) { (void)self; (void)ret; A.content = a[0].l; return true; }
 NAT(N_vibrate) { (void)self; (void)a; (void)ret; if (A.cfg.vibrate) A.cfg.vibrate((int)a[0].j); return true; }
@@ -413,6 +441,7 @@ void tl_javaapp_resize(int w, int h)
     if (A.cfg.width == w && A.cfg.height == h) return;
     tl_log_line("javaapp: surface resized %dx%d -> %dx%d", A.cfg.width, A.cfg.height, w, h);
     A.cfg.width = w; A.cfg.height = h;
+    log_display("resize");
     /* The EGL window surface must follow: without this the drawable keeps
        the launch size while the viewport and the Java bitmap take the new
        one, and a rotated app draws into the bottom strip of the old
@@ -577,6 +606,7 @@ dvm_native_fn dvm_android_native(const char *cls, const char *name, const char *
 {
     if (!strcmp(cls, "husk/Sqlite")) return tl_sqlite_native(name, sig);
     if (!strcmp(cls, "husk/MediaCodecNative")) return tl_media_native(name, sig);
+    if (!strcmp(cls, "husk/MediaPlayerNative")) { dvm_native_fn tl_mediaplayer_native(const char *, const char *); return tl_mediaplayer_native(name, sig); }
     if (!strcmp(cls, "husk/Web")) return tl_web_native(name, sig);
     if (!strcmp(cls, "husk/Sensors")) return tl_sensors_native(name, sig);
     if (!strcmp(cls, "husk/Gfx")) return tl_gfx_native(name, sig);
@@ -1253,6 +1283,7 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     /* stores into a library's executable view (data sharing a page with its code, as Unity's does) go through the writable one */
     { void tl_codewrite_enable(void); tl_codewrite_enable(); }
     A.cfg = *cfg;
+    log_display("start");
     tl_set_surface_config(cfg->width > cfg->height ? 2 : 1, cfg->night_mode ? 1 : 0);
     snprintf(A.apk, sizeof(A.apk), "%s", cfg->apk_path);
     /* JIT-less mode: LuaJIT (LÖVE games) runs its interpreter, as the SDL driver already has it do */

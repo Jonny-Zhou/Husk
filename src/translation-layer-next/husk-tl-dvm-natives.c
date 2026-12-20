@@ -1056,10 +1056,11 @@ NAT(Class_getSimpleNameNative)
 
 /* ---- reflection objects (Field, Method, Constructor) over the interpreter's own members */
 
-/* What Unsafe calls a field's offset: slot*8+16, statics STATIC_OFFSET higher so a Class object's own fields (Class.methods, which
- * HiddenApiBypass reads) and the statics of the class it stands for do not share offsets. */
-#define STATIC_OFFSET (1 << 20)
-static int64_t field_offset(const dvm_field *f) { return (int64_t)f->slot * 8 + 16 + ((f->flags & 8) ? STATIC_OFFSET : 0); }
+/* What Unsafe calls a field's offset: slot*8+16, statics DVM_STATIC_OFFSET higher so a Class object's own fields (Class.methods,
+ * which HiddenApiBypass reads) and the statics of the class it stands for do not share offsets. The one definition lives in
+ * husk-tl-dvm-internal.h, shared with the ArtField headers. */
+#define STATIC_OFFSET DVM_STATIC_OFFSET
+static int64_t field_offset(const dvm_field *f) { return dvm_field_offset(f); }
 
 static jobj *make_field(dvm_field *f)
 {
@@ -1071,6 +1072,26 @@ static jobj *make_field(dvm_field *f)
     if ((x = dvm_find_field(c, "accessFlags", false))) s[x->slot] = I((int32_t)f->flags);
     if ((x = dvm_find_field(c, "dexFieldIndex", false))) s[x->slot] = I((int32_t)f->idx);
     if ((x = dvm_find_field(c, "offset", false))) s[x->slot] = I((int32_t)field_offset(f));
+    /* artField: the ArtField header's address, as a long where the jar declares one (libcore does), or an
+       ArtField object where it declares that -- guest code walks from it to the header either way */
+    if ((x = dvm_find_field(c, "artField", false))) {
+        tl_art_field *h = tl_art_field_of(f);
+        if (x->type[0] == 'J') s[x->slot] = J((int64_t)(uintptr_t)h);
+        else if (x->type[0] == 'L') {
+            char nm[400];
+            snprintf(nm, sizeof(nm), "%.*s", (int)strlen(x->type) - 2, x->type + 1);
+            jobj *ao = dvm_new_object(tl_jni_class(nm));
+            jvalue *as = dvm_slots(ao);
+            dvm_class *ac = dvm_class_of(dvm_object_class(ao));
+            dvm_field *y;
+            if (ac && (y = dvm_find_field(ac, "declaringClass", false))) as[y->slot] = L(f->cls->jc->mirror);
+            if (ac && (y = dvm_find_field(ac, "accessFlags", false))) as[y->slot] = I((int32_t)f->flags);
+            if (ac && (y = dvm_find_field(ac, "dexFieldIndex", false))) as[y->slot] = I((int32_t)f->idx);
+            if (ac && (y = dvm_find_field(ac, "offset", false))) as[y->slot] = I((int32_t)field_offset(f));
+            ao->native = f;
+            s[x->slot] = L(ao);
+        }
+    }
     if ((x = dvm_find_field(c, "type", false))) {
         const char *t = f->type; char nm[400];
         if (t[0] == 'L') snprintf(nm, sizeof(nm), "%.*s", (int)strlen(t) - 2, t + 1);
@@ -1126,7 +1147,7 @@ static jvalue *field_place(dvm_field *f, jobj *obj)
 NAT(Field_getInt) { dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); *ret = I(p->i); return true; }
 NAT(Field_getLong) { dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); *ret = J(p->j); return true; }
 NAT(Field_getBoolean) { dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); *ret = Z(p->z); return true; }
-NAT(Field_setInt) { (void)ret; dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); p->j = 0; p->i = a[1].i; return true; }
+NAT(Field_setInt) { (void)ret; dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); p->j = 0; p->i = a[1].i; if (a[0].l && !strcmp(f->cls->name, "java/lang/Class") && !strcmp(f->name, "accessFlags")) tl_art_class_flags_written(a[0].l, a[1].i); return true; }
 NAT(Field_setLong) { (void)ret; dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); p->j = a[1].j; return true; }
 NAT(Field_setBoolean) { (void)ret; dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); p->j = 0; p->z = a[1].z; return true; }
 NAT(Field_get)
@@ -1159,6 +1180,7 @@ NAT(Field_set)
     dvm_class *bc = dvm_class_of(dvm_object_class(b));
     dvm_field *v = bc ? dvm_find_field(bc, "value", false) : NULL;
     if (v) *p = dvm_slots(b)[v->slot];
+    if (a[0].l && !strcmp(f->cls->name, "java/lang/Class") && !strcmp(f->name, "accessFlags")) tl_art_class_flags_written(a[0].l, p->i);
     return true;
 }
 
@@ -1216,19 +1238,23 @@ static jobj *make_executable(dvm_method *m)
     dvm_class *c = dvm_class_of(ec);
     dvm_field *x;
     { void dvm_populate_jni(dvm_method *); dvm_populate_jni(m); }   /* artMethod's entry point set, as ART links it */
-    if ((x = dvm_find_field(c, "artMethod", false))) s[x->slot] = J((int64_t)(uintptr_t)m);
+    /* artMethod is the ART header's address, and accessFlags the header's whole flags word (kAccConstructor
+       included): entry-point scanners and layout probes read both exactly as they would on a phone */
+    if ((x = dvm_find_field(c, "artMethod", false))) s[x->slot] = J((int64_t)(uintptr_t)tl_art_method_of(m));
     if ((x = dvm_find_field(c, "declaringClass", false))) s[x->slot] = L(m->cls->jc->mirror);
     if ((x = dvm_find_field(c, "declaringClassOfOverriddenMethod", false))) s[x->slot] = L(m->cls->jc->mirror);
-    if ((x = dvm_find_field(c, "accessFlags", false))) s[x->slot] = I((int32_t)(m->flags & 0xFFFF));
+    if ((x = dvm_find_field(c, "accessFlags", false))) s[x->slot] = I((int32_t)tl_art_method_flags(m));
     if ((x = dvm_find_field(c, "dexMethodIndex", false))) s[x->slot] = I((int32_t)m->idx);
+    o->native = m;
     return o;
 }
 static dvm_method *method_of(jobj *exe)
 {
     if (!exe) return NULL;
+    if (exe->native) return exe->native;
     dvm_class *c = dvm_class_of(dvm_object_class(exe));
     dvm_field *x = c ? dvm_find_field(c, "artMethod", false) : NULL;
-    return x ? (dvm_method *)(uintptr_t)dvm_slots(exe)[x->slot].j : NULL;
+    return x ? tl_art_method_from_header((void *)(uintptr_t)dvm_slots(exe)[x->slot].j) : NULL;
 }
 
 /* annotations and the reflection that reads them (husk-tl-dvm-annotations.c) */
@@ -1496,7 +1522,10 @@ NAT(Method_invoke)
     jobj *recv = a[0].l;
     if (!(m->flags & 8)) {
         if (!recv) return npe("receiver");
-        if (!(m->flags & 2) && m->name[0] != '<') { dvm_method *v = dvm_find_virtual(dvm_object_class(recv), m->name, m->sig); if (v) m = v; }
+        /* a copied method (a hook framework's backup) and a hooked target (private in its header) dispatch
+           straight to their entry point, as ART does; virtual dispatch by name would recurse into the hook */
+        uint32_t hf = tl_art_method_header_flags(m);
+        if (!(hf & TL_ACC_COPIED) && !(hf & 2) && m->name[0] != '<') { dvm_method *v = dvm_find_virtual(dvm_object_class(recv), m->name, m->sig); if (v) m = v; }
     } else if (!dvm_ensure_init(m->cls)) return false;
     jvalue r;
     if (!dvm_call(m, (m->flags & 8) ? NULL : recv, args, &r)) return wrap_target_exception();
@@ -1537,7 +1566,7 @@ NAT(Ctor_newInstanceFromSerialization)
 }
 
 NAT(Field_getName) { (void)a; dvm_field *f = field_of(self); *ret = L(f ? interned(f->name) : NULL); return true; }
-NAT(Field_getArtField) { (void)a; *ret = J((int64_t)(uintptr_t)field_of(self)); return true; }
+NAT(Field_getArtField) { (void)a; dvm_field *f = field_of(self); *ret = J((int64_t)(uintptr_t)(f ? tl_art_field_of(f) : NULL)); return true; }
 /* MethodHandleImpl.getMemberInternal: the Method, Constructor or Field a direct handle stands for, from its artFieldOrMethod
  * (a dvm_method or dvm_field, as Executable.artMethod and Field.getArtField give them) and its kind. */
 NAT(MH_getMemberInternal)
@@ -1551,8 +1580,9 @@ NAT(MH_getMemberInternal)
     int k = s[kind->slot].i;
     *ret = L(NULL);
     if (!p) return true;
-    if (k >= 8 && k <= 11) *ret = L(make_field((dvm_field *)p));           /* IGET IPUT SGET SPUT */
-    else if (k <= 4) *ret = L(make_executable((dvm_method *)p));            /* INVOKE_VIRTUAL .. INVOKE_INTERFACE */
+    /* artFieldOrMethod holds an ArtMethod/ArtField header address, as Executable.artMethod and Field.getArtField give them */
+    if (k >= 8 && k <= 11) { dvm_field *f = tl_art_field_from_header(p); if (f) *ret = L(make_field(f)); }   /* IGET IPUT SGET SPUT */
+    else if (k <= 4) { dvm_method *m = tl_art_method_from_header(p); if (m) *ret = L(make_executable(m)); } /* INVOKE_VIRTUAL .. INVOKE_INTERFACE */
     return true;
 }
 NAT(Field_getByte) { dvm_field *f = field_of(self); jvalue *p = field_place(f, a[0].l); if (!p) return tl_jni_pending() ? false : npe("object"); *ret = I(p->b); return true; }
@@ -1585,8 +1615,11 @@ static jvalue *unsafe_place(jobj *o, int64_t off, int size)
         jvalue *dvm_slots_for(jobj *, uint32_t);
         jvalue *slots = dvm_slots_for(o, (uint32_t)(slot < 0 ? 0 : slot));
         dvm_class *c = dvm_class_of(o->klass.jc);
-        if (c && c->art_tables && fields && slot == (int)fields->slot) slots[slot].j = (int64_t)(uintptr_t)((uint8_t *)c->inf - DVM_MEMBERS_HDR);
-        if (c && c->art_tables && methods && slot == (int)methods->slot) slots[slot].j = (int64_t)(uintptr_t)((uint8_t *)c->dm - DVM_MEMBERS_HDR);
+        /* Class.fields/methods are ART's LengthPrefixedArray<ArtField>/<ArtMethod>: the header tables */
+        if (c && fields && slot == (int)fields->slot)
+            slots[slot].j = (int64_t)(uintptr_t)(c->fhdr ? c->fhdr : (c->art_tables ? (uint8_t *)c->inf - DVM_MEMBERS_HDR : NULL));
+        if (c && methods && slot == (int)methods->slot)
+            slots[slot].j = (int64_t)(uintptr_t)(c->mhdr ? c->mhdr : (c->art_tables ? (uint8_t *)c->dm - DVM_MEMBERS_HDR : NULL));
         return &slots[slot];
     }
     (void)size;
@@ -2156,6 +2189,59 @@ static const entry k_unsafe[] = {
     { NULL, "getDouble", "(J)D", U_rgetDouble }, { NULL, "putDouble", "(JD)V", U_rputDouble },
     { NULL, NULL, NULL, NULL },
 };
+
+/* Framework methods the framework dex cannot declare: dex distinguishes
+ * methods by full proto (return type included), so an app may reference a
+ * variant javac forbids the framework to declare next to its sibling --
+ * android.system.Os.access(String,int)Z beside the void access libcore
+ * declares (MT管理器 calls the boolean form; without it every file-access
+ * answer it computes is wrong). A shim is a synthesized native method the
+ * resolver falls back to when the class has no such method. */
+static bool shim_os_access(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self;
+    const char *path = tl_jni_string(a[0].l);
+    ret->z = path && tl_guest_access(path, a[1].i) == 0;
+    return true;
+}
+static const entry k_shims[] = {
+    { "android/system/Os", "access", "(Ljava/lang/String;I)Z", shim_os_access },
+    { NULL, NULL, NULL, NULL },
+};
+dvm_method *dvm_shim_method(dvm_class *c, const char *name, const char *sig, bool is_static)
+{
+    if (!c || !is_static) return NULL;
+    for (const entry *e = k_shims; e->cls; e++) {
+        if (strcmp(e->cls, c->name) || strcmp(e->name, name) || strcmp(e->sig, sig)) continue;
+        static dvm_method *made[8];
+        static int n_made;
+        for (int i = 0; i < n_made; i++) if (made[i]->cls == c && !strcmp(made[i]->name, name) && !strcmp(made[i]->sig, sig)) return made[i];
+        dvm_method *m = calloc(1, sizeof(*m));
+        m->cls = c;
+        m->name = e->name;
+        m->sig = e->sig;
+        /* shorty: return kind, then one kind per parameter */
+        static char sh[64];
+        const char *rp = strchr(sig, ')') + 1;
+        sh[0] = *rp == 'L' || *rp == '[' ? 'L' : *rp;
+        int np = 0;
+        for (const char *p = sig + 1; *p && *p != ')'; p++) {
+            if (*p == 'L') { while (*p && *p != ';') p++; sh[1 + np++] = 'L'; }
+            else if (*p == '[') { while (*p == '[') p++; if (*p == 'L') while (*p && *p != ';') p++; sh[1 + np++] = 'L'; }
+            else sh[1 + np++] = *p;
+        }
+        sh[1 + np] = 0;
+        m->shorty = strdup(sh);
+        m->nparams = np;
+        m->flags = 0x1 | 0x8 | 0x100;   /* public static native */
+        m->idx = 0xFFFFFF00u + (uint32_t)n_made;
+        m->vidx = -1;
+        m->intrinsic = e->fn;
+        if (n_made < 8) made[n_made++] = m;
+        return m;
+    }
+    return NULL;
+}
 
 dvm_native_fn dvm_intrinsic(const char *cls, const char *name, const char *sig)
 {

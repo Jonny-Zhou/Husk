@@ -621,6 +621,7 @@ public class WebView extends AbsoluteLayout implements android.view.ViewTreeObse
         case "s": {
             String url = fromHost(f[2]);
             mUrl = url; mProgress = 10;
+            synchronized (mSniffed) { mSniffed.clear(); }
             mClient.onPageStarted(this, url, null);
             break;
         }
@@ -676,6 +677,7 @@ public class WebView extends AbsoluteLayout implements android.view.ViewTreeObse
         case "A": case "C": case "P": dialog(f[0], Integer.parseInt(f[2]), fromHost(f[3]), f[4], f.length > 5 ? f[5] : null); break;
         case "j": { final int call = Integer.parseInt(f[2]); final String json = f[3]; sBridge.execute(() -> bridgeCall(call, json)); break; }
         case "c": console(Integer.parseInt(f[2]), f[3], f[4], f.length > 5 ? parseInt(f[5]) : 0); break;
+        case "S": sniffed(f[2], f.length > 3 ? f[3] : ""); break;
         case "v": {
             ValueCallback<String> cb;
             synchronized (mEvalCallbacks) { cb = mEvalCallbacks.remove(Integer.parseInt(f[2])); }
@@ -694,6 +696,25 @@ public class WebView extends AbsoluteLayout implements android.view.ViewTreeObse
         }
     }
     private static int parseInt(String s) { try { return Integer.parseInt(s); } catch (NumberFormatException e) { return 0; } }
+    /* A resource the page loaded, reported by the injected observer (WebKit
+     * does not hand http subresources to a scheme handler): the callbacks
+     * Android fires for it. shouldInterceptRequest is consulted so sniffing
+     * clients see the URL; its answer cannot replace an http response here. */
+    private final java.util.HashSet<String> mSniffed = new java.util.HashSet<>();
+    private void sniffed(String url, String kind) {
+        if (url == null || url.isEmpty()) return;
+        synchronized (mSniffed) { if (!mSniffed.add(url)) return; }
+        if (looksLikeMedia(url)) Log.d(TAG, "web: sniff " + kind + " " + url);
+        try { mClient.onLoadResource(this, url); } catch (RuntimeException e) { Log.e(TAG, "onLoadResource threw for " + url, e); }
+        try { mClient.shouldInterceptRequest(this, request(url, "GET", false, false, null)); } catch (RuntimeException e) { Log.e(TAG, "shouldInterceptRequest threw for " + url, e); }
+    }
+    private static boolean looksLikeMedia(String url) {
+        String u = url.toLowerCase(java.util.Locale.ROOT);
+        int q = u.indexOf('?'); if (q >= 0) u = u.substring(0, q);
+        return u.endsWith(".m3u8") || u.endsWith(".mpd") || u.endsWith(".mp4") || u.endsWith(".m4v") || u.endsWith(".ts") ||
+               u.endsWith(".flv") || u.endsWith(".mkv") || u.endsWith(".mov") || u.endsWith(".mp3") || u.endsWith(".m4a") ||
+               u.endsWith(".aac") || u.contains("/video/") || u.contains("mime=video") || u.contains(".m3u8");
+    }
     private static int errorCode(int ns) {
         switch (ns) {
         case -1003: case -1006: return WebViewClient.ERROR_HOST_LOOKUP;

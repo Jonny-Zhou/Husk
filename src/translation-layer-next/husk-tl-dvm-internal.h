@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "husk-tl-art.h"
 #include "husk-tl-dvm.h"
 #include "husk-tl-jni-internal.h"
 
@@ -42,7 +43,17 @@ struct dvm_field {
     uint32_t flags;
     uint32_t slot;                  /* instance: index into the object's jvalue slots; static: into the class's statics */
     uint32_t idx;                   /* field_idx in its dex */
+    tl_art_field *art;              /* its ArtField header (husk-tl-art.c) */
 };
+
+/* What Unsafe calls a field's offset: slot*8+16, statics 1<<20 higher so a
+ * Class object's own fields and the statics of the class it stands for do
+ * not share offsets. The ArtField header carries the same value. */
+#define DVM_STATIC_OFFSET (1 << 20)
+static inline int64_t dvm_field_offset(const dvm_field *f)
+{
+    return (int64_t)f->slot * 8 + 16 + ((f->flags & 8) ? DVM_STATIC_OFFSET : 0);
+}
 
 struct dvm_method {
     dvm_class *cls;
@@ -64,6 +75,9 @@ struct dvm_method {
     signed char critical;           /* @CriticalNative: 1 yes, -1 no, 0 not looked at yet */
     jobj *proxy_method;             /* a Proxy class's method: the interface Method it hands the InvocationHandler */
     jobj *proxy_throws;             /* and the Class[] of checked exceptions it declares */
+    tl_art_method *art;             /* its ArtMethod header (husk-tl-art.c) */
+    dvm_method *art_impl;           /* resolve cache: the implementation the header currently stands for */
+    uint32_t art_dc, art_idx;       /* ...keyed by the header's declaring_class + dex_method_index */
 };
 
 enum { CS_LINKED = 0, CS_INITIALIZING = 1, CS_INITIALIZED = 2, CS_FAILED = -1 };
@@ -88,6 +102,8 @@ struct dvm_class {
     char elem;                      /* arrays: the element's descriptor letter ('L' or '[' for objects) */
     char prim;                      /* primitive classes: their letter */
     bool art_tables;                /* inf/sf and dm/vm are each one length-prefixed block (DVM_MEMBERS_HDR before them) */
+    uint8_t *mhdr, *fhdr;           /* LengthPrefixedArray<ArtMethod>/<ArtField> bases (count first), or NULL */
+    bool visibly_marked;            /* MarkVisiblyInitialized has been called for this class */
 };
 
 #define DVM_MEMBERS_HDR 16

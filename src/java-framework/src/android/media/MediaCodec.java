@@ -114,7 +114,9 @@ public final class MediaCodec {
             if (mVideo) {
                 int s = husk.MediaCodecNative.size(mNative);
                 mOutW = s > 0 ? s >>> 16 : w; mOutH = s > 0 ? s & 0xffff : h;
+                mRotation = f.getInteger(MediaFormat.KEY_ROTATION, 0);
                 mOutputFormat = videoFormat(mOutW, mOutH);
+                android.util.Log.d("MediaCodec", mName + ": configure " + mOutW + "x" + mOutH + " surface=" + (surface != null) + " rotation=" + mRotation);
             } else {
                 mRate = rate > 0 ? rate : 44100; mChannels = ch > 0 ? ch : 2;
                 mOutputFormat = audioFormat(mRate, mChannels);
@@ -123,9 +125,12 @@ public final class MediaCodec {
         }
     }
     public void configure(MediaFormat format, Surface surface, int flags, MediaDescrambler d) { configure(format, surface, (MediaCrypto) null, flags); }
-    private static MediaFormat videoFormat(int w, int h) {
+    private int mRotation;
+    private MediaFormat videoFormat(int w, int h) {
         MediaFormat f = MediaFormat.createVideoFormat("video/raw", w, h);
-        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        /* with no Surface the output is bytes: NV12, as the format must say,
+         * or a ByteBuffer-mode player rejects every frame it is handed */
+        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, mSurface != null ? MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface : MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
         f.setInteger("crop-left", 0); f.setInteger("crop-top", 0); f.setInteger("crop-right", w - 1); f.setInteger("crop-bottom", h - 1);
         f.setInteger("stride", w); f.setInteger("slice-height", h);
         return f;
@@ -191,7 +196,7 @@ public final class MediaCodec {
     private void decode(byte[] data, int size, long pts, int flags) {
         husk.MediaCodecNative.decode(mNative, data, size, pts, flags);
         collect();
-        if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) { Out e = new Out(); e.pts = pts; e.flags = BUFFER_FLAG_END_OF_STREAM; emit(e, false); }
+        if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) { android.util.Log.d("MediaCodec", mName + ": end of stream"); Out e = new Out(); e.pts = pts; e.flags = BUFFER_FLAG_END_OF_STREAM; emit(e, false); }
     }
     private void collect() {
         for (;;) {
@@ -203,7 +208,19 @@ public final class MediaCodec {
                 o.frame = f; o.pts = mInfo[0];
                 int w = (int) mInfo[1], h = (int) mInfo[2];
                 o.size = Math.max(1, w * h * 3 / 2);
+                if (mSurface == null) {
+                    /* ByteBuffer mode: the frame's bytes are the output */
+                    int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                    byte[] yuv = new byte[w * h + 2 * cw * ch];
+                    int written = husk.MediaCodecNative.renderFrameYuv(f, yuv);
+                    if (written > 0) {
+                        o.data = ByteBuffer.allocateDirect(written).order(ByteOrder.nativeOrder());
+                        o.data.put(yuv, 0, written); o.data.flip();
+                        o.size = written;
+                    }
+                }
                 if (w != mOutW || h != mOutH || mFormatPendingFirst) { mOutW = w; mOutH = h; mOutputFormat = videoFormat(w, h); changed = true; }
+                if (mFirstFrame) { mFirstFrame = false; android.util.Log.d("MediaCodec", mName + ": first output frame " + w + "x" + h + " pts " + o.pts); }
             } else {
                 byte[] p = husk.MediaCodecNative.nextPcm(mNative, mInfo);
                 if (p == null) return;
@@ -217,6 +234,7 @@ public final class MediaCodec {
     }
     /* Android reports the output format once before the first output */
     private boolean mFormatPendingFirst = true;
+    private boolean mFirstFrame = true;
     private void emit(Out o, boolean formatChanged) {
         int gen; MediaFormat fmt;
         synchronized (mLock) {
@@ -296,14 +314,31 @@ public final class MediaCodec {
         if (c == null) return;
         try {
             int cw = c.getWidth(), ch = c.getHeight();
-            Rect dst = new Rect(0, 0, cw, ch);
-            if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
-                float sc = Math.max((float) cw / mOutW, (float) ch / mOutH);
-                int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
-                dst.set((cw - w) / 2, (ch - h) / 2, (cw + w) / 2, (ch + h) / 2);
-            }
             c.drawColor(0xFF000000);
-            c.drawBitmap(mFrame, null, dst, mPaint);
+            /* a stream's rotation metadata turns the picture: drawn unrotated
+             * it plays sideways (phone-shot video in TV and short-video apps) */
+            if (mRotation == 90 || mRotation == 270 || mRotation == 180) {
+                c.save();
+                c.translate(cw / 2f, ch / 2f);
+                c.rotate(mRotation);
+                int dw = mRotation == 180 ? cw : ch, dh = mRotation == 180 ? ch : cw;
+                Rect dst = new Rect(-dw / 2, -dh / 2, dw / 2, dh / 2);
+                if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
+                    float sc = Math.max((float) dw / mOutW, (float) dh / mOutH);
+                    int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
+                    dst.set(-w / 2, -h / 2, w / 2, h / 2);
+                }
+                c.drawBitmap(mFrame, null, dst, mPaint);
+                c.restore();
+            } else {
+                Rect dst = new Rect(0, 0, cw, ch);
+                if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
+                    float sc = Math.max((float) cw / mOutW, (float) ch / mOutH);
+                    int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
+                    dst.set((cw - w) / 2, (ch - h) / 2, (cw + w) / 2, (ch + h) / 2);
+                }
+                c.drawBitmap(mFrame, null, dst, mPaint);
+            }
         } finally { s.unlockCanvasAndPost(c); }
         OnFrameRenderedListener l = mRendered;
         if (l != null) {
@@ -365,8 +400,8 @@ public final class MediaCodec {
     public void setCallback(Callback cb) { setCallback(cb, null); }
     public void setOnFrameRenderedListener(OnFrameRenderedListener l, Handler h) { mRendered = l; mRenderedHandler = h; }
     public void setOnFirstTunnelFrameReadyListener(Handler h, OnFirstTunnelFrameReadyListener l) {}
-    public void setOutputSurface(Surface s) { if (!mVideo) throw new IllegalStateException("not a video codec"); mSurface = s; }
-    public void detachOutputSurface() { mSurface = null; }
+    public void setOutputSurface(Surface s) { if (!mVideo) throw new IllegalStateException("not a video codec"); mSurface = s; if (mOutputFormat != null) mOutputFormat = videoFormat(mOutW, mOutH); }
+    public void detachOutputSurface() { mSurface = null; if (mOutputFormat != null) mOutputFormat = videoFormat(mOutW, mOutH); }
     public void setVideoScalingMode(int mode) { mScaling = mode; }
     public void setParameters(android.os.Bundle b) {}
     public void setAudioPresentation(AudioPresentation p) {}

@@ -40,9 +40,28 @@ public class Resources {
         mMetrics.setToDefaults();
         if (m != null) mMetrics.setTo(m);
         /* a configuration given here overrides the device's only where it says something (Android's updateFrom) */
-        if (c != null) mConfig.updateFrom(c);
+        if (c != null) { mConfig.updateFrom(c); mOverride = new Configuration(c); }
+        mCfgW = husk.Native.screenWidth(); mCfgH = husk.Native.screenHeight(); mCfgD = husk.Native.density();
         updateCfg();
         loadTables();
+    }
+    private Configuration mOverride;
+    private int mCfgW = -1, mCfgH = -1;
+    private float mCfgD = -1;
+    /* The configuration is the surface's, not the launch moment's: a window
+     * resized after this Resources was made (ZC windows resize; the launch
+     * size can be the full screen's) must not leave a stale smallestWidth
+     * behind -- ES File Explorer read a tablet's 645dp from a launch-size
+     * snapshot and locked its drawer open in a phone window. */
+    private void refreshConfigIfNeeded() {
+        int w = husk.Native.screenWidth(), h = husk.Native.screenHeight();
+        float d = husk.Native.density();
+        if (w == mCfgW && h == mCfgH && d == mCfgD) return;
+        mCfgW = w; mCfgH = h; mCfgD = d;
+        mConfig.setTo(Configuration.huskDevice());
+        if (mOverride != null) mConfig.updateFrom(mOverride);
+        mMetrics.setToDefaults();
+        updateCfg();
     }
     private void updateCfg() {
         // Android's ResourcesImpl: the configuration's density is the metrics' density. A Resources made with a fresh DisplayMetrics
@@ -79,8 +98,8 @@ public class Resources {
 
     public static Resources getSystem() { synchronized (sLock) { if (sSystem == null) sSystem = new Resources(new AssetManager()); return sSystem; } }
     public final AssetManager getAssets() { return mAssets; }
-    public DisplayMetrics getDisplayMetrics() { return mMetrics; }
-    public Configuration getConfiguration() { return mConfig; }
+    public DisplayMetrics getDisplayMetrics() { refreshConfigIfNeeded(); return mMetrics; }
+    public Configuration getConfiguration() { refreshConfigIfNeeded(); return mConfig; }
     public void updateConfiguration(Configuration c, DisplayMetrics m) {
         if (c != null) mConfig.updateFrom(c);
         if (m != null) mMetrics.setTo(m);
@@ -238,9 +257,14 @@ public class Resources {
     public int getInteger(int id) { TypedValue v = value(id); if (v.type >= TypedValue.TYPE_FIRST_INT && v.type <= TypedValue.TYPE_LAST_INT) return v.data; throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " type #0x" + Integer.toHexString(v.type) + " is not valid"); }
     public boolean getBoolean(int id) { TypedValue v = value(id); if (v.type >= TypedValue.TYPE_FIRST_INT && v.type <= TypedValue.TYPE_LAST_INT) return v.data != 0; throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " is not a boolean"); }
     public float getFloat(int id) { TypedValue v = value(id); if (v.type == TypedValue.TYPE_FLOAT) return v.getFloat(); throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " is not a float"); }
-    public float getDimension(int id) { TypedValue v = value(id); if (v.type == TypedValue.TYPE_DIMENSION) return TypedValue.complexToDimension(v.data, mMetrics); throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " type #0x" + Integer.toHexString(v.type) + " is not valid"); }
-    public int getDimensionPixelOffset(int id) { TypedValue v = value(id); if (v.type == TypedValue.TYPE_DIMENSION) return TypedValue.complexToDimensionPixelOffset(v.data, mMetrics); throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " is not a dimension"); }
-    public int getDimensionPixelSize(int id) { TypedValue v = value(id); if (v.type == TypedValue.TYPE_DIMENSION) return TypedValue.complexToDimensionPixelSize(v.data, mMetrics); throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " is not a dimension"); }
+    /* The status bar's height is the top inset the window reports: the two
+     * must agree, or an app that paints its own status-bar background by the
+     * dimen and pads its content by the inset leaves a bare strip between
+     * them (ES File Explorer's white band). */
+    private static boolean isStatusBarHeight(int id) { return id == 0x01050380 || id == 0x01050381 || id == 0x01050382 || id == 0x01050383; }
+    public float getDimension(int id) { if (isStatusBarHeight(id)) return husk.Native.insets()[1]; TypedValue v = value(id); if (v.type == TypedValue.TYPE_DIMENSION) return TypedValue.complexToDimension(v.data, mMetrics); throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " type #0x" + Integer.toHexString(v.type) + " is not valid"); }
+    public int getDimensionPixelOffset(int id) { if (isStatusBarHeight(id)) return husk.Native.insets()[1]; TypedValue v = value(id); if (v.type == TypedValue.TYPE_DIMENSION) return TypedValue.complexToDimensionPixelOffset(v.data, mMetrics); throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " is not a dimension"); }
+    public int getDimensionPixelSize(int id) { if (isStatusBarHeight(id)) return husk.Native.insets()[1]; TypedValue v = value(id); if (v.type == TypedValue.TYPE_DIMENSION) return TypedValue.complexToDimensionPixelSize(v.data, mMetrics); throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " is not a dimension"); }
     public float getFraction(int id, int base, int pbase) { TypedValue v = value(id); if (v.type == TypedValue.TYPE_FRACTION) return TypedValue.complexToFraction(v.data, base, pbase); throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " is not a fraction"); }
     @Deprecated public int getColor(int id) { return getColor(id, null); }
     public int getColor(int id, Theme theme) {

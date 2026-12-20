@@ -421,7 +421,20 @@ static int b_ok0(void) { return 0; }
 static int b_eperm(void) { tl_set_guest_errno(1); return -1; }
 static int b_chown(const char *p, int u, int g) { (void)p; (void)u; (void)g; return 0; }
 static int b_fchownat(int d, const char *p, int u, int g, int f) { (void)d; (void)p; (void)u; (void)g; (void)f; return 0; }
-static int b_getgroups(int n, unsigned *list) { if (n > 0 && list) list[0] = 10100; return 1; }
+static int b_getgroups(int n, unsigned *list)
+{
+    /* the app's own group and inet, as /proc/self/status reports them */
+    static const unsigned groups[] = { TL_APP_UID, 3003, 9997 };
+    int want = (int)(sizeof(groups) / sizeof(groups[0]));
+    if (n < want) return want;
+    if (list) memcpy(list, groups, sizeof(groups));
+    return want;
+}
+/* daemon(): a library that daemonizes itself expects a forked child in a new
+ * session. There is no second process here; the benign answer is success
+ * without forking, so the caller's daemon body runs in-process instead of
+ * the caller treating -1 as fatal (libmt3's keep-alive path). */
+static int b_daemon(int nochdir, int noclose) { (void)nochdir; (void)noclose; return 0; }
 static int b_getgrouplist(const char *u, unsigned g, unsigned *groups, int *n) { (void)u; if (*n < 1) { *n = 1; return -1; } groups[0] = g; *n = 1; return 1; }
 static char *b_getlogin(void) { static char name[] = "u0_a100"; return name; }
 static int b_nice(int inc) { (void)inc; return 0; }
@@ -467,5 +480,6 @@ const tl_bionic_entry tl_tab_sys[] = {
     TL_WRAP("__sched_cpufree", b___sched_cpufree), TL_WRAP("grantpt", b_eperm), TL_WRAP("unlockpt", b_eperm), TL_WRAP("ptsname", b_ptsname),
     TL_WRAP("__get_h_errno", b___get_h_errno), TL_WRAP("getservbyname", b_getservbyname), TL_WRAP("times", b_times),
     TL_WRAP("setpgrp", b_ok0), TL_DIRECT(getpgrp), TL_DIRECT(getpgid), TL_DIRECT(killpg), TL_DIRECT(fchdir), TL_DIRECT(abs), TL_DIRECT(wcstok),
+    TL_WRAP("daemon", b_daemon),
     TL_END
 };

@@ -468,7 +468,10 @@ public final class MediaCodecInfo {
         public int getHeightAlignment() { return 2; }
         public int getSmallerDimensionUpperLimit() { return 2304; }
         public Range<Integer> getSupportedFrameRates() { return new Range<>(0, 960); }
-        public boolean isSizeSupported(int w, int h) { return w >= 2 && h >= 2 && w <= MAX_W && h <= MAX_H && Math.min(w, h) <= 2304 && w % 2 == 0 && h % 2 == 0; }
+        /* VideoToolbox decodes odd sizes too (the clean rect crops the coded
+         * picture): refusing them here makes ExoPlayer report "no suitable
+         * decoder" for streams that would have played */
+        public boolean isSizeSupported(int w, int h) { return w >= 2 && h >= 2 && w <= MAX_W && h <= MAX_H && Math.min(w, h) <= 2304; }
         public Range<Integer> getSupportedWidthsFor(int h) { if (h < 2 || h > MAX_H) throw new IllegalArgumentException("unsupported height"); return new Range<>(2, MAX_W); }
         public Range<Integer> getSupportedHeightsFor(int w) { if (w < 2 || w > MAX_W) throw new IllegalArgumentException("unsupported width"); return new Range<>(2, MAX_H); }
         public Range<Double> getSupportedFrameRatesFor(int w, int h) {

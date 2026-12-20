@@ -218,6 +218,23 @@ static NSString *bridge_js(void)
             "window.addEventListener('error',function(e){try{window.webkit.messageHandlers.huskConsole.postMessage({l:4,m:'Uncaught '+e.message+(e.error&&e.error.stack?' | '+String(e.error.stack).slice(0,600):''),s:e.filename||'',n:e.lineno||0});}catch(x){}});})();";
 }
 
+/* Resource observation for the app's WebViewClient: WebKit will not hand http(s) subresource requests to a scheme
+ * handler, so onLoadResource/shouldInterceptRequest never saw the page's media URLs and TV apps' sniffing found
+ * nothing. The page reports what it loads instead -- fetch, XHR, media elements, resource timing -- and the Java
+ * side dispatches the same callbacks Android would. Observation only: an http response cannot be replaced here. */
+static NSString *sniff_js(void)
+{
+    return @"(function(){if(window.__huskSniff)return;window.__huskSniff=1;"
+            "function send(u,k){try{if(!u)return;u=new URL(String(u),location.href).href;if(u.indexOf('http')!==0)return;window.webkit.messageHandlers.huskSniff.postMessage({u:u,k:k});}catch(e){}}"
+            "try{var of=window.fetch;if(of)window.fetch=function(i,init){try{send(typeof i==='string'?i:(i&&i.url),'fetch')}catch(e){}return of.apply(this,arguments)};}catch(e){}"
+            "try{var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{send(u,'xhr')}catch(e){}return oo.apply(this,arguments)};}catch(e){}"
+            "try{var sd=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');if(sd&&sd.set)Object.defineProperty(HTMLMediaElement.prototype,'src',{get:sd.get,set:function(v){send(v,'media');return sd.set.call(this,v)},configurable:true});}catch(e){}"
+            "function scan(){try{document.querySelectorAll('video,source,audio').forEach(function(el){send(el.src||el.getAttribute('src'),'media')})}catch(e){}}"
+            "try{new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['src']})}catch(e){}"
+            "try{new PerformanceObserver(function(l){l.getEntries().forEach(function(e){send(e.name,'resource')})}).observe({entryTypes:['resource']})}catch(e){}"
+            "document.addEventListener('DOMContentLoaded',scan);scan();})();";
+}
+
 @interface HuskWeb : NSObject <WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler, WKScriptMessageHandler>
 @property (nonatomic) int wid;
 @property (nonatomic, strong) WKWebView *web;
@@ -238,7 +255,9 @@ static NSString *bridge_js(void)
     [c setURLSchemeHandler:self forURLScheme:@"huskapp"];
     c.userContentController = [[WKUserContentController alloc] init];
     [c.userContentController addScriptMessageHandler:self name:@"huskConsole"];
+    [c.userContentController addScriptMessageHandler:self name:@"huskSniff"];
     [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:bridge_js() injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
+    [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:sniff_js() injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
 #if TARGET_OS_IPHONE
     c.allowsInlineMediaPlayback = YES;
     c.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
@@ -280,6 +299,7 @@ static NSString *bridge_js(void)
     [_web removeObserver:self forKeyPath:@"URL"];
     [_web stopLoading];
     [_web.configuration.userContentController removeScriptMessageHandlerForName:@"huskConsole"];
+    [_web.configuration.userContentController removeScriptMessageHandlerForName:@"huskSniff"];
     _web.navigationDelegate = nil;
     _web.UIDelegate = nil;
     [_web removeFromSuperview];
@@ -360,6 +380,10 @@ static NSString *bridge_js(void)
 - (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)m
 {
     NSDictionary *d = [m.body isKindOfClass:NSDictionary.class] ? m.body : @{};
+    if ([m.name isEqualToString:@"huskSniff"]) {
+        emit(@"S", _wid, @[ [NSString stringWithFormat:@"%@", d[@"u"] ?: @""], [NSString stringWithFormat:@"%@", d[@"k"] ?: @""] ]);
+        return;
+    }
     emit(@"c", _wid, @[ [NSString stringWithFormat:@"%@", d[@"l"] ?: @0], [NSString stringWithFormat:@"%@", d[@"m"] ?: @""],
                         [NSString stringWithFormat:@"%@", d[@"s"] ?: @""], [NSString stringWithFormat:@"%@", d[@"n"] ?: @0] ]);
 }

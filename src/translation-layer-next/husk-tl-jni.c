@@ -12,6 +12,8 @@
 #include "husk-tl-bionic.h"
 #include "husk-tl-dexindex.h"
 #include "husk-tl-va.h"
+#include "husk-tl-art.h"
+#include "husk-tl-gap.h"
 
 /* ---------------------------------------------------------------- types */
 
@@ -37,7 +39,11 @@ static uint32_t hash_str(const char *s) { uint32_t h = 2166136261u; while (*s) {
 
 static jobj *obj_alloc(uint8_t kind, tl_jclass *cls)
 {
-    jobj *o = calloc(1, sizeof(*o));
+    /* From the object arena when it stands: guest code that reads ART's
+       compressed references (declaring_class in an ArtMethod header, say)
+       needs every object at a 32-bit offset from one base. */
+    jobj *o = tl_arena_alloc(sizeof(*o));
+    if (!o) o = calloc(1, sizeof(*o));
     o->refs = 1;
     o->kind = kind;
     o->cls = cls;
@@ -60,7 +66,7 @@ void tl_jni_unref(jobj *o)
     default: break;
     }
     free(o->fields);
-    free(o);
+    if (!tl_in_arena(o)) free(o);   /* arena shells are never reclaimed; their buffers are */
 }
 
 static tl_jclass *find_class_locked(const char *name)
@@ -478,6 +484,9 @@ static jvalue invoke(jobj *self, tl_jmeth *m, bool nonvirtual, const jvalue *arg
     tl_jcall c = { .self = self, .cls = m->cls, .args = args };
     c.ret.j = 0;
     tl_jhle_fn fn = m->fn;
+    /* a method a hook framework owns (its header's entry is the framework's) runs through the
+       interpreter's header dispatch, not the host stand-in that would bypass the hook */
+    if (m->dvm && tl_art_method_hooked(m->dvm)) fn = NULL;
     if (!nonvirtual && self && self->cls && self->cls != m->cls) {
         /* virtual dispatch: an override in a subclass's implementation wins */
         for (tl_jclass *k = self->cls; k && k != m->cls; k = k->super) {
@@ -531,6 +540,9 @@ static jvalue invoke(jobj *self, tl_jmeth *m, bool nonvirtual, const jvalue *arg
     if (!m->warned) {
         m->warned = true;
         tl_log_line("jni: UNIMPLEMENTED Java method %s.%s%s (returning zero)", m->cls->name, m->name, m->sig);
+        char gn[700];
+        snprintf(gn, sizeof(gn), "%s.%s%s", m->cls->name, m->name, m->sig);
+        tl_gap_note("jni-method", gn, 0);
     }
     return g_zero;
 }
@@ -979,10 +991,18 @@ static void enum_constant_fallback(void *fid, jvalue *slot)
     slot->l = tl_jni_new_object(f->cls);
     TRACE("jni: static %s.%s was never set: made an object of its own class", f->cls->name, f->name);
 }
+/* Class.accessFlags written through JNI (a hook framework clearing `final` to subclass a class) must reach
+ * the interpreter's class flags too, or reflection and the class disagree about the class. */
+static void field_written(jobj *o, tl_jfield *f)
+{
+    if (!o || o->kind != TL_K_CLASS || !f || !f->cls) return;
+    if (!strcmp(f->cls->name, "java/lang/Class") && !strcmp(f->name, "accessFlags"))
+        tl_art_class_flags_written(o, field_slot(o, f)->i);
+}
 /* A field ID is NULL when its lookup failed (and left an exception pending); native code that goes on to use it must not take the process down. */
 #define GEN_FIELDS(T, CT, F) \
     static CT jni_Get##T##Field(void *env, jo o, void *fid) { (void)env; if (!fid || !o) return (CT)0; return (CT)REF_##T(field_slot(o, fid)->F); } \
-    static void jni_Set##T##Field(void *env, jo o, void *fid, CT v) { (void)env; if (!fid || !o) return; field_slot(o, fid)->F = v; } \
+    static void jni_Set##T##Field(void *env, jo o, void *fid, CT v) { (void)env; if (!fid || !o) return; field_slot(o, fid)->F = v; field_written(o, fid); } \
     static CT jni_GetStatic##T##Field(void *env, jo c, void *fid) { (void)env; (void)c; if (!fid) return (CT)0; jvalue *sl = field_slot(NULL, fid); if (#T[0] == 'O') enum_constant_fallback(fid, sl); return (CT)REF_##T(sl->F); } \
     static void jni_SetStatic##T##Field(void *env, jo c, void *fid, CT v) { (void)env; (void)c; if (!fid) return; field_slot(NULL, fid)->F = v; }
 JV_TYPES(GEN_FIELDS)
@@ -1125,6 +1145,15 @@ static int32_t jni_RegisterNatives(void *env, jo cls, const native_method *m, in
     }
     pthread_mutex_unlock(&g_lock);
     __atomic_add_fetch(&g_natives_generation, 1, __ATOMIC_RELEASE);
+    /* and into each method's ART header, through libart's RegisterNative as on a phone: a hook framework
+       that replaced that function sees the registration and can re-apply its hook to a re-registered method */
+    if (tl_dvm) {
+        for (int32_t i = 0; i < n; i++) {
+            void *dm = tl_dvm->find_method(given, m[i].name, m[i].sig, true);
+            if (!dm) dm = tl_dvm->find_method(given, m[i].name, m[i].sig, false);
+            if (dm) tl_art_jni_registered(dm, m[i].fn);
+        }
+    }
     /* always-on summary: post-JNI_OnLoad registration is where several startup stalls hid (the per-method
      * detail stays behind TRACE) */
     tl_log_line("jni: RegisterNatives %s: %d method%s%s%s", given->name, (int)n, n == 1 ? "" : "s",
@@ -1138,7 +1167,41 @@ int32_t tl_jni_register_one(jobj *cls, const char *name, const char *sig, void *
 }
 /* Bumped by every RegisterNatives: a method's cached native is looked up again after one (a later registration wins, as in ART). */
 unsigned tl_jni_natives_generation(void) { return __atomic_load_n(&g_natives_generation, __ATOMIC_ACQUIRE); }
-static int32_t jni_UnregisterNatives(void *env, jo cls) { (void)env; (void)cls; return 0; }
+static int32_t jni_UnregisterNatives(void *env, jo cls)
+{
+    (void)env;
+    if (!cls || cls->kind != TL_K_CLASS) return -1;
+    tl_jclass *given = cls->klass.jc;
+    /* names first: the headers are cleared through libart after the table is empty */
+    char **names = NULL, **sigs = NULL;
+    int n = 0;
+    pthread_mutex_lock(&g_lock);
+    n = given->nnatives;
+    if (n) {
+        names = malloc((size_t)n * sizeof(*names));
+        sigs = malloc((size_t)n * sizeof(*sigs));
+        for (int i = 0; i < n; i++) {
+            names[i] = given->natives[i].name;
+            sigs[i] = given->natives[i].sig;
+        }
+        free(given->natives);
+        given->natives = NULL;
+        given->nnatives = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+    __atomic_add_fetch(&g_natives_generation, 1, __ATOMIC_RELEASE);
+    if (tl_dvm) {
+        for (int i = 0; i < n; i++) {
+            void *dm = tl_dvm->find_method(given, names[i], sigs[i], true);
+            if (!dm) dm = tl_dvm->find_method(given, names[i], sigs[i], false);
+            if (dm) tl_art_jni_unregistered(dm);
+        }
+    }
+    for (int i = 0; i < n; i++) { free(names[i]); free(sigs[i]); }
+    free(names);
+    free(sigs);
+    return 0;
+}
 
 void *tl_jni_native(const char *cls, const char *name, const char *sig)
 {
@@ -1178,19 +1241,35 @@ static int64_t jni_GetDirectBufferCapacity(void *env, jo o) { (void)env; return 
 
 /* ------------------------------------------------------------- the VM */
 
-typedef struct { const void *functions; } env_t;
+/* ART's JNIEnvExt begins functions, self (the Thread), locals: guest code
+ * that reads past the function table (hook frameworks do) finds the thread
+ * stand-in where ART keeps it. One env per thread, as ART has. */
+typedef struct { const void *functions; void *self; void *locals; char reserved[64]; } env_t;
 static env_t g_env, g_vm;
 static const void *g_env_fns[233];
 
+static env_t *thread_env(void)
+{
+    static _Thread_local env_t t_env;
+    tl_jni_init();
+    if (!t_env.functions) {
+        t_env.functions = g_env_fns;
+        t_env.self = tl_art_thread();
+        t_env.locals = calloc(1, 256);
+        tl_art_thread_set_env(&t_env);
+    }
+    return &t_env;
+}
+
 static int32_t vm_DestroyJavaVM(void *vm) { (void)vm; return 0; }
-static int32_t vm_Attach(void *vm, void **penv, void *args) { (void)vm; (void)args; *penv = &g_env; return 0; }
+static int32_t vm_Attach(void *vm, void **penv, void *args) { (void)vm; (void)args; *penv = thread_env(); return 0; }
 static int32_t vm_Detach(void *vm) { (void)vm; return 0; }
-static int32_t vm_GetEnv(void *vm, void **penv, int32_t version) { (void)vm; (void)version; *penv = &g_env; return 0; }
+static int32_t vm_GetEnv(void *vm, void **penv, int32_t version) { (void)vm; (void)version; *penv = thread_env(); return 0; }
 static const void *g_vm_fns[8] = { NULL, NULL, NULL, vm_DestroyJavaVM, vm_Attach, vm_Detach, vm_GetEnv, vm_Attach };
 static int32_t jni_GetJavaVM(void *env, void **vm) { (void)env; *vm = &g_vm; return 0; }
 
 void *tl_jni_vm(void) { tl_jni_init(); return &g_vm; }
-void *tl_jni_env(void) { tl_jni_init(); return &g_env; }
+void *tl_jni_env(void) { return thread_env(); }
 
 #define SLOT(n, fn) g_env_fns[n] = (const void *)(fn)
 #define CALL_SLOTS(base, T) \

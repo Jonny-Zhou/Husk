@@ -108,14 +108,15 @@ void tl_note_once(const char *what)
 static const struct { const char *k, *v; } k_props[] = {
     { "ro.build.version.sdk", "34" }, { "ro.build.version.release", "14" },
     { "ro.build.version.release_or_codename", "14" }, { "ro.build.version.codename", "REL" },
-    { "ro.build.version.incremental", "11000000" }, { "ro.build.version.security_patch", "2026-10-05" },
+    { "ro.build.version.incremental", "11000000" }, { "ro.build.version.security_patch", "2023-11-05" },
+    { "ro.build.host", "abfarm-release" }, { "ro.build.user", "android-build" },
     { "ro.build.id", "UP1A.231105.001" }, { "ro.build.display.id", "UP1A.231105.001" },
     { "ro.build.type", "user" }, { "ro.build.tags", "release-keys" },
     { "ro.build.fingerprint", "google/shiba/shiba:14/UP1A.231105.001/11000000:user/release-keys" },
     { "ro.product.manufacturer", "Google" }, { "ro.product.brand", "google" },
     { "ro.product.model", "Pixel 8" }, { "ro.product.name", "shiba" }, { "ro.product.device", "shiba" },
     { "ro.product.board", "shiba" }, { "ro.product.cpu.abi", "arm64-v8a" },
-    { "ro.product.cpu.abilist", "arm64-v8a" }, { "ro.hardware", "shiba" }, { "ro.board.platform", "gs301" },
+    { "ro.product.cpu.abilist", "arm64-v8a" }, { "ro.hardware", "shiba" }, { "ro.board.platform", "zuma" },
     { "ro.soc.manufacturer", "Google" }, { "ro.soc.model", "Tensor G3" },
     { "ro.opengles.version", "196610" }, { "ro.kernel.qemu", "0" }, { "ro.debuggable", "0" },
     { "ro.secure", "1" }, { "ro.zygote", "zygote64" }, { "ro.config.low_ram", "false" },
@@ -197,15 +198,20 @@ const char *tl_sysprop(const char *name)
 /* __system_property_find returns an opaque pointer that read() takes back. */
 /* sysinfo(2): what the engines ask for to size their caches -- how much RAM there is, and how much is free. */
 typedef struct { long uptime; unsigned long loads[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap; unsigned short procs, pad; unsigned long totalhigh, freehigh; unsigned int mem_unit; char pad2[4]; } guest_sysinfo;
+int tl_profile_ncpu(void)
+{
+    const char *e = getenv("TL_NCPU");
+    long n = e ? atol(e) : 0;
+    return n > 0 && n <= 64 ? (int)n : TL_PROFILE_NCPU;
+}
+
 static int bionic_sysinfo(guest_sysinfo *si)
 {
     memset(si, 0, sizeof(*si));
-    uint64_t mem = 0; size_t len = sizeof(mem);
-    sysctlbyname("hw.memsize", &mem, &len, NULL, 0);
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     si->uptime = ts.tv_sec;
-    si->totalram = (unsigned long)mem;
-    si->freeram = (unsigned long)(mem / 4);
+    si->totalram = (unsigned long)TL_PROFILE_MEMTOTAL_KB * 1024ul;
+    si->freeram = si->totalram / 4;
     si->mem_unit = 1;
     si->procs = 1;
     return 0;
@@ -596,9 +602,9 @@ static long bionic_sysconf(int name)
     case 37:   return 2147483647;                            /* _SC_ATEXIT_MAX */
     case 38:   return 1024;                                  /* _SC_IOV_MAX */
     case 39: case 40: return 16384;                          /* _SC_PAGESIZE / _SC_PAGE_SIZE */
-    case 96: case 97: return getenv("TL_NCPU") ? atol(getenv("TL_NCPU")) : (long)sysconf(_SC_NPROCESSORS_ONLN);   /* _SC_NPROCESSORS_CONF / ONLN */
-    case 98: { uint64_t m = 0; size_t l = sizeof(m); sysctlbyname("hw.memsize", &m, &l, NULL, 0); return (long)(m / 16384); }
-    case 99: { uint64_t m = 0; size_t l = sizeof(m); sysctlbyname("hw.memsize", &m, &l, NULL, 0); return (long)(m / 16384 / 2); }
+    case 96: case 97: return tl_profile_ncpu();   /* _SC_NPROCESSORS_CONF / ONLN */
+    case 98: return (long)((uint64_t)TL_PROFILE_MEMTOTAL_KB * 1024 / 16384);          /* _SC_PHYS_PAGES */
+    case 99: return (long)((uint64_t)TL_PROFILE_MEMTOTAL_KB * 1024 / 16384 / 2);      /* _SC_AVPHYS_PAGES */
     case 100:  return 200809;                                /* _SC_MONOTONIC_CLOCK */
     case 0x4a: return 16384;                                 /* _SC_THREAD_STACK_MIN-ish */
     default:
@@ -614,8 +620,8 @@ static int bionic_uname(void *buf)
     memset(b, 0, 65 * 6);
     snprintf(b + 65 * 0, 65, "Linux");
     snprintf(b + 65 * 1, 65, "localhost");
-    snprintf(b + 65 * 2, 65, "5.15.119-android14-11-g1");
-    snprintf(b + 65 * 3, 65, "#1 SMP PREEMPT Fri Nov 03 00:00:00 UTC 2023");
+    snprintf(b + 65 * 2, 65, "%s", TL_KERNEL_RELEASE);
+    snprintf(b + 65 * 3, 65, "%s", TL_KERNEL_VERSION);
     snprintf(b + 65 * 4, 65, "aarch64");
     snprintf(b + 65 * 5, 65, "localdomain");
     return 0;
@@ -628,6 +634,7 @@ static int bionic_gethostname(char *name, size_t len) { snprintf(name, len, "loc
 
 static int bionic_gettid(void)
 {
+    if (pthread_main_np()) return getpid();   /* on Linux the main thread's tid is the pid */
     uint64_t tid = 0;
     pthread_threadid_np(NULL, &tid);
     return (int)tid;
@@ -640,10 +647,15 @@ static int bionic_sched_getaffinity(int pid, size_t size, void *mask)
 {
     (void)pid;
     memset(mask, 0, size);
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = tl_profile_ncpu();
     for (long i = 0; i < n && (size_t)(i / 8) < size; i++) ((uint8_t *)mask)[i / 8] |= (uint8_t)(1u << (i % 8));
     return 0;
 }
+
+static uint32_t bionic_getuid(void) { return TL_APP_UID; }
+static uint32_t bionic_geteuid(void) { return TL_APP_UID; }
+static uint32_t bionic_getgid(void) { return TL_APP_UID; }
+static uint32_t bionic_getegid(void) { return TL_APP_UID; }
 static int bionic_sched_setaffinity(int pid, size_t size, const void *mask) { (void)pid; (void)size; (void)mask; return 0; }
 static int bionic_sched_getparam(int pid, int *param) { (void)pid; if (param) *param = 0; return 0; }
 static int bionic_sched_getscheduler(int pid) { (void)pid; return 0; }
@@ -775,7 +787,13 @@ static void *bionic_dlsym(void *handle, const char *name)
         r = tl_ld_sym(NULL, name);
         if (!r) r = tl_bionic_find(name);
     } else if ((sysh *)handle >= g_sys_handle && (sysh *)handle < g_sys_handle + 16) {
-        r = tl_bionic_find(name);
+        /* libart.so's symbols are its stubs, so a hook framework's patch on one is what a caller gets */
+        int si = (int)((sysh *)handle - g_sys_handle);
+        if (si >= 1 && si <= g_nsys && !strcmp(g_sys_names[si - 1], "libart.so")) {
+            tl_lib *art = tl_ld_find_lib("libart.so");
+            if (art) r = tl_ld_sym(art, name);
+        }
+        if (!r) r = tl_bionic_find(name);
     } else {
         /* the library, then what it needs, breadth-first, as bionic's dlsym: .NET asks libicui18n for ucurr_forLocale, which
            libicuuc (its dependency) defines */
@@ -893,7 +911,8 @@ const tl_bionic_entry tl_tab_core[] = {
     TL_WRAP("uname", bionic_uname),
     TL_WRAP("gethostname", bionic_gethostname),
     TL_WRAP("gettid", bionic_gettid),
-    TL_DIRECT(getpid), TL_DIRECT(getppid), TL_DIRECT(getuid), TL_DIRECT(geteuid), TL_DIRECT(getegid),
+    TL_DIRECT(getpid), TL_DIRECT(getppid),
+    TL_WRAP("getuid", bionic_getuid), TL_WRAP("geteuid", bionic_geteuid), TL_WRAP("getgid", bionic_getgid), TL_WRAP("getegid", bionic_getegid),
     TL_WRAP("getpriority", bionic_getpriority),
     TL_WRAP("setpriority", bionic_setpriority),
     TL_WRAP("sched_getaffinity", bionic_sched_getaffinity), TL_WRAP("__sched_cpucount", bionic_sched_cpucount),
@@ -929,7 +948,7 @@ const tl_bionic_entry tl_tab_core[] = {
 
 /* ----------------------------------------------------------------- lookup */
 
-static const tl_bionic_entry *const k_tables[] = { tl_tab_core, tl_tab_str, tl_tab_io, tl_tab_io2, tl_tab_str2, tl_tab_net, tl_tab_pthread, tl_tab_ndk, tl_tab_egl, tl_tab_cxx, tl_tab_opensles, tl_tab_sys, tl_tab_ldbl, tl_tab_jvm };
+static const tl_bionic_entry *const k_tables[] = { tl_tab_core, tl_tab_str, tl_tab_io, tl_tab_io2, tl_tab_str2, tl_tab_net, tl_tab_pthread, tl_tab_ndk, tl_tab_egl, tl_tab_cxx, tl_tab_opensles, tl_tab_sys, tl_tab_ldbl, tl_tab_jvm, tl_tab_art };
 
 typedef struct { const char *name; void *addr; } slot;
 static slot *g_slots;

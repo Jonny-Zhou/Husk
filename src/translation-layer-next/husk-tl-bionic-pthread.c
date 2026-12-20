@@ -432,10 +432,70 @@ void tl_thread_altstack(void)
     stack_t ss = { .ss_sp = malloc(64 << 10), .ss_size = 64 << 10, .ss_flags = 0 };
     if (ss.ss_sp) sigaltstack(&ss, NULL);
 }
+/* The guest's thread registry, for /proc/self/task and the Threads count:
+ * every thread the guest creates, by the tid gettid reports for it. */
+typedef struct { pthread_t th; int tid; } thread_rec;
+static thread_rec g_threads[512];
+static int g_nthreads;
+static pthread_mutex_t g_thread_lock = PTHREAD_MUTEX_INITIALIZER;
+static int guest_tid(void)
+{
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    return (int)tid;
+}
+static void thread_register(void)
+{
+    pthread_mutex_lock(&g_thread_lock);
+    if (g_nthreads < 512) { g_threads[g_nthreads].th = pthread_self(); g_threads[g_nthreads].tid = guest_tid(); g_nthreads++; }
+    pthread_mutex_unlock(&g_thread_lock);
+}
+static void thread_unregister(void)
+{
+    pthread_mutex_lock(&g_thread_lock);
+    for (int i = 0; i < g_nthreads; i++)
+        if (pthread_equal(g_threads[i].th, pthread_self())) { g_threads[i] = g_threads[--g_nthreads]; break; }
+    pthread_mutex_unlock(&g_thread_lock);
+}
+int tl_thread_tids(int *out, int cap)
+{
+    pthread_mutex_lock(&g_thread_lock);
+    int n = 0;
+    if (cap > 0) out[n++] = getpid();
+    for (int i = 0; i < g_nthreads && n < cap; i++) out[n++] = g_threads[i].tid;
+    pthread_mutex_unlock(&g_thread_lock);
+    return n;
+}
+int tl_thread_count(void)
+{
+    pthread_mutex_lock(&g_thread_lock);
+    int n = g_nthreads + 1;
+    pthread_mutex_unlock(&g_thread_lock);
+    return n;
+}
+
+/* Threads the guest pthread_create wrapper did not start -- the Java
+ * runtime's own (Thread.nativeCreate calls pthread_create directly) --
+ * register themselves on first ART-thread use and unregister at exit, so
+ * /proc/self/task and the Threads count see them too. */
+static pthread_key_t g_reg_key;
+static pthread_once_t g_reg_once = PTHREAD_ONCE_INIT;
+static void reg_key_dtor(void *v) { (void)v; thread_unregister(); }
+static void reg_key_make(void) { pthread_key_create(&g_reg_key, reg_key_dtor); }
+void tl_thread_register_current(void)
+{
+    pthread_once(&g_reg_once, reg_key_make);
+    if (!pthread_getspecific(g_reg_key)) {
+        pthread_setspecific(g_reg_key, (void *)1);
+        thread_register();
+    }
+}
+
 static void *start_thunk(void *p)
 {
     start_ctx c = *(start_ctx *)p;
     free(p);
+    thread_register();
     /* a stack of its own for fault handlers: a crash that leaves the thread's stack unusable is then still reported (macOS kills a
        thread it can not deliver a signal to with SIGILL, and nothing is said) */
     tl_thread_altstack();
@@ -447,6 +507,7 @@ static void *start_thunk(void *p)
     }
     void *r = c.fn(c.arg);
     if (g_thread_trace) { char nm[32] = ""; pthread_getname_np(pthread_self(), nm, sizeof(nm)); tl_log_line("thread: '%s' EXITED", nm); }
+    thread_unregister();
     return r;
 }
 

@@ -199,6 +199,10 @@ public class Window {
         if (!mDecorFits) return false;
         int f = mAttrs.flags;
         if ((f & (WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)) != 0) return false;
+        /* A translucent bar lays the content out under it and the app pads by
+         * the insets itself (its fitsSystemWindows views): the decor margining
+         * the content as well would count the bar twice. */
+        if ((f & (WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)) != 0) return false;
         int sys = mDecor != null ? mDecor.getSystemUiVisibility() | mAttrs.systemUiVisibility : mAttrs.systemUiVisibility;
         if ((sys & (View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)) != 0) return false;
         return true;

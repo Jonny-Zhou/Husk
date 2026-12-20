@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "husk-tl-dvm-internal.h"
+#include "husk-tl-gap.h"
 
 void tl_log_line(const char *fmt, ...);
 typedef struct { uint32_t width, height, stride; int32_t format; uint32_t flags; } tl_abitmap_info;
@@ -38,8 +39,11 @@ static jvalue Z(bool v) { jvalue r; r.j = v; return r; }
 static jvalue L(void *p) { jvalue r; r.j = 0; r.l = p; return r; }
 
 enum { K_AVC = 1, K_HEVC, K_AAC, K_MP3 };
-enum { FLAG_EOS = 4 };
-#define REORDER 4                                   /* frames held to put decode order into display order */
+enum { FLAG_EOS = 4, FLAG_CODEC_CONFIG = 2 };
+/* frames held to put decode order into display order: HEVC streams reorder
+ * deeper than 4 (up to 16), and a frame released early is dropped by the
+ * player as late -- the picture stutters or never starts */
+#define REORDER 16
 
 typedef struct frame { CVPixelBufferRef pb; int64_t pts; struct frame *next; } frame;
 typedef struct pcm { uint8_t *data; int len; int64_t pts; struct pcm *next; } pcm;
@@ -101,6 +105,8 @@ static void vt_out(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVIm
     f->next = *p; *p = f; c->nsorted++;
     release_sorted(c, REORDER);
     c->decoded++;
+    if (c->decoded == 1) tl_log_line("media: first frame %dx%d pts %lld", c->width, c->height, (long long)f->pts);
+    else if (c->decoded % 300 == 0) tl_log_line("media: %ld frames decoded, %ld failed", c->decoded, c->failed);
     pthread_mutex_unlock(&c->lock);
 }
 
@@ -111,30 +117,43 @@ static void session_drop(codec *c)
 
 static bool session_make(codec *c)
 {
-    if (c->fmt) { CFRelease(c->fmt); c->fmt = NULL; }
+    /* build the new format and session first; only swap them in when both
+     * exist, so a refused parameter set never leaves the codec with a NULL
+     * format under a live session (the next sample buffer would be built
+     * against nothing) */
+    CMVideoFormatDescriptionRef newfmt = NULL;
     OSStatus st;
     if (c->kind == K_AVC) {
         if (!c->sps.n || !c->pps.n) return false;
         const uint8_t *ps[2] = { c->sps.d, c->pps.d }; size_t sz[2] = { c->sps.n, c->pps.n };
-        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, ps, sz, 4, &c->fmt);
+        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, ps, sz, 4, &newfmt);
     } else {
         if (!c->vps.n || !c->sps.n || !c->pps.n) return false;
         const uint8_t *ps[3] = { c->vps.d, c->sps.d, c->pps.d }; size_t sz[3] = { c->vps.n, c->sps.n, c->pps.n };
-        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, ps, sz, 4, NULL, &c->fmt);
+        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, ps, sz, 4, NULL, &newfmt);
     }
-    if (st != noErr) { tl_log_line("media: the stream's parameter sets were refused (%d)", (int)st); c->fmt = NULL; return false; }
-    CGSize dims = CMVideoFormatDescriptionGetPresentationDimensions(c->fmt, true, false);
-    c->width = (int)dims.width; c->height = (int)dims.height;
-    if (c->vt && VTDecompressionSessionCanAcceptFormatDescription(c->vt, c->fmt)) return true;
-    session_drop(c);
+    if (st != noErr) { tl_log_line("media: the stream's parameter sets were refused (%d)", (int)st); return false; }
+    CGSize dims = CMVideoFormatDescriptionGetPresentationDimensions(newfmt, true, false);
+    if (c->vt && VTDecompressionSessionCanAcceptFormatDescription(c->vt, newfmt)) {
+        if (c->fmt) CFRelease(c->fmt);
+        c->fmt = newfmt;
+        c->width = (int)dims.width; c->height = (int)dims.height;
+        return true;
+    }
     int fmt = kCVPixelFormatType_32BGRA;
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
     const void *k[] = { kCVPixelBufferPixelFormatTypeKey }, *v[] = { n };
     CFDictionaryRef dest = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     VTDecompressionOutputCallbackRecord cb = { vt_out, c };
-    st = VTDecompressionSessionCreate(NULL, c->fmt, NULL, dest, &cb, &c->vt);
+    VTDecompressionSessionRef newvt = NULL;
+    st = VTDecompressionSessionCreate(NULL, newfmt, NULL, dest, &cb, &newvt);
     CFRelease(dest); CFRelease(n);
-    if (st != noErr) { tl_log_line("media: no decoder session (%d)", (int)st); c->vt = NULL; return false; }
+    if (st != noErr) { tl_log_line("media: no decoder session (%d)", (int)st); CFRelease(newfmt); return false; }
+    session_drop(c);
+    if (c->fmt) CFRelease(c->fmt);
+    c->fmt = newfmt;
+    c->vt = newvt;
+    c->width = (int)dims.width; c->height = (int)dims.height;
     tl_log_line("media: %s decoder for %dx%d", c->kind == K_AVC ? "H.264" : "HEVC", c->width, c->height);
     return true;
 }
@@ -147,12 +166,17 @@ static void each_nal(const uint8_t *d, size_t n, void (*fn)(void *, const uint8_
     bool annexb = n >= 3 && d[0] == 0 && d[1] == 0 && (d[2] == 1 || (n >= 4 && d[2] == 0 && d[3] == 1));
     if (!annexb) {
         size_t i = 0;
+        int found = 0;
         while (i + 4 <= n) {
             uint32_t len = (uint32_t)d[i] << 24 | (uint32_t)d[i + 1] << 16 | (uint32_t)d[i + 2] << 8 | d[i + 3];
             i += 4;
             if (len == 0 || len > n - i) break;
-            fn(arg, d + i, len); i += len;
+            fn(arg, d + i, len); i += len; found++;
         }
+        /* a bare NAL unit (csd-0 handed over with neither start code nor
+         * length prefix): the length parse above reads its header bytes as
+         * a length and drops it, and the decoder never gets its parameters */
+        if (!found && n > 0) fn(arg, d, n);
         return;
     }
     size_t i = 0, start = (size_t)-1;
@@ -189,36 +213,106 @@ static void take_nal(void *arg, const uint8_t *nal, size_t n)
     memcpy(w->out + w->len, nal, n); w->len += n;
 }
 
+/* csd-0 as an AVCC/HVCC decoder configuration record (some extractors hand
+ * the record itself over instead of Annex-B parameter sets): walk it and
+ * take the parameter sets. Returns true when the record parsed. */
+static bool take_config_record(codec *c, const uint8_t *d, size_t n)
+{
+    if (n < 7 || d[0] != 1) return false;
+    nal_walk w = { c, NULL, 0, 0 };
+    if (c->kind == K_AVC) {
+        size_t i = 5;
+        int nsps = d[i++] & 0x1f;
+        if (!nsps) return false;
+        for (int s = 0; s < nsps; s++) {
+            if (i + 2 > n) return false;
+            size_t len = (size_t)d[i] << 8 | d[i + 1]; i += 2;
+            if (i + len > n) return false;
+            take_nal(&w, d + i, len); i += len;
+        }
+        if (i >= n) return false;
+        int npps = d[i++];
+        for (int s = 0; s < npps; s++) {
+            if (i + 2 > n) return false;
+            size_t len = (size_t)d[i] << 8 | d[i + 1]; i += 2;
+            if (i + len > n) return false;
+            take_nal(&w, d + i, len); i += len;
+        }
+        free(w.out);
+        return c->sps.n && c->pps.n;
+    }
+    if (n < 23) return false;
+    size_t i = 22;
+    int narrays = d[i++];
+    for (int a = 0; a < narrays; a++) {
+        if (i + 3 > n) return false;
+        i++;                                            /* array type */
+        int nn = (int)d[i] << 8 | d[i + 1]; i += 2;
+        for (int s = 0; s < nn; s++) {
+            if (i + 2 > n) return false;
+            size_t len = (size_t)d[i] << 8 | d[i + 1]; i += 2;
+            if (i + len > n) return false;
+            take_nal(&w, d + i, len); i += len;
+        }
+    }
+    free(w.out);
+    return c->vps.n && c->sps.n && c->pps.n;
+}
+
 static void video_drain(codec *c)
 {
     if (c->vt) { VTDecompressionSessionFinishDelayedFrames(c->vt); VTDecompressionSessionWaitForAsynchronousFrames(c->vt); }
     pthread_mutex_lock(&c->lock); release_sorted(c, 0); pthread_mutex_unlock(&c->lock);
 }
 
+static OSStatus video_decode_once(codec *c, const uint8_t *out, size_t len, int64_t pts)
+{
+    CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, len, NULL, NULL, 0, len, kCMBlockBufferAssureMemoryNowFlag, &bb);
+    if (st == noErr) st = CMBlockBufferReplaceDataBytes(out, bb, 0, len);
+    CMSampleTimingInfo tm = { kCMTimeInvalid, CMTimeMake(pts, 1000000), kCMTimeInvalid };
+    size_t ss = len;
+    if (st == noErr) st = CMSampleBufferCreateReady(NULL, bb, c->fmt, 1, 1, &tm, 1, &ss, &sb);
+    if (st == noErr) {
+        VTDecodeInfoFlags info = 0;
+        st = VTDecompressionSessionDecodeFrame(c->vt, sb, 0, NULL, &info);
+    }
+    if (sb) CFRelease(sb);
+    if (bb) CFRelease(bb);
+    return st;
+}
+
 static void video_decode(codec *c, const uint8_t *d, size_t n, int64_t pts, int flags)
 {
     nal_walk w = { c, NULL, 0, 0 };
     each_nal(d, n, take_nal, &w);
+    if ((flags & FLAG_CODEC_CONFIG) && !c->params_changed && !(c->sps.n && c->pps.n)) {
+        if (take_config_record(c, d, n)) tl_log_line("media: parameters from a configuration record");
+    }
     if (c->params_changed) {
         c->params_changed = false;
-        if ((c->vt || c->fmt) && c->vt) video_drain(c);
+        if (c->vt) video_drain(c);
         session_make(c);
     }
+    if (!w.len && !(flags & FLAG_CODEC_CONFIG) && n > 0) {
+        /* an access unit with no picture NALs in it: say what its head bytes
+         * were, once, instead of dropping it in silence */
+        static int said;
+        if (said++ < 3) tl_log_line("media: access unit with no picture NALs (%zu bytes, head %02x %02x %02x %02x)", n, d[0], n > 1 ? d[1] : 0, n > 2 ? d[2] : 0, n > 3 ? d[3] : 0);
+        tl_gap_note("codec", c->kind == K_AVC ? "avc access unit without picture NALs" : "hevc access unit without picture NALs", 0);
+    }
     if (w.len && c->vt) {
-        CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL;
-        OSStatus st = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, w.len, NULL, NULL, 0, w.len, kCMBlockBufferAssureMemoryNowFlag, &bb);
-        if (st == noErr) st = CMBlockBufferReplaceDataBytes(w.out, bb, 0, w.len);
-        CMSampleTimingInfo tm = { kCMTimeInvalid, CMTimeMake(pts, 1000000), kCMTimeInvalid };
-        size_t ss = w.len;
-        if (st == noErr) st = CMSampleBufferCreateReady(NULL, bb, c->fmt, 1, 1, &tm, 1, &ss, &sb);
-        if (st == noErr) {
-            VTDecodeInfoFlags info = 0;
-            st = VTDecompressionSessionDecodeFrame(c->vt, sb, 0, NULL, &info);
-            if (st != noErr) { c->failed++; if (c->failed < 4 || c->trace) tl_log_line("media: decode refused (%d)", (int)st); }
-            if (st == kVTInvalidSessionErr) { session_drop(c); session_make(c); }
+        OSStatus st = video_decode_once(c, w.out, w.len, pts);
+        if (st == kVTInvalidSessionErr) {
+            /* the session died under us: rebuild and give this frame its
+             * second chance instead of losing it */
+            session_drop(c);
+            if (session_make(c) && c->vt) st = video_decode_once(c, w.out, w.len, pts);
         }
-        if (sb) CFRelease(sb);
-        if (bb) CFRelease(bb);
+        if (st != noErr) { c->failed++; if (c->failed < 4 || c->trace) tl_log_line("media: decode refused (%d)", (int)st); }
+    } else if (w.len && !c->vt) {
+        static int said;
+        if (said++ < 3) tl_log_line("media: picture data before a decoder session (parameters %s)", c->sps.n ? "incomplete" : "missing");
     }
     free(w.out);
     if (flags & FLAG_EOS) video_drain(c);
@@ -343,6 +437,8 @@ NAT(M_configure)
     if (c->kind == K_AVC || c->kind == K_HEVC) {
         c->width = a[1].i; c->height = a[2].i;
         for (int i = 0; i < 3; i++) if (csd[i]) { nal_walk w = { c, NULL, 0, 0 }; each_nal(csd[i]->arr.data, csd[i]->arr.len, take_nal, &w); free(w.out); }
+        if (!c->params_changed && csd[0] && take_config_record(c, csd[0]->arr.data, csd[0]->arr.len))
+            tl_log_line("media: parameters from a configuration record");
         if (c->params_changed) { c->params_changed = false; session_make(c); }
         *ret = Z(true);
     } else {
@@ -404,29 +500,81 @@ NAT(M_nextPcm)
     *ret = L(arr);
     return true;
 }
-/* renderFrame(frame, bitmap): the frame's picture into a Bitmap of its size (RGBA) */
-NAT(M_renderFrame)
+/* A decoded picture (32BGRA) into a Bitmap of its size (RGBA): shared with
+ * the MediaPlayer bridge, whose frames come from AVPlayer. */
+bool tl_media_render_pixelbuffer(void *pbv, jobj *bitmap)
 {
-    (void)self;
-    frame *f = (frame *)(uintptr_t)a[0].j;
+    CVPixelBufferRef pb = pbv;
     tl_abitmap_info bi; void *px = NULL;
-    if (!f || !a[1].l || tl_AndroidBitmap_getInfo(NULL, a[1].l, &bi) || tl_AndroidBitmap_lockPixels(NULL, a[1].l, &px) || !px) { *ret = Z(false); return true; }
-    CVPixelBufferLockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
-    uint8_t *base = CVPixelBufferGetBaseAddress(f->pb);
-    size_t stride = CVPixelBufferGetBytesPerRow(f->pb);
-    CGRect r = CVImageBufferGetCleanRect(f->pb);
+    if (!pb || !bitmap || tl_AndroidBitmap_getInfo(NULL, bitmap, &bi) || tl_AndroidBitmap_lockPixels(NULL, bitmap, &px) || !px) return false;
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    uint8_t *base = CVPixelBufferGetBaseAddress(pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(pb);
+    CGRect r = CVImageBufferGetCleanRect(pb);
     size_t x0 = (size_t)r.origin.x, y0 = (size_t)r.origin.y;
     size_t w = bi.width, h = bi.height;
-    if (w > CVPixelBufferGetWidth(f->pb) - x0) w = CVPixelBufferGetWidth(f->pb) - x0;
-    if (h > CVPixelBufferGetHeight(f->pb) - y0) h = CVPixelBufferGetHeight(f->pb) - y0;
+    if (w > CVPixelBufferGetWidth(pb) - x0) w = CVPixelBufferGetWidth(pb) - x0;
+    if (h > CVPixelBufferGetHeight(pb) - y0) h = CVPixelBufferGetHeight(pb) - y0;
     bool ok = false;
     if (base) {
         vImage_Buffer s = { base + y0 * stride + x0 * 4, h, w, stride }, d = { px, h, w, bi.stride };
         const uint8_t map[4] = { 2, 1, 0, 3 };                     /* BGRA -> RGBA */
         ok = vImagePermuteChannels_ARGB8888(&s, &d, map, kvImageNoFlags) == kvImageNoError;
     }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return ok;
+}
+/* renderFrame(frame, bitmap): the frame's picture into a Bitmap of its size (RGBA) */
+NAT(M_renderFrame)
+{
+    (void)self;
+    frame *f = (frame *)(uintptr_t)a[0].j;
+    *ret = Z(f && tl_media_render_pixelbuffer(f->pb, a[1].l));
+    return true;
+}
+/* renderFrameYuv(frame, out): the frame as NV12 (COLOR_FormatYUV420SemiPlanar,
+ * BT.601 limited range) for a codec with no Surface: ByteBuffer-mode apps
+ * read getOutputBuffer and got null before. Returns bytes written. */
+NAT(M_renderFrameYuv)
+{
+    (void)self;
+    frame *f = (frame *)(uintptr_t)a[0].j;
+    jobj *dst = a[1].l;
+    if (!f || !dst) { *ret = I(0); return true; }
+    CVPixelBufferLockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
+    uint8_t *base = CVPixelBufferGetBaseAddress(f->pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(f->pb);
+    CGRect r = CVImageBufferGetCleanRect(f->pb);
+    size_t x0 = (size_t)r.origin.x, y0 = (size_t)r.origin.y;
+    size_t w = (size_t)r.size.width, h = (size_t)r.size.height;
+    size_t cw = (w + 1) / 2, ch = (h + 1) / 2;
+    size_t need = w * h + 2 * cw * ch;
+    if (!base || (size_t)dst->arr.len < need) { CVPixelBufferUnlockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly); *ret = I(0); return true; }
+    uint8_t *out = dst->arr.data;
+    for (size_t y = 0; y < h; y++) {
+        const uint8_t *row = base + (y0 + y) * stride + x0 * 4;
+        uint8_t *yr = out + y * w;
+        for (size_t x = 0; x < w; x++) {
+            int b = row[x * 4], g = row[x * 4 + 1], rr = row[x * 4 + 2];
+            int yy = (66 * rr + 129 * g + 25 * b + 128) >> 8;
+            yr[x] = (uint8_t)(yy + 16);
+        }
+    }
+    uint8_t *uv = out + w * h;
+    for (size_t y = 0; y < ch; y++) {
+        const uint8_t *row = base + (y0 + y * 2) * stride + x0 * 4;
+        uint8_t *ur = uv + y * cw * 2;
+        for (size_t x = 0; x < cw; x++) {
+            const uint8_t *px = row + x * 8;
+            int b = px[0], g = px[1], rr = px[2];
+            int u = ((-38 * rr - 74 * g + 112 * b + 128) >> 8) + 128;
+            int v = ((112 * rr - 94 * g - 18 * b + 128) >> 8) + 128;
+            ur[x * 2] = (uint8_t)(u < 0 ? 0 : u > 255 ? 255 : u);
+            ur[x * 2 + 1] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+    }
     CVPixelBufferUnlockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
-    *ret = Z(ok);
+    *ret = I((int32_t)need);
     return true;
 }
 NAT(M_freeFrame) { (void)self; (void)ret; frame *f = (frame *)(uintptr_t)a[0].j; if (f) { CVPixelBufferRelease(f->pb); free(f); } return true; }
@@ -474,6 +622,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_media[] = {
     { "nextFrame", "(J[J)J", M_nextFrame },
     { "nextPcm", "(J[J)[B", M_nextPcm },
     { "renderFrame", "(JLandroid/graphics/Bitmap;)Z", M_renderFrame },
+    { "renderFrameYuv", "(J[B)I", M_renderFrameYuv },
     { "freeFrame", "(J)V", M_freeFrame },
     { "flush", "(J)V", M_flush },
     { "destroy", "(J)V", M_destroy },

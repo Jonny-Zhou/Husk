@@ -52,6 +52,7 @@ extern const tl_bionic_entry tl_tab_opensles[];
 extern const tl_bionic_entry tl_tab_sys[];
 extern const tl_bionic_entry tl_tab_ldbl[];
 extern const tl_bionic_entry tl_tab_jvm[];
+extern const tl_bionic_entry tl_tab_art[];
 void *tl_egl_resolve(const char *name);   /* husk-tl-egl.c: GLES by name, through ANGLE */
 void *tl_vk_resolve(const char *name);    /* husk-tl-vulkan.m: Vulkan by name, through MoltenVK */
 bool tl_vk_available(void);                /* a MoltenVK was configured, so libvulkan.so can be opened */
@@ -90,6 +91,25 @@ int tl_signal_from_darwin(int darwin_sig);
 
 /* Android system properties, for __system_property_get and Java's Build. */
 const char *tl_sysprop(const char *name);
+
+/* The one device profile every identity surface reads (Pixel 8, Android 14):
+ * /proc, maps, phdr, Build, properties and uname must agree, because an
+ * environment check that finds two answers knows it is not on a phone. */
+#define TL_KERNEL_RELEASE "5.15.119-android14-11-g1"
+#define TL_KERNEL_VERSION "#1 SMP PREEMPT Fri Nov 03 00:00:00 UTC 2023"
+#define TL_PROFILE_NCPU 9
+#define TL_PROFILE_MEMTOTAL_KB 7719688
+#define TL_APP_UID 10001
+int tl_profile_ncpu(void);   /* TL_PROFILE_NCPU, or TL_NCPU when set (debugging) */
+
+/* The guest's threads, for /proc/self/task: tids (the main thread's is the
+ * pid, as on Linux), and the count /proc/self/status reports. */
+int tl_thread_tids(int *out, int cap);
+int tl_thread_count(void);
+void tl_thread_register_current(void);
+
+/* access(2) with the guest's path semantics, for Java's Os.access. */
+int tl_guest_access(const char *path, int mode);
 
 /* The locale Android should report, as a BCP 47 tag ("zh-Hans-CN"): the host's
  * override when it set one (ZC's launch.json `locale`), else the phone's first

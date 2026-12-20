@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.22.ipa as
-# the zcdroid-1.0.22 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.23.ipa as
+# the zcdroid-1.0.23 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.22.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.23.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.22 build report"
+            echo "## ZC Droid core 1.0.23 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,15 +101,25 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""ZC Droid 安卓转译核心 1.0.22（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""更新时间：2026-12-20 16:30
 
-          内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
+          ZC Droid 安卓转译核心 1.0.23（ZC 客体包，com.jonny.zcdroid）。
 
-          启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
+          更新：
+          - 运行时结构与真机 ART 对齐：方法与字段交出前预填 ART 布局头（声明类、标志、索引、入口点），反射、JNI 与 hook 框架看到的结构与真机一致；新增 ART 库面（libart.so 与其符号），LSPlant 类 hook 框架可完成初始化与 hook 安装，backup 方法按原实现分发不递归。
+          - 设备画像收敛为单表同源：/proc 内容、maps 段布局、dl_iterate_phdr、Build 字段、ro.* 属性、uname、CPU 与内存信息、uid/gid 全部同源生成，消除跨面矛盾；新增 /proc/self/fd 与 /proc/self/task 合成。
+          - 视频播放：MediaPlayer 走 AVPlayer 硬解（HLS 清单与分片、请求头透传、帧呈现到 Surface），不再整包下载只放声音；MediaCodec 放开奇数尺寸、补 ByteBuffer 模式 NV12 输出、旋转元数据生效、csd 解析补裸 NAL 与配置记录、重排缓冲加深、会话失效重试；WebView 增加页面资源观察，嗅探类应用可拿到媒体地址。
+          - ES 文件浏览器布局修复：密度与 smallestWidth 按手机形态自洽报告，配置随窗口尺寸刷新，抽屉不再常驻展开、图标恢复正常大小；状态栏高度与 inset 对齐，消除顶栏白条；日志新增 display 行报告密度与尺寸类。
 
-          本版修复：微信 8.0.81 arm64 启动停滞（CSO 链与 Matrix JNI hook 初始化后无下文）。反射交出 artMethod 前先把 native 方法的入口点填好（与 ART 链接时一致），Matrix 的 JniHook 按占位方法扫描入口点时不再越过方法结构读到相邻内存；虚拟文件（APK 内存储条目）的 fd 被 dup/dup2/fcntl 复制时共享同一映射状态，不再退化为从 APK 头部读字节（CSO 解压输入走此路径）。新增启动停滞定位：每个 JNI native 调用与库加载（映射、构造函数、JNI_OnLoad）都登记在案，超过 2 秒未返回的调用由看门狗在日志中点名（线程、方法、其上 Java 帧），解释器周期性发布当前位置，纯 Java 死循环与 monitor 阻塞同样可见；超过 200ms 的慢调用在返回时记录。RegisterNatives 现始终记录汇总（类与方法数），System.load/loadLibrary 与 JNI_OnLoad 增加入口日志，下一个停点可直接从日志读出。含 1.0.21 全部内容：/proc 进程身份合成（cmdline/comm/stat/statm/schedstat/cgroup/oom_adj/attr/current/smaps/status 与 version/loadavg/stat/mounts 等，进程名为真实包名）。含 1.0.20 全部内容：虚拟文件 mmap 按条目偏移、fts 与 OPENSSL_memory 家族、leanback 电视 uiMode、画面永不挤压、框架与原生缺口补齐。含 1.0.19 全部内容：CSO 按路径优先加载与非 ELF 候选跳过、leanback 强制横屏、fatal 死亡标记。含 1.0.18 全部内容：顶部安全区原样上报、沉浸栏取色补全。含 1.0.17 全部内容：横屏画面偏移修复。热门应用基准轮框架补齐与此前全部修复同前。
+          修复：
+          - 微信 Matrix hook 入口点经结构头实时读取，注册后立即生效，不再被缓存旁路。
+          - MT管理器：Os.access 布尔版补真实现（虚拟路径语义），daemon 补良性桩。
+          - 日志新增未实现聚合汇总：未实现类、方法、符号按命中次数与首个调用方汇总输出，停滞时同步输出。
 
-          注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
+          优化：
+          - 保留 1.0.22 停滞看门狗与慢调用记录；视频解码增加首帧与周期统计日志、解析停点日志。
+
+          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）。
 
           构建报告：
           ```
@@ -120,18 +130,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.22
+          name: ZCDroid-1.0.23
           path: |
-            ZCDroid-1.0.22.ipa
+            ZCDroid-1.0.23.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.22
+      - name: Publish GitHub release zcdroid-1.0.23
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.22 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.22 --title "ZC Droid core 1.0.22" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.23 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.23 --title "ZC Droid core 1.0.23" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.22 ZCDroid-1.0.22.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.22 --notes-file notes.md
-          gh release view zcdroid-1.0.22 --json url,assets
+          gh release upload zcdroid-1.0.23 ZCDroid-1.0.23.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.23 --notes-file notes.md
+          gh release view zcdroid-1.0.23 --json url,assets

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "husk-tl-ld.h"
+#include "husk-tl-gap.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -764,59 +765,95 @@ static const char *lib_path(const tl_lib *L, char *buf, size_t n)
     return buf;
 }
 
+/* The system layout around the guest, one table for both maps and
+ * dl_iterate_phdr: a protector that cross-checks the two (MT's does) must
+ * find the same libraries at the same addresses with the same segments.
+ * Addresses stay inside the 39-bit user space a Pixel 8 reports, bionic
+ * lives under its APEX paths, and every library shows the r--/r-x/rw-
+ * segments a real one maps. libart.so is not in this table: it is a real
+ * loaded library (husk-tl-art.c) and appears with the guest's own. */
+typedef struct { uintptr_t base; const char *path; int inode; } sys_lib;
+static const sys_lib k_sys_libs[] = {
+    { 0x7c00000000ull, "/apex/com.android.runtime/lib64/libc.so", 3000 },
+    { 0x7c00400000ull, "/apex/com.android.runtime/lib64/libdl.so", 3001 },
+    { 0x7c00800000ull, "/apex/com.android.runtime/lib64/libm.so", 3002 },
+    { 0x7c00c00000ull, "/apex/com.android.runtime/lib64/liblog.so", 3003 },
+    { 0x7c01000000ull, "/apex/com.android.runtime/lib64/libstdc++.so", 3004 },
+    { 0x7c01400000ull, "/apex/com.android.runtime/bin/linker64", 3005 },
+    { 0x5f00000000ull, "/system/bin/app_process64", 2000 },
+};
+static const elf_phdr k_sys_phdr[] = {
+    { PT_LOAD_, PF_R_, 0, 0, 0, 0x10000, 0x10000, 0x1000 },
+    { PT_LOAD_, PF_R_ | PF_X_, 0x10000, 0x10000, 0x10000, 0x100000, 0x100000, 0x1000 },
+    { PT_LOAD_, PF_R_ | PF_W_, 0x110000, 0x110000, 0x110000, 0x10000, 0x10000, 0x1000 },
+};
+
 /* /proc/self/maps as the app's code sees it: each library it loaded, one line per load
  * segment at its address under its load path, plus the system libraries and special
  * mappings Android always shows (Unity and IL2CPP find their own library there; crash
- * reporters list them; protectors scan for the system layout). */
+ * reporters list them; protectors scan for the system layout). Sorted by address, as
+ * the kernel sorts them. */
+typedef struct { uintptr_t lo; char text[1200]; } map_line;
+static int map_line_cmp(const void *a, const void *b)
+{
+    uintptr_t x = ((const map_line *)a)->lo, y = ((const map_line *)b)->lo;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
 size_t tl_ld_maps(char *buf, size_t n, const char *libdir)
 {
     (void)libdir;
-    size_t k = 0;
     if (n) buf[0] = 0;
+    int cap = 256, nl = 0;
+    map_line *lines = malloc((size_t)cap * sizeof(*lines));
+    if (!lines) return 0;
+#define MAP_LINE(lo_, ...) do { \
+        if (nl == cap) { cap *= 2; lines = realloc(lines, (size_t)cap * sizeof(*lines)); } \
+        lines[nl].lo = (lo_); \
+        snprintf(lines[nl].text, sizeof(lines[nl].text), __VA_ARGS__); \
+        nl++; \
+    } while (0)
     pthread_mutex_lock(&G.lock);
-    for (int i = 0; i < nlibs_acq() && k + 256 < n; i++) {
+    for (int i = 0; i < nlibs_acq(); i++) {
         tl_lib *L = G.libs[i];
         if (L->state < 2) continue;
         char path[1100];
         lib_path(L, path, sizeof(path));
         uintptr_t base = (uintptr_t)(L->rx - L->base_vaddr);
         bool any = false;
-        for (unsigned s = 0; s < L->phnum && k + 256 < n; s++) {
+        for (unsigned s = 0; s < L->phnum; s++) {
             const elf_phdr *p = &L->phdr[s];
             if (p->p_type != PT_LOAD_ || !p->p_memsz) continue;
             char perms[5] = { (p->p_flags & 4) ? 'r' : '-', (p->p_flags & 2) ? 'w' : '-', (p->p_flags & 1) ? 'x' : '-', 'p', 0 };
-            k += (size_t)snprintf(buf + k, n - k, "%lx-%lx %s %08llx fd:00 %d %s\n",
-                                  (unsigned long)(base + p->p_vaddr), (unsigned long)(base + p->p_vaddr + p->p_memsz),
-                                  perms, (unsigned long long)p->p_offset, 4000 + i, path);
+            MAP_LINE(base + p->p_vaddr, "%lx-%lx %s %08llx fd:00 %d %s\n",
+                     (unsigned long)(base + p->p_vaddr), (unsigned long)(base + p->p_vaddr + p->p_memsz),
+                     perms, (unsigned long long)p->p_offset, 4000 + i, path);
             any = true;
         }
         if (!any) {
             uintptr_t lo = (uintptr_t)L->rx, hi = lo + L->npages * PAGE;
-            k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 fd:00 %d %s\n", (unsigned long)lo, (unsigned long)hi, 4000 + i, path);
+            MAP_LINE(lo, "%lx-%lx r-xp 00000000 fd:00 %d %s\n", (unsigned long)lo, (unsigned long)hi, 4000 + i, path);
         }
     }
     pthread_mutex_unlock(&G.lock);
-    /* The system layout around the guest: app_process and the bionic libraries at fixed
-     * high addresses, as a phone's maps show them. */
-    static const char *const syslibs[] = { "libc.so", "libdl.so", "libm.so", "liblog.so", "libstdc++.so", "linker64" };
-    uintptr_t sysbase = (uintptr_t)0x7f0000000000ull;
-    for (size_t i = 0; i < sizeof(syslibs) / sizeof(syslibs[0]) && k + 256 < n; i++) {
-        uintptr_t lo = sysbase + i * 0x400000;
-        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 fd:01 %d /system/lib64/%s\n",
-                              (unsigned long)lo, (unsigned long)(lo + 0x100000), 3000 + (int)i, syslibs[i]);
+    for (size_t i = 0; i < sizeof(k_sys_libs) / sizeof(k_sys_libs[0]); i++) {
+        uintptr_t b = k_sys_libs[i].base;
+        MAP_LINE(b, "%lx-%lx r--p 00000000 fd:01 %d %s\n", (unsigned long)b, (unsigned long)(b + 0x10000), k_sys_libs[i].inode, k_sys_libs[i].path);
+        MAP_LINE(b + 0x10000, "%lx-%lx r-xp 00010000 fd:01 %d %s\n", (unsigned long)(b + 0x10000), (unsigned long)(b + 0x110000), k_sys_libs[i].inode, k_sys_libs[i].path);
+        MAP_LINE(b + 0x110000, "%lx-%lx rw-p 00110000 fd:01 %d %s\n", (unsigned long)(b + 0x110000), (unsigned long)(b + 0x120000), k_sys_libs[i].inode, k_sys_libs[i].path);
     }
-    if (k + 256 < n)
-        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 fd:01 2000 /system/bin/app_process64\n",
-                              (unsigned long)(sysbase - 0x400000), (unsigned long)(sysbase - 0x300000));
-    if (k + 256 < n)
-        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx rw-p 00000000 00:00 0 [heap]\n",
-                              (unsigned long)(sysbase + 0x2000000), (unsigned long)(sysbase + 0x2100000));
-    if (k + 256 < n)
-        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx rw-p 00000000 00:00 0 [stack]\n",
-                              (unsigned long)(sysbase + 0x3000000), (unsigned long)(sysbase + 0x3080000));
-    if (k + 256 < n)
-        k += (size_t)snprintf(buf + k, n - k, "%lx-%lx r-xp 00000000 00:00 0 [vdso]\n",
-                              (unsigned long)(sysbase + 0x4000000), (unsigned long)(sysbase + 0x4001000));
+    MAP_LINE(0x5f00120000ull, "%lx-%lx rw-p 00000000 00:00 0 [heap]\n", 0x5f00120000ul, 0x5f00320000ul);
+    MAP_LINE(0x70000000ull, "%lx-%lx r--p 00000000 fd:01 2100 /system/framework/boot.art\n", 0x70000000ul, 0x71000000ul);
+    MAP_LINE(0x71000000ull, "%lx-%lx r-xp 00000000 fd:01 2101 /system/framework/boot.oat\n", 0x71000000ul, 0x72000000ul);
+    MAP_LINE(0x72000000ull, "%lx-%lx rw-p 00000000 00:00 0 [anon:dalvik-main space]\n", 0x72000000ul, 0x73000000ul);
+    MAP_LINE(0x73000000ull, "%lx-%lx rw-p 00000000 00:00 0 [anon:dalvik-free list large object space]\n", 0x73000000ul, 0x73800000ul);
+    MAP_LINE(0x7ffffff7e0000ull, "%lx-%lx r--p 00000000 00:00 0 [vvar]\n", 0x7ffffff7e0000ul, 0x7ffffff7f0000ul);
+    MAP_LINE(0x7ffffff7f0000ull, "%lx-%lx r-xp 00000000 00:00 0 [vdso]\n", 0x7ffffff7f0000ul, 0x7ffffff800000ul);
+    MAP_LINE(0x7ffffff800000ull, "%lx-%lx rw-p 00000000 00:00 0 [stack]\n", 0x7ffffff800000ul, 0x8000000000ul);
+#undef MAP_LINE
+    qsort(lines, (size_t)nl, sizeof(*lines), map_line_cmp);
+    size_t k = 0;
+    for (int i = 0; i < nl && k + 256 < n; i++) k += (size_t)snprintf(buf + k, n - k, "%s", lines[i].text);
+    free(lines);
     return k;
 }
 
@@ -829,6 +866,9 @@ int tl_ld_iterate(tl_ld_phdr_cb cb, void *user)
         char path[1100];
         r = cb((uintptr_t)(L->rx - L->base_vaddr), lib_path(L, path, sizeof(path)), L->phdr, L->phnum, user);
     }
+    /* the system libraries maps shows, with the segments maps shows for them */
+    for (size_t i = 0; i < sizeof(k_sys_libs) / sizeof(k_sys_libs[0]) && !r; i++)
+        r = cb(k_sys_libs[i].base, k_sys_libs[i].path, k_sys_phdr, sizeof(k_sys_phdr) / sizeof(k_sys_phdr[0]), user);
     return r;
 }
 
@@ -842,6 +882,7 @@ int tl_ld_iterate(tl_ld_phdr_cb cb, void *user)
  */
 static void tl_unresolved_called(const char *name, void *lr)
 {
+    tl_gap_note("symbol", name, lr);
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     static const char *seen[512];
     static int nseen;

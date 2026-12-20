@@ -18,6 +18,8 @@
 #include "husk-tl-internal.h"
 #include "husk-tl-arm32.h"
 #include "husk-tl-ld.h"
+#include "husk-tl-art.h"
+#include "husk-tl-gap.h"
 
 int g_dvm_trace;
 void tl_dvm_set_trace(int level) { g_dvm_trace = level; }
@@ -550,6 +552,8 @@ static bool attach(tl_jclass *jc)
         c->vtab[slot] = m;
         m->vidx = slot;
     }
+    /* The ART headers guest code reads (husk-tl-art.h): built now that vidx is settled, before anything can hand one out. */
+    tl_art_build_class_headers(c);
     if (g_dvm_trace >= 1) tl_log_line("dvm: linked %s (%d slots, %d vtable)", name, c->nslots, c->nvtab);
     return true;
 }
@@ -744,6 +748,10 @@ bool dvm_instance_of(jobj *o, tl_jclass *c) { return o && dvm_assignable(dvm_obj
 
 bool dvm_throw(const char *cls, const char *fmt, ...)
 {
+    /* the four "the core does not have it" throws feed the gap summary */
+    if (!strcmp(cls, "java/lang/NoSuchMethodError") || !strcmp(cls, "java/lang/NoSuchFieldError")
+        || !strcmp(cls, "java/lang/ClassNotFoundException") || !strcmp(cls, "java/lang/NoClassDefFoundError"))
+        tl_gap_note("throw", cls, 0);
     char msg[600] = "";
     if (fmt) { va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof(msg), fmt, ap); va_end(ap); }
     tl_jclass *jc = dvm_class_named(cls);
@@ -908,13 +916,14 @@ bool dvm_ensure_init(dvm_class *c)
         }
     }
     c->state = CS_INITIALIZED;
+    tl_art_mark_visibly_initialized(c);
     return true;
 }
 
 /* ================================================================== calling */
 
 static bool interpret(dvm_method *m, uint64_t *regs, jvalue *ret);
-static bool call_native(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret);
+static bool call_native_fn(dvm_method *m, void *fn, jobj *self, const jvalue *params, jvalue *ret);
 
 static int arg_words(const dvm_method *m)
 {
@@ -993,7 +1002,11 @@ static void *stall_watchdog(void *arg)
                         g_stall[i].thread[0] ? g_stall[i].thread : "?",
                         java ? "last seen in" : "in", g_stall[i].label,
                         (double)(now - st) / 1e9, g_stall[i].frames);
+            /* the first stall of a run is when the gap list matters most */
+            static _Atomic int gap_dumped;
+            if (!atomic_exchange(&gap_dumped, 1)) tl_gap_dump("stall");
         }
+        tl_gap_maybe_dump(30);
     }
     return NULL;
 }
@@ -1172,13 +1185,40 @@ bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
     return ok;
 }
 
+/* Dispatch obeys the method's ART header (husk-tl-art.h): the interpreter
+ * bridge runs the method the header names (a backup header resolves back to
+ * the original), the JNI bridge runs its registered function, and any other
+ * entry point belongs to a hook framework and is called through the quick
+ * ABI. Without this, a framework that replaces an entry point is bypassed
+ * by every interpreted call. */
+static bool dvm_call_resolved(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret);
+static bool call_native_hdr(dvm_method *impl, tl_art_method *h, jobj *self, const jvalue *params, jvalue *ret);
 static bool dvm_call_inner(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
+{
+    ret->j = 0;
+    tl_art_method *h = tl_art_method_of(m);
+    if (!h) return dvm_call_resolved(m, self, params, ret);
+    void *entry = h->entry;
+    if (entry == (void *)tl_quick_interp_bridge) {
+        dvm_method *impl = tl_art_resolve(m, h);
+        return dvm_call_resolved(impl ? impl : m, self, params, ret);
+    }
+    if (entry == (void *)tl_quick_jni_bridge) {
+        dvm_method *impl = tl_art_resolve(m, h);
+        return call_native_hdr(impl ? impl : m, h, self, params, ret);
+    }
+    return tl_quick_call(entry, h, m, self, params, ret);
+}
+
+static bool dvm_call_resolved(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
     ret->j = 0;
     if (m->proxy_method) { bool dvm_proxy_invoke(dvm_method *, jobj *, const jvalue *, jvalue *); return dvm_proxy_invoke(m, self, params, ret); }
     if (m->intrinsic) return m->intrinsic(self, params, ret);
     if (!m->insns) {
-        if (m->flags & 0x100) return call_native(m, self, params, ret);
+        /* through the header even here: a method Deoptimize sent back to the interpreter still runs the
+           function its header carries (a hook framework may have replaced it) */
+        if (m->flags & 0x100) return call_native_hdr(m, tl_art_method_of(m), self, params, ret);
         return dvm_throw("java/lang/AbstractMethodError", "%s.%s%s", m->cls->name, m->name, m->sig);
     }
     uint64_t small[64];
@@ -1252,8 +1292,12 @@ static void *find_jni(dvm_method *m)
             fn = tl_ld_sym(NULL, sym);
         }
     }
-    if (!fn && !m->jni_looked)
+    if (!fn && !m->jni_looked) {
         tl_log_line("dvm: no native found for %s.%s%s (registrations so far: %u)", m->cls->name, m->name, m->sig, gen);
+        char gn[700];
+        snprintf(gn, sizeof(gn), "%s.%s%s", m->cls->name, m->name, m->sig);
+        tl_gap_note("native", gn, 0);
+    }
     m->jni = fn;
     m->jni_looked = true;
     return fn;
@@ -1265,7 +1309,12 @@ static void *find_jni(dvm_method *m)
  * whatever follows. Populate it before any artMethod leaves the interpreter. */
 void dvm_populate_jni(dvm_method *m)
 {
-    if (m && (m->flags & 0x100) && !m->intrinsic) (void)find_jni(m);
+    if (!m || !(m->flags & 0x100) || m->intrinsic) return;
+    void *fn = find_jni(m);
+    /* and into the header's data slot, where entry-point scanners look --
+       unless a hook framework already put its own function there */
+    tl_art_method *h = tl_art_method_of(m);
+    if (h && fn && !h->data && h->entry == (void *)tl_quick_jni_bridge) h->data = fn;
 }
 
 /* A call into a JNI function with any number of arguments: x0-x7 and d0-d7 from the arrays, the rest as 8-byte stack slots (the
@@ -1347,10 +1396,23 @@ static bool native_crashreport_ok_to_stub(const char *cls)
         || name_has_ci(cls, "bugly");
 }
 
-static bool call_native(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
+/* The header's data slot is the registered function: a hook framework that
+ * rewrote it (Matrix writes its hook there) takes effect on the next call,
+ * where the old m->jni cache would have kept the original. */
+static bool call_native_hdr(dvm_method *m, tl_art_method *h, jobj *self, const jvalue *params, jvalue *ret)
 {
     if (m->intrinsic) return m->intrinsic(self, params, ret);
-    void *fn = find_jni(m);
+    void *fn = h ? h->data : NULL;
+    if (!fn) {
+        fn = find_jni(m);
+        if (fn && h && h->entry == (void *)tl_quick_jni_bridge) h->data = fn;
+    }
+    return call_native_fn(m, fn, self, params, ret);
+}
+
+static bool call_native_fn(dvm_method *m, void *fn, jobj *self, const jvalue *params, jvalue *ret)
+{
+    if (m->intrinsic) return m->intrinsic(self, params, ret);
     if (!fn) {
         if (native_platform_ok_to_stub(m->cls->name) || native_crashreport_ok_to_stub(m->cls->name)) {
             tl_log_line("dvm: missing native %s.%s%s (zero%s)", m->cls->name, m->name, m->sig,
@@ -1437,11 +1499,17 @@ static mref *resolve_mref(dvm_dex *d, uint32_t idx, bool is_static)
     { char sg[8192], sh[300]; proto_sig(d, rd16(mi + 2), sg, sizeof(sg), sh, sizeof(sh), &r->nparams); r->sig = strdup(sg); r->shorty = strdup(sh); }
     dvm_class *c = dvm_class_of(r->cls);
     if (c) r->dm = dvm_find_method(c, r->name, r->sig, is_static);
+    if (c && !r->dm) { dvm_method *dvm_shim_method(dvm_class *, const char *, const char *, bool); r->dm = dvm_shim_method(c, r->name, r->sig, is_static); }
     r->missing = !c && class_missing(r->cls);
     if (!r->dm && !c && !r->missing) r->hm = tl_jni_method(r->cls, r->name, r->sig, is_static);
     if (!r->dm && c && !r->hm) {
         /* an interpreted class whose framework superclass declares it */
         for (tl_jclass *k = r->cls; k; k = k->super) if (!dvm_class_of(k)) { r->hm = tl_jni_method(k, r->name, r->sig, is_static); break; }
+    }
+    if (!r->dm && !r->hm) {
+        char gn[700];
+        snprintf(gn, sizeof(gn), "%s.%s%s", r->cls ? r->cls->name : "?", r->name, r->sig);
+        tl_gap_note("method", gn, 0);
     }
     pthread_mutex_lock(&g_lock);
     if (!d->mcache[idx]) __atomic_store_n(&d->mcache[idx], (dvm_method *)r, __ATOMIC_RELEASE); else { free(r); r = (mref *)d->mcache[idx]; }
@@ -1467,6 +1535,11 @@ static fref *resolve_fref(dvm_dex *d, uint32_t idx, bool is_static)
     r->missing = !c && class_missing(cls);
     if (!r->df && !r->missing) r->hf = tl_jni_field(cls, name, type, is_static);
     r->cls = r->df ? r->df->cls->jc : cls;
+    if (!r->df && !r->hf) {
+        char gn[700];
+        snprintf(gn, sizeof(gn), "%s.%s", cls ? cls->name : "?", name);
+        tl_gap_note("field", gn, 0);
+    }
     pthread_mutex_lock(&g_lock);
     if (!d->fcache[idx]) __atomic_store_n(&d->fcache[idx], (dvm_field *)r, __ATOMIC_RELEASE); else { free(r); r = (fref *)d->fcache[idx]; }
     pthread_mutex_unlock(&g_lock);
@@ -2239,6 +2312,7 @@ static void *hook_find_method(tl_jclass *jc, const char *name, const char *sig, 
 {
     dvm_class *c = dvm_class_of(jc);
     dvm_method *m = c ? dvm_find_method(c, name, sig, is_static) : NULL;
+    if (c && !m) { dvm_method *dvm_shim_method(dvm_class *, const char *, const char *, bool); m = dvm_shim_method(c, name, sig, is_static); }
     /* ART's GetMethodID and GetStaticMethodID initialise the class: React Native's natives make a ReadableNativeArray with
        NewObject, and the class's initialiser is what loads the library that registers its natives */
     if (m) dvm_ensure_init(c);
@@ -2249,9 +2323,15 @@ static jvalue hook_invoke(void *method, jobj *self, bool nonvirtual, const jvalu
     dvm_method *m = method;
     jvalue r; r.j = 0;
     if ((m->flags & 8)) { if (!dvm_ensure_init(m->cls)) return r; }
-    else if (!nonvirtual && self && m->name[0] != '<' && !(m->flags & 2)) {
-        dvm_method *v = dvm_find_virtual(dvm_object_class(self), m->name, m->sig);
-        if (v) m = v;
+    else if (!nonvirtual && self && m->name[0] != '<') {
+        /* ART dispatches a copied method (a hook framework's backup, kAccCopied set) straight to its
+           entry point, and a hooked target -- now private in its header -- the same way; virtual
+           dispatch by name would land back in the hook and recurse. */
+        uint32_t hf = tl_art_method_header_flags(m);
+        if (!(hf & TL_ACC_COPIED) && !(hf & 2)) {
+            dvm_method *v = dvm_find_virtual(dvm_object_class(self), m->name, m->sig);
+            if (v) m = v;
+        }
     }
     dvm_call(m, self, args, &r);
     return r;
@@ -2295,6 +2375,9 @@ bool tl_dvm_start(const char *const *boot, int nboot)
     dvm_natives_init();
     tl_dvm = &k_hooks;
     g_running = true;
+    /* libart.so and the headers it serves, before any app library can ask */
+    tl_art_init();
+    atexit(tl_gap_dump_at_exit);
     /* classes declared before the runtime started (Husk's own Java world): those it has bytecode for become its */
     tl_jni_each_declared(reattach);
     /* The core classes, linked in the order everything else leans on. */
@@ -2504,7 +2587,7 @@ static bool DexFile_define(jobj *self, const jvalue *a, jvalue *ret)
     /* only what this file defines (or a class of the same name already loaded from elsewhere, first definition winning) */
     int first, count;
     cdef *cd = cdef_find(name);
-    if (!cd) return true;
+    if (!cd) { tl_gap_note("class", name, 0); return true; }
     if (cookie_range(a[2].l, &first, &count)) {
         bool here = false;
         dvm_dex *hd = NULL; uint32_t hdef = 0;

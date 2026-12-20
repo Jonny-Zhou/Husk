@@ -141,10 +141,10 @@ static const char *synth_content(const char *path, char *buf, size_t n)
         tl_ld_maps(buf, n, dir);
         return buf;
     }
-    if (!strcmp(path, "/proc/version")) { snprintf(buf, n, "Linux version 6.1.0-android14 (build@android) (clang version 17.0.2) #1 SMP PREEMPT\n"); return buf; }
+    if (!strcmp(path, "/proc/version")) { snprintf(buf, n, "Linux version %s (android-build@abfarm-release) (clang version 17.0.2) %s\n", TL_KERNEL_RELEASE, TL_KERNEL_VERSION); return buf; }
     if (!strcmp(path, "/proc/loadavg")) { snprintf(buf, n, "0.10 0.05 0.01 1/100 %d\n", getpid()); return buf; }
     if (!strcmp(path, "/proc/stat")) {
-        long ncpu = getenv("TL_NCPU") ? atol(getenv("TL_NCPU")) : sysconf(_SC_NPROCESSORS_ONLN);
+        long ncpu = tl_profile_ncpu();
         size_t l = (size_t)snprintf(buf, n, "cpu  1000 0 1000 90000 100 0 0 0 0 0\n");
         for (long i = 0; i < ncpu && l < n; i++) l += (size_t)snprintf(buf + l, n - l, "cpu%ld 200 0 200 15000 20 0 0 0 0 0\n", i);
         if (l < n) snprintf(buf + l, n - l, "intr 0\nctxt 100000\nbtime 1700000000\nprocesses 1000\nprocs_running 1\nprocs_blocked 0\n");
@@ -155,21 +155,25 @@ static const char *synth_content(const char *path, char *buf, size_t n)
     if (!strcmp(path, "/proc/tty/drivers")) { snprintf(buf, n, "/dev/tty /dev/tty 5 0 system:/dev/tty\n/dev/console /dev/console 5 1 system:console\n"); return buf; }
     if (!strcmp(path, "/sys/fs/selinux/enforce")) { snprintf(buf, n, "1\n"); return buf; }
     if (!strcmp(path, "/proc/cpuinfo")) {
+        /* Tensor G3: one Cortex-X3, four Cortex-A715, four Cortex-A510 */
         buf[0] = 0;
-        long ncpu = getenv("TL_NCPU") ? atol(getenv("TL_NCPU")) : sysconf(_SC_NPROCESSORS_ONLN);
+        long ncpu = tl_profile_ncpu();
         for (long i = 0; i < ncpu; i++) {
             size_t l = strlen(buf);
-            snprintf(buf + l, n - l, "processor\t: %ld\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\n"
-                     "CPU implementer\t: 0x61\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x0\nCPU revision\t: 0\n\n", i);
+            const char *part = i == 0 ? "0xd4c" : i < 5 ? "0xd4d" : "0xd46";
+            snprintf(buf + l, n - l, "processor\t: %ld\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp ssbs\n"
+                     "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: %s\nCPU revision\t: 0\n\n", i, part);
         }
+        size_t l = strlen(buf);
+        snprintf(buf + l, n - l, "Hardware\t: Google Tensor G3\n");
         return buf;
     }
     if (!strcmp(path, "/proc/meminfo")) {
-        snprintf(buf, n, "MemTotal:       11722000 kB\nMemFree:         3000000 kB\nMemAvailable:    5000000 kB\nBuffers:           10000 kB\nCached:          2000000 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n");
+        snprintf(buf, n, "MemTotal:        %d kB\nMemFree:         1900000 kB\nMemAvailable:    4900000 kB\nBuffers:           10000 kB\nCached:          2100000 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n", TL_PROFILE_MEMTOTAL_KB);
         return buf;
     }
     if (!strncmp(path, "/sys/devices/system/cpu/", 24) && (strstr(path, "/present") || strstr(path, "/possible") || strstr(path, "/online"))) {
-        snprintf(buf, n, "0-%ld\n", (getenv("TL_NCPU") ? atol(getenv("TL_NCPU")) : sysconf(_SC_NPROCESSORS_ONLN)) - 1);
+        snprintf(buf, n, "0-%d\n", tl_profile_ncpu() - 1);
         return buf;
     }
     if (!strcmp(path, "/proc/self/maps") || (!strncmp(path, "/proc/", 6) && strstr(path, "/maps") && !strcmp(strstr(path, "/maps"), "/maps"))) {
@@ -179,8 +183,31 @@ static const char *synth_content(const char *path, char *buf, size_t n)
         return buf;
     }
     if (is_proc_leaf(path, "status")) {
-        snprintf(buf, n, "Name:\t%.15s\nUmask:\t0077\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\nUid:\t10001\t10001\t10001\t10001\nGid:\t10001\t10001\t10001\t10001\nFDSize:\t256\nGroups:\t10001 3003 9997\nVmPeak:\t  800000 kB\nVmSize:\t  800000 kB\nVmRSS:\t  300000 kB\nVmData:\t  200000 kB\nVmStk:\t    8192 kB\nThreads:\t8\nSigQ:\t0/10000\nSigPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t0\n", g_proc_name, getpid(), getpid());
+        snprintf(buf, n, "Name:\t%.15s\nUmask:\t0077\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t1\nTracerPid:\t0\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nFDSize:\t256\nGroups:\t%d 3003 9997\nVmPeak:\t  800000 kB\nVmSize:\t  800000 kB\nVmRSS:\t  300000 kB\nVmData:\t  200000 kB\nVmStk:\t    8192 kB\nThreads:\t%d\nSigQ:\t0/10000\nSigPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t0\n", g_proc_name, getpid(), getpid(), TL_APP_UID, TL_APP_UID, TL_APP_UID, TL_APP_UID, TL_APP_UID, TL_APP_UID, TL_APP_UID, TL_APP_UID, TL_APP_UID, tl_thread_count());
         return buf;
+    }
+    /* /proc/self/task/<tid>/stat and comm: the thread registry's entries */
+    {
+        const char *task = NULL;
+        if (!strncmp(path, "/proc/self/task/", 16)) task = path + 16;
+        else if (!strncmp(path, "/proc/", 6) && isdigit((unsigned char)path[6])) {
+            const char *p = path + 6;
+            while (isdigit((unsigned char)*p)) p++;
+            if (!strncmp(p, "/task/", 6)) task = p + 6;
+        }
+        if (task && isdigit((unsigned char)*task)) {
+            long tid = strtol(task, (char **)&task, 10);
+            int tids[520];
+            int nt = tl_thread_tids(tids, 520);
+            bool known = false;
+            for (int i = 0; i < nt; i++) if (tids[i] == tid) known = true;
+            if (known && !strcmp(task, "/stat")) {
+                int pid = getpid();
+                snprintf(buf, n, "%ld (%.15s) R %d %d %d 0 -1 4194304 100 0 0 0 1 0 0 0 20 0 1 0 100 800000000 100000 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", tid, g_proc_name, pid, pid, pid);
+                return buf;
+            }
+            if (known && !strcmp(task, "/comm")) { snprintf(buf, n, "%.15s\n", g_proc_name); return buf; }
+        }
     }
     return NULL;
 }
@@ -222,6 +249,12 @@ void tl_set_extra_fonts_dir(const char *dir) { snprintf(g_extrafonts, sizeof(g_e
 const char *tl_path_resolve(const char *path, char *buf, size_t n)
 {
     if (!path) return path;
+    /* ART's library: the core's synthesized libart.so (see husk-tl-art.c) */
+    if (!strcmp(path, "/apex/com.android.art/lib64/libart.so") || !strcmp(path, "/apex/com.android.art/lib/libart.so") ||
+        !strcmp(path, "/system/lib64/libart.so") || !strcmp(path, "/system/lib/libart.so")) {
+        const char *h = tl_art_libart_host_path();
+        if (h) return h;
+    }
     if (g_sysfonts[0]) {
         const char *font_suffix = NULL;
         if (!strncmp(path, "/system/fonts", 13) && (path[13] == 0 || path[13] == '/'))
@@ -839,12 +872,30 @@ static void ftrace(const char *what, const char *path, int r, int e)
 }
 static int b_access(const char *p, int m) { char b[1024]; jar_entry jar; if (jar_lookup(p, &jar)) { if (!jar.found) { tl_set_guest_errno(2); return -1; } if (m & 2) { tl_set_guest_errno(13); return -1; } return 0; } if (vfile_find(p)) { if (m & 2) { tl_set_guest_errno(13); return -1; } return 0; }
     /* the made-up /proc files exist, as b_stat says (Mono's runtime exits with "Mono requires /proc to be mounted" without /proc/self/maps) */
-    if (p && (!strncmp(p, "/proc/", 6) || !strncmp(p, "/sys/", 5))) { static __thread char c[65536]; if (strstr(p, "/auxv") || synth_content(p, c, sizeof(c))) { if (m & 2) { tl_set_guest_errno(13); return -1; } return 0; } } TL_ERRNO_BEGIN(); int r = access(tl_path_resolve(p, b, sizeof(b)), m); int e = errno; TL_ERRNO_END(); ftrace("access", p, r, e); return r; }
+    if (p && (!strncmp(p, "/proc/", 6) || !strncmp(p, "/sys/", 5))) { static __thread char c[65536]; int pfd = -1; if (proc_dir_kind(p, &pfd) || strstr(p, "/auxv") || synth_content(p, c, sizeof(c))) { if (m & 2) { tl_set_guest_errno(13); return -1; } return 0; } } TL_ERRNO_BEGIN(); int r = access(tl_path_resolve(p, b, sizeof(b)), m); int e = errno; TL_ERRNO_END(); ftrace("access", p, r, e); return r; }
+
+/* access() in guest terms, for android.system.Os.access: the made-up /proc
+ * files exist and are readable, everything else goes through path
+ * translation to the host. Mode bits are Linux's, which Darwin shares
+ * (F_OK 0, X_OK 1, W_OK 2, R_OK 4). */
+int tl_guest_access(const char *p, int m)
+{
+    if (!p) return -1;
+    if (!strncmp(p, "/proc/", 6) || !strncmp(p, "/sys/", 5)) {
+        static __thread char c[65536];
+        int pfd = -1;
+        if (proc_dir_kind(p, &pfd) || strstr(p, "/auxv") || synth_content(p, c, sizeof(c)))
+            return (m & 2) ? -1 : 0;
+    }
+    char b[1024];
+    return access(tl_path_resolve(p, b, sizeof(b)), m);
+}
 static int b_chmod(const char *p, unsigned m) { char b[1024]; TL_ERRNO_BEGIN(); int r = chmod(tl_path_resolve(p, b, sizeof(b)), (mode_t)m); TL_ERRNO_END(); return r; }
 static int b_fchmod(int fd, unsigned m) { TL_ERRNO_BEGIN(); int r = fchmod(fd, (mode_t)m); TL_ERRNO_END(); return r; }
 static int b_link(const char *a, const char *b2) { char x[1024], y[1024]; TL_ERRNO_BEGIN(); int r = link(tl_path_resolve(a, x, sizeof(x)), tl_path_resolve(b2, y, sizeof(y))); TL_ERRNO_END(); return r; }
 static int b_symlink(const char *a, const char *b2) { char y[1024]; TL_ERRNO_BEGIN(); int r = symlink(a, tl_path_resolve(b2, y, sizeof(y))); TL_ERRNO_END(); return r; }
 static bool is_proc_exe(const char *p) { return p && (!strcmp(p, "/proc/self/exe") || (!strncmp(p, "/proc/", 6) && strstr(p, "/exe") && strlen(strstr(p, "/exe")) == 4)); }
+static bool proc_dir_kind(const char *p, int *fd_out);
 static long b_readlink(const char *p, char *buf, size_t n)
 {
     /* An Android app's executable is the zygote's app_process. The host has no /proc, and code that sizes a string with the result (DXVK's
@@ -854,6 +905,35 @@ static long b_readlink(const char *p, char *buf, size_t n)
         size_t l = strlen(exe) < n ? strlen(exe) : n;
         memcpy(buf, exe, l);
         return (long)l;
+    }
+    /* /proc/self/fd/<n>: where the descriptor points, in guest terms */
+    {
+        int fd = -1;
+        if (proc_dir_kind(p, &fd) && fd >= 0) {
+            char target[1024];
+            if (fcntl(fd, F_GETPATH, target) == 0) {
+                const char *dd = tl_data_dir();
+                size_t dl = strlen(dd);
+                char guest[1200];
+                if (g_proc_name[0] && !strncmp(target, dd, dl) && (target[dl] == '/' || !target[dl]))
+                    snprintf(guest, sizeof(guest), "/data/data/%s%s", g_proc_name, target + dl);
+                else
+                    snprintf(guest, sizeof(guest), "%s", target);
+                size_t l = strlen(guest) < n ? strlen(guest) : n;
+                memcpy(buf, guest, l);
+                return (long)l;
+            }
+            struct stat st;
+            if (fstat(fd, &st) == 0) {
+                char synth[64];
+                snprintf(synth, sizeof(synth), S_ISSOCK(st.st_mode) ? "socket:[%d]" : "pipe:[%d]", 100000 + fd);
+                size_t l = strlen(synth) < n ? strlen(synth) : n;
+                memcpy(buf, synth, l);
+                return (long)l;
+            }
+            tl_set_guest_errno(2);
+            return -1;
+        }
     }
     char b[1024]; TL_ERRNO_BEGIN(); long r = readlink(tl_path_resolve(p, b, sizeof(b)), buf, n); TL_ERRNO_END(); return r;
 }
@@ -893,7 +973,8 @@ static void fill_stat(guest_stat *g, const struct stat *s)
 {
     memset(g, 0, sizeof(*g));
     g->st_dev = (uint64_t)s->st_dev; g->st_ino = s->st_ino; g->st_mode = s->st_mode; g->st_nlink = s->st_nlink;
-    g->st_uid = s->st_uid; g->st_gid = s->st_gid; g->st_rdev = (uint64_t)s->st_rdev; g->st_size = s->st_size;
+    g->st_uid = TL_APP_UID; g->st_gid = TL_APP_UID;   /* the app's files are the app's, as getuid and /proc/self/status agree */
+    g->st_rdev = (uint64_t)s->st_rdev; g->st_size = s->st_size;
     g->st_blksize = s->st_blksize; g->st_blocks = s->st_blocks;
     g->atime = s->st_atimespec.tv_sec; g->atime_ns = s->st_atimespec.tv_nsec;
     g->mtime = s->st_mtimespec.tv_sec; g->mtime_ns = s->st_mtimespec.tv_nsec;
@@ -901,10 +982,22 @@ static void fill_stat(guest_stat *g, const struct stat *s)
 }
 static int b_fstat(int fd, guest_stat *g);
 #define fstat_guest_fd b_fstat
+/* The system's files are root's; the app's are the app's (fill_stat's
+ * default). A stat that disagreed with /proc/self/status's Uid would be
+ * exactly the cross-surface contradiction environment checks look for. */
+static bool path_is_system(const char *p)
+{
+    if (!p) return false;
+    if (!strncmp(p, "/proc/self", 10)) return false;
+    return !strncmp(p, "/system/", 8) || !strcmp(p, "/system") || !strncmp(p, "/apex/", 6) || !strncmp(p, "/vendor/", 8) ||
+           !strncmp(p, "/proc/", 6) || !strncmp(p, "/sys/", 5) || !strncmp(p, "/dev/", 5) || !strncmp(p, "/data/app/", 10);
+}
 static int b_stat(const char *p, guest_stat *g)
 {
     char b[1024], c[8192]; struct stat s;
-    if (synth_content(p, c, sizeof(c))) { memset(g, 0, sizeof(*g)); g->st_mode = S_IFREG | 0444; g->st_nlink = 1; return 0; }
+    { int pfd = -1;
+      if (proc_dir_kind(p, &pfd)) { memset(g, 0, sizeof(*g)); g->st_mode = (pfd >= 0 ? S_IFLNK | 0777 : S_IFDIR | 0555); g->st_nlink = 1; g->st_uid = TL_APP_UID; g->st_gid = TL_APP_UID; return 0; } }
+    if (synth_content(p, c, sizeof(c))) { memset(g, 0, sizeof(*g)); g->st_mode = S_IFREG | 0444; g->st_nlink = 1; g->st_uid = path_is_system(p) ? 0 : TL_APP_UID; g->st_gid = g->st_uid; return 0; }
     jar_entry jar;
     if (jar_lookup(p, &jar)) {
         ftrace("stat", p, jar.found ? 0 : -1, jar.found ? 0 : ENOENT);
@@ -924,7 +1017,7 @@ static int b_stat(const char *p, guest_stat *g)
     TL_ERRNO_BEGIN(); int r = stat(tl_path_resolve(p, b, sizeof(b)), &s); int e = errno; TL_ERRNO_END();
     ftrace("stat", p, r, e);
     if (r != 0 && e == ENOENT) tl_note_missing_file(p);
-    if (r == 0) fill_stat(g, &s);
+    if (r == 0) { fill_stat(g, &s); if (path_is_system(p)) { g->st_uid = 0; g->st_gid = 0; } }
     return r;
 }
 static int b_lstat(const char *p, guest_stat *g)
@@ -937,6 +1030,8 @@ static int b_lstat(const char *p, guest_stat *g)
         g->st_mode = S_IFLNK | 0777; g->st_nlink = 1; g->st_size = 25;
         return 0;
     }
+    { int pfd = -1;
+      if (proc_dir_kind(p, &pfd)) { memset(g, 0, sizeof(*g)); g->st_mode = (pfd >= 0 ? S_IFLNK | 0777 : S_IFDIR | 0555); g->st_nlink = 1; g->st_uid = TL_APP_UID; g->st_gid = TL_APP_UID; return 0; } }
     TL_ERRNO_BEGIN(); int r = lstat(tl_path_resolve(p, b, sizeof(b)), &s); TL_ERRNO_END();
     if (r == 0) fill_stat(g, &s);
     return r;
@@ -1097,9 +1192,55 @@ static guest_dir *jar_opendir(const char *p)
     return g;
 }
 
+/* /proc/self/fd and /proc/self/task, made up from the host's own descriptors
+ * and the thread registry: environment checks walk both (libmtprotect reads
+ * /proc/self/fd/%d), and an ENOENT here reads as "not a real process". */
+static bool proc_dir_kind(const char *p, int *fd_out)
+{
+    if (!p) return false;
+    const char *rest = NULL;
+    if (!strncmp(p, "/proc/self/", 11)) rest = p + 11;
+    else if (!strncmp(p, "/proc/", 6) && isdigit((unsigned char)p[6])) {
+        const char *q = p + 6;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q == '/') rest = q + 1;
+    }
+    if (!rest) return false;
+    if (fd_out) *fd_out = -1;
+    if (!strcmp(rest, "fd") || !strcmp(rest, "task")) return true;
+    if (fd_out && !strncmp(rest, "fd/", 3) && isdigit((unsigned char)rest[3])) { *fd_out = atoi(rest + 3); return true; }
+    return false;
+}
+static guest_dir *proc_opendir(const char *p)
+{
+    int one = -1;
+    if (!proc_dir_kind(p, &one) || one >= 0) return NULL;
+    bool task = strstr(p, "/task") != NULL;
+    guest_dir *g = calloc(1, sizeof(*g));
+    size_t cap = 0;
+    if (task) {
+        int tids[520];
+        int nt = tl_thread_tids(tids, 520);
+        for (int i = 0; i < nt; i++) {
+            if (g->n == cap) { cap = cap ? cap * 2 : 32; g->names = realloc(g->names, cap * sizeof(char *)); g->types = realloc(g->types, cap); }
+            char nm[16]; snprintf(nm, sizeof(nm), "%d", tids[i]);
+            g->names[g->n] = strdup(nm); g->types[g->n] = DT_DIR; g->n++;
+        }
+    } else {
+        for (int fd = 0; fd < 1024; fd++) {
+            if (fcntl(fd, F_GETFD) < 0) continue;
+            if (g->n == cap) { cap = cap ? cap * 2 : 32; g->names = realloc(g->names, cap * sizeof(char *)); g->types = realloc(g->types, cap); }
+            char nm[16]; snprintf(nm, sizeof(nm), "%d", fd);
+            g->names[g->n] = strdup(nm); g->types[g->n] = DT_LNK; g->n++;
+        }
+    }
+    return g;
+}
+
 static void *b_opendir(const char *p)
 {
     if (p && strstr(p, "jar:file:")) { guest_dir *jd = jar_opendir(p); ftrace("opendir", p, jd ? 0 : -1, jd ? 0 : ENOENT); if (!jd) tl_set_guest_errno(2); return jd; }
+    if (p && (!strncmp(p, "/proc/", 6))) { guest_dir *pd = proc_opendir(p); if (pd) { ftrace("opendir", p, 0, 0); return pd; } }
     char b[1024];
     TL_ERRNO_BEGIN(); DIR *d = opendir(tl_path_resolve(p, b, sizeof(b))); int e = errno; TL_ERRNO_END();
     ftrace("opendir", p, d ? 0 : -1, e);

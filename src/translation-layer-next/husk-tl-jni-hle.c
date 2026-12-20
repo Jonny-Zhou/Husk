@@ -1517,9 +1517,14 @@ void tl_jni_hle_install(void)
     H.config = make("android/content/res/Configuration");
     set_int(H.config, "orientation", H.width > H.height ? 2 : 1);     /* ORIENTATION_LANDSCAPE / PORTRAIT */
     set_float(H.config, "fontScale", 1.0f);
-    set_int(H.config, "screenLayout", 0x22); set_int(H.config, "keyboard", 1); set_int(H.config, "navigation", 1);
-    set_int(H.config, "touchscreen", 3); set_int(H.config, "screenWidthDp", (int)(H.width / H.density));
-    set_int(H.config, "screenHeightDp", (int)(H.height / H.density)); set_int(H.config, "densityDpi", (int)(H.density * 160));
+    { int wdp = (int)(H.width / H.density), hdp = (int)(H.height / H.density);
+      int sw = wdp < hdp ? wdp : hdp;
+      int size = sw >= 720 ? 4 : sw >= 600 ? 3 : sw >= 320 ? 2 : 1;
+      int lng = (H.width > H.height ? H.width : H.height) * 3 > (H.width < H.height ? H.width : H.height) * 5 ? 0x20 : 0x10;
+      set_int(H.config, "screenLayout", size | lng); set_int(H.config, "keyboard", 1); set_int(H.config, "navigation", 1);
+      set_int(H.config, "touchscreen", 3); set_int(H.config, "screenWidthDp", wdp);
+      set_int(H.config, "screenHeightDp", hdp); set_int(H.config, "smallestScreenWidthDp", sw);
+      set_int(H.config, "densityDpi", (int)(H.density * 160)); }
     H.metrics = make("android/util/DisplayMetrics");
     fill_metrics(H.metrics);
     H.appinfo = make("android/content/pm/ApplicationInfo");
