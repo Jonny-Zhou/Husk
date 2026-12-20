@@ -785,10 +785,10 @@ static void fill_lib_standin(const char *real)
     /* protectors stat and hash their own .so at startup: a 0-byte stand-in reads as a
        tampered library and the app aborts itself. Fill the canonical lib/<name> and,
        when the guest spelled it lib/arm64/<name>, that path too. */
-    char canon[1400]; snprintf(canon, sizeof(canon), "%s/lib/%s", data, nm + 1);
+    char dest[1400]; snprintf(dest, sizeof(dest), "%s/lib/%s", data, nm + 1);
     struct stat lst;
-    if (stat(canon, &lst) != 0 || lst.st_size == 0) tl_ld_extract_lib(nm + 1, canon);
-    if (strcmp(real, canon) && (stat(real, &lst) != 0 || lst.st_size == 0)) tl_ld_extract_lib(nm + 1, real);
+    if (stat(dest, &lst) != 0 || lst.st_size == 0) tl_ld_extract_lib(nm + 1, dest);
+    if (strcmp(real, dest) && (stat(real, &lst) != 0 || lst.st_size == 0)) tl_ld_extract_lib(nm + 1, real);
 }
 /* The same for a name relative to a directory descriptor. */
 static void fill_lib_standin_at(int dirfd, const char *name)
@@ -1184,7 +1184,7 @@ static int b_stat(const char *p, guest_stat *g)
     ftrace("stat", p, r, e);
     if (r != 0 && e == ENOENT) tl_note_missing_file(p);
     if (r == 0) { fill_stat(g, &s); if (path_is_system(p)) { g->st_uid = 0; g->st_gid = 0; } }
-    return r;
+    return r; }
 }
 static int b_lstat(const char *p, guest_stat *g)
 {
