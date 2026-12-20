@@ -52,10 +52,17 @@ public class PackageManager {
         "com.android.contacts", "com.android.calendar", "com.android.documentsui",
     };
     private static java.io.File appsRoot() {
+        /* The running APK's own path names the Apps folder directly
+         * (Apps/<pkg>/base.apk); that is the reliable anchor (1.0.29).
+         * The dataDir walk stays as the fallback for layouts where the
+         * APK is staged elsewhere. */
+        String apk = husk.Native.apkPath();
+        if (apk != null) {
+            java.io.File pkgDir = new java.io.File(apk).getParentFile();
+            java.io.File root = pkgDir != null ? pkgDir.getParentFile() : null;
+            if (root != null && "Apps".equals(root.getName())) return root;
+        }
         java.io.File d = new java.io.File(husk.Native.dataDir());
-        /* dataDir is Apps/<pkg>/data/<engine>; the Apps folder is three up.
-         * Walk up until a folder named Apps with a base.apk child appears,
-         * so a layout shift degrades to "only this app" instead of garbage. */
         for (int i = 0; i < 5 && d != null; i++, d = d.getParentFile()) {
             if ("Apps".equals(d.getName())) return d;
         }
@@ -297,7 +304,15 @@ public class PackageManager {
         if (husk.GooglePackages.is(pkg)) return husk.GooglePackages.packageInfo(pkg);
         if (stubSystem(pkg)) return shallowInfo(pkg, true);
         if (!mine(pkg)) {
-            if (installedApks().contains(pkg)) return shallowInfo(pkg, false);
+            if (installedApks().contains(pkg)) {
+                /* Another installed APK answers from its own manifest,
+                 * flags honored (1.0.29): GET_ACTIVITIES and friends
+                 * must not come back empty for other packages -- a
+                 * launcher counting launchable apps reads exactly that. */
+                java.io.File apk = installedApkFile(pkg);
+                PackageInfo full = apk != null ? archivePackageInfo(apk.getPath(), flags) : null;
+                return full != null ? full : shallowInfo(pkg, false);
+            }
             throw new NameNotFoundException(pkg);
         }
         husk.Manifest.read();
@@ -544,19 +559,39 @@ public class PackageManager {
             r.filter = matched != null ? filterOf(matched) : null;
             l.add(r);
         }
-        /* an explicit or package-scoped intent naming another installed APK: its archive says whether it takes it */
+        /* Other installed APKs (1.0.29): an explicit component, a
+         * package-scoped intent, and a fully implicit intent all resolve
+         * against their archives' filters, as on Android -- a TV
+         * launcher's "my apps" is exactly an implicit MAIN+LAUNCHER (or
+         * LEANBACK_LAUNCHER) query, and it must see every installed
+         * app, not just the running one. Only Android apps are exposed;
+         * iOS guests never enter this list. */
         String targetPkg = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
-        if (targetPkg != null && !mine(targetPkg)) {
-            java.io.File apk = installedApkFile(targetPkg);
-            ArchiveInfo ai = apk != null ? archiveInfo(apk.getPath()) : null;
-            if (ai != null && ai.archive != null) {
+        if (targetPkg == null || !mine(targetPkg)) {
+            for (String pkg : installedApks()) {
+                if (mine(pkg)) continue;
+                if (targetPkg != null && !targetPkg.equals(pkg)) continue;
+                java.io.File apk = installedApkFile(pkg);
+                ArchiveInfo ai = apk != null ? archiveInfo(apk.getPath()) : null;
+                if (ai == null || ai.archive == null) continue;
                 if (i.getComponent() != null) {
                     for (husk.Manifest.Component c : ai.archive.activities) if (c.name.equals(i.getComponent().getClassName())) {
-                        ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(targetPkg, c); l.add(r); break;
+                        ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(pkg, c); r.activityInfo.applicationInfo = shallowInfo(pkg, false).applicationInfo; l.add(r); break;
                     }
-                } else if (Intent.ACTION_MAIN.equals(i.getAction()) && i.hasCategory(Intent.CATEGORY_LAUNCHER)) {
-                    husk.Manifest.Component c = ai.archive.launcher();
-                    if (c != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(targetPkg, c); l.add(r); }
+                    continue;
+                }
+                for (husk.Manifest.Component c : ai.archive.activities) {
+                    if (!c.exported) continue;
+                    husk.Manifest.Filter matched = null;
+                    for (husk.Manifest.Filter f : c.filters) if (husk.Manifest.matches(f, i)) { matched = f; break; }
+                    if (matched == null) continue;
+                    if (!componentEnabled(pkg, c) && (flags & MATCH_DISABLED_COMPONENTS) == 0) continue;
+                    if ((flags & MATCH_DEFAULT_ONLY) != 0 && !matched.categories.contains(Intent.CATEGORY_DEFAULT)) continue;
+                    ResolveInfo r = new ResolveInfo();
+                    r.activityInfo = activity(pkg, c);
+                    r.activityInfo.applicationInfo = shallowInfo(pkg, false).applicationInfo;
+                    r.filter = filterOf(matched);
+                    l.add(r);
                 }
             }
         }
@@ -583,6 +618,28 @@ public class PackageManager {
     public List<ResolveInfo> queryIntentServices(Intent i, int flags) {
         ArrayList<ResolveInfo> l = new ArrayList<>();
         for (husk.Manifest.Component c : husk.Manifest.match(husk.Manifest.services, i)) { ResolveInfo r = new ResolveInfo(); r.serviceInfo = service(c); l.add(r); }
+        /* other installed APKs' exported services answer too (1.0.29) */
+        String targetPkg = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
+        if (targetPkg == null || !mine(targetPkg)) {
+            for (String pkg : installedApks()) {
+                if (mine(pkg)) continue;
+                if (targetPkg != null && !targetPkg.equals(pkg)) continue;
+                java.io.File apk = installedApkFile(pkg);
+                ArchiveInfo ai = apk != null ? archiveInfo(apk.getPath()) : null;
+                if (ai == null || ai.archive == null) continue;
+                for (husk.Manifest.Component c : ai.archive.services) {
+                    if (!c.exported) continue;
+                    if (i.getComponent() != null) {
+                        if (!c.name.equals(i.getComponent().getClassName())) continue;
+                    } else {
+                        boolean hit = false;
+                        for (husk.Manifest.Filter f : c.filters) if (husk.Manifest.matches(f, i)) { hit = true; break; }
+                        if (!hit) continue;
+                    }
+                    ResolveInfo r = new ResolveInfo(); r.serviceInfo = service(pkg, c); r.serviceInfo.applicationInfo = shallowInfo(pkg, false).applicationInfo; l.add(r);
+                }
+            }
+        }
         if (l.isEmpty() && googleService(i)) {
             ResolveInfo r = new ResolveInfo(); ServiceInfo s = new ServiceInfo();
             s.packageName = "com.google.android.gms"; s.name = "com.google.android.gms.chimera.GmsIntentOperationService"; s.exported = true; s.enabled = true;
@@ -599,6 +656,28 @@ public class PackageManager {
     public List<ResolveInfo> queryBroadcastReceivers(Intent i, int flags) {
         ArrayList<ResolveInfo> l = new ArrayList<>();
         for (husk.Manifest.Component c : husk.Manifest.match(husk.Manifest.receivers, i)) { ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(c); l.add(r); }
+        /* other installed APKs' exported receivers answer too (1.0.29) */
+        String targetPkg = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
+        if (targetPkg == null || !mine(targetPkg)) {
+            for (String pkg : installedApks()) {
+                if (mine(pkg)) continue;
+                if (targetPkg != null && !targetPkg.equals(pkg)) continue;
+                java.io.File apk = installedApkFile(pkg);
+                ArchiveInfo ai = apk != null ? archiveInfo(apk.getPath()) : null;
+                if (ai == null || ai.archive == null) continue;
+                for (husk.Manifest.Component c : ai.archive.receivers) {
+                    if (!c.exported) continue;
+                    if (i.getComponent() != null) {
+                        if (!c.name.equals(i.getComponent().getClassName())) continue;
+                    } else {
+                        boolean hit = false;
+                        for (husk.Manifest.Filter f : c.filters) if (husk.Manifest.matches(f, i)) { hit = true; break; }
+                        if (!hit) continue;
+                    }
+                    ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(pkg, c); r.activityInfo.applicationInfo = shallowInfo(pkg, false).applicationInfo; l.add(r);
+                }
+            }
+        }
         return l;
     }
     public List<ResolveInfo> queryIntentContentProviders(Intent i, int flags) { return new ArrayList<>(); }
@@ -615,12 +694,23 @@ public class PackageManager {
         husk.Manifest.Component c = husk.Manifest.launcher();
         return c == null ? null : new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setClassName(pkg, c.name);
     }
-    public Intent getLeanbackLaunchIntentForPackage(String pkg) { return null; }
+    public Intent getLeanbackLaunchIntentForPackage(String pkg) {
+        /* The TV launch intent (1.0.29): a leanback launcher activity
+         * when the package declares one, else null as on Android. */
+        if (mine(pkg)) {
+            husk.Manifest.Component c = husk.Manifest.leanbackLauncher();
+            return c == null ? null : new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.LEANBACK_LAUNCHER").setClassName(pkg, c.name);
+        }
+        java.io.File apk = installedApkFile(pkg);
+        if (apk == null) return null;
+        ArchiveInfo ai = archiveInfo(apk.getPath());
+        husk.Manifest.Component c = ai != null && ai.archive != null ? ai.archive.leanbackLauncher() : null;
+        return c == null ? null : new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.LEANBACK_LAUNCHER").setClassName(pkg, c.name);
+    }
     public List<PackageInfo> getInstalledPackages(int flags) {
         ArrayList<PackageInfo> l = new ArrayList<>();
         for (String pkg : installedApks()) {
-            if (mine(pkg)) { try { l.add(getPackageInfo(pkg, flags)); } catch (NameNotFoundException e) {} }
-            else l.add(shallowInfo(pkg, false));
+            try { l.add(getPackageInfo(pkg, flags)); } catch (NameNotFoundException e) {}
         }
         try { l.add(getPackageInfo("android", flags)); } catch (NameNotFoundException e) {}
         for (String g : new String[] { husk.GooglePackages.GMS, husk.GooglePackages.VENDING, husk.GooglePackages.GSF, husk.GooglePackages.WEBVIEW })

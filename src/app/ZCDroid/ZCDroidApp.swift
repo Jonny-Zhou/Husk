@@ -254,13 +254,16 @@ struct ZCDroidLaunch: Decodable {
     var hostVersion: String?
     /// Optional (core 1.0.28+): the oldest core version this launch needs.
     var minCoreVersion: String?
+    /// Optional (core 1.0.29+): the host's font-size setting, applied as
+    /// Configuration.fontScale. Absent means 1.0.
+    var fontScale: Double?
     /// Fields present in the file but with an unexpected JSON type; they
     /// were ignored. Filled by the decoder, never a JSON key itself.
     var mismatchedFields: [String] = []
 
     private enum CodingKeys: String, CodingKey {
         case package, apkFiles, dataDir, displayName, iconPath, edgeBack
-        case locale, appearance, contractVersion, hostVersion, minCoreVersion
+        case locale, appearance, contractVersion, hostVersion, minCoreVersion, fontScale
     }
 
     init(from decoder: Decoder) throws {
@@ -286,6 +289,7 @@ struct ZCDroidLaunch: Decodable {
         contractVersion = field(Int.self, .contractVersion)
         hostVersion = field(String.self, .hostVersion)
         minCoreVersion = field(String.self, .minCoreVersion)
+        fontScale = field(Double.self, .fontScale)
         mismatchedFields = mismatches
     }
 }
@@ -494,6 +498,17 @@ final class ZCDroidModel: ObservableObject {
         }
     }
 
+    /// The package a running app asked to switch to (1.0.29), from the
+    /// launch-request.json the core writes beside launch.json. The host
+    /// consumes the file when it spawns the next core process.
+    static func pendingSwitchPackage() -> String? {
+        let url = documents.appendingPathComponent("ZCModules/ZCDroid/launch-request.json")
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pkg = obj["package"] as? String, !pkg.isEmpty else { return nil }
+        return pkg
+    }
+
     /// A launch-JSON path: absolute paths stand, relative ones hang off Documents.
     static func resolve(_ path: String) -> String {
         path.hasPrefix("/") ? path : documents.appendingPathComponent(path).path
@@ -621,7 +636,7 @@ final class ZCDroidModel: ObservableObject {
             HuskLog.bootStage("scan-done")
             scanning = false
             let report = try? JSONDecoder().decode(TLReport.self, from: Data(cached.utf8))
-            start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: false, locale: launch.locale, appearance: launch.appearance)
+            start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: false, locale: launch.locale, appearance: launch.appearance, fontScale: launch.fontScale)
             return
         }
         Task.detached(priority: .userInitiated) {
@@ -640,7 +655,7 @@ final class ZCDroidModel: ObservableObject {
                         return
                     }
                 }
-                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: false, locale: launch.locale, appearance: launch.appearance)
+                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: false, locale: launch.locale, appearance: launch.appearance, fontScale: launch.fontScale)
             }
         }
     }
@@ -682,7 +697,7 @@ final class ZCDroidModel: ObservableObject {
         return .missing
     }
 
-    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?, edgeBack: Bool, locale: String?, appearance: String?) {
+    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?, edgeBack: Bool, locale: String?, appearance: String?, fontScale: Double?) {
         guard let report else {
             fail("应用识别失败：扫描结果无法解析。详情见日志。")
             return
@@ -725,6 +740,13 @@ final class ZCDroidModel: ObservableObject {
         if engine == .java {
             husk_java_set_runtime((Bundle.main.resourcePath ?? "") + "/java-runtime", Float(UIScreen.main.scale))
             husk_java_prepare(dataDir)
+        }
+        // The host's font-size setting (1.0.29) reaches the app as
+        // Configuration.fontScale; set before the engine starts so the
+        // first Configuration the app reads already carries it.
+        if let fontScale {
+            husk_java_set_font_scale(Float(fontScale))
+            HuskLog.log("zcdroid", "fontScale=\(fontScale) from launch config")
         }
         // JIT gate (Husk's rule, restored): ZCJIT's attach lands a few seconds
         // after spawn, and starting the engine before the region is claimed
@@ -929,7 +951,22 @@ struct ZCDroidRunView: View {
                 failureOverlay(title: "应用启动失败",
                                text: "引擎未能启动。常见原因：JIT 未就绪（ZC 设置里安卓核心的 JIT 未开）、应用用了核心还不支持的功能。详情见下方日志。")
             } else if unity.state == Int32(HUSK_UNITY_ENDED) {
-                failureOverlay(title: "应用已退出", text: "应用结束了运行。关闭窗口后可重新打开。")
+                if let target = ZCDroidModel.pendingSwitchPackage() {
+                    // The app asked to launch another installed APK
+                    // (1.0.29): exit cleanly so the host spawns a fresh
+                    // core process for the target package.
+                    VStack(spacing: 16) {
+                        ProgressView().tint(.white)
+                        Text("正在切换应用…").font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                    }
+                    .padding(24)
+                    .onAppear {
+                        HuskLog.log("zcdroid", "app switch to \(target); exiting for a fresh core process")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { HuskLog.markCleanExit("app-switch"); Darwin._exit(0) }
+                    }
+                } else {
+                    failureOverlay(title: "应用已退出", text: "应用结束了运行。关闭窗口后可重新打开。")
+                }
             } else if unity.presentStalled {
                 VStack {
                     HStack(spacing: 8) {

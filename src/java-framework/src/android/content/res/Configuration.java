@@ -58,6 +58,10 @@ public final class Configuration implements Parcelable, Comparable<Configuration
         int uiType = husk.Native.uiModeType();
         c.uiMode = (uiType >= UI_MODE_TYPE_NORMAL && uiType <= UI_MODE_TYPE_VR_HEADSET ? uiType : UI_MODE_TYPE_NORMAL)
             | (husk.Native.nightMode() ? UI_MODE_NIGHT_YES : UI_MODE_NIGHT_NO);
+        /* The host's font-size setting (1.0.29): Configuration.fontScale
+         * and, through DisplayMetrics, every sp in the app. */
+        float fs = husk.Native.fontScale();
+        c.fontScale = fs > 0 ? fs : 1;
         c.colorMode = COLOR_MODE_WIDE_COLOR_GAMUT_YES | COLOR_MODE_HDR_NO;
         c.setLocales(LocaleList.getDefault());
         return c;

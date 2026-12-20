@@ -35,6 +35,12 @@ public final class Manifest {
             for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LAUNCHER")) return c;
             return activities.isEmpty() ? null : activities.get(0);
         }
+        /** The leanback (TV) launcher activity, or null (1.0.29). */
+        public Component leanbackLauncher() {
+            for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LEANBACK_LAUNCHER") && f.actions.contains("android.intent.action.MAIN")) return c;
+            for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LEANBACK_LAUNCHER")) return c;
+            return null;
+        }
     }
     public static String packageName, applicationClass, versionName, appComponentFactory;
     /** android:installLocation (-1 when the manifest does not say; some apps check theirs, #167). */
@@ -190,6 +196,13 @@ public final class Manifest {
         for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LAUNCHER") && f.actions.contains("android.intent.action.MAIN")) return c;
         for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LAUNCHER")) return c;
         return activities.isEmpty() ? null : activities.get(0);
+    }
+    /** This app's leanback (TV) launcher activity, or null (1.0.29). */
+    public static Component leanbackLauncher() {
+        read();
+        for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LEANBACK_LAUNCHER") && f.actions.contains("android.intent.action.MAIN")) return c;
+        for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LEANBACK_LAUNCHER")) return c;
+        return null;
     }
     /** The services (or receivers) of this app an intent names or whose filters take it. */
     public static java.util.List<Component> match(java.util.List<Component> list, android.content.Intent i) {

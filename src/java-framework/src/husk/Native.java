@@ -60,6 +60,10 @@ public final class Native {
     public static native String hostLocale();                // the locale Android reports, a BCP 47 tag ("zh-Hans-CN")
     public static native double[] hostLocation();            // {latitude, longitude, accuracy m, fix time epoch ms}, or null when the host has no authorized fix
     public static native int uiModeType();                   // Configuration UI_MODE_TYPE_*: 1 normal, 4 television
+    public static native int displayRotation();              // Surface.ROTATION_* (1.0.29): follows the presentation's turn
+    public static native void requestAppSwitch(String pkg, String component);   // another installed APK should take over (1.0.29)
+    public static native void stopGL(Object view);           // the GLSurfaceView's surface is gone (1.0.29)
+    public static native float fontScale();                  // Configuration.fontScale from the host config (1.0.29)
     public static native boolean is24Hour();                 // the phone's clock shows 24-hour time
     public static native void vibrate(long ms);
     public static native void openUrl(String url);

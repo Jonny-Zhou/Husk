@@ -32,7 +32,7 @@ public class GLSurfaceView extends android.view.SurfaceView implements android.v
     private volatile long resized;
     /** @hide Husk's GL thread: the size to give onSurfaceChanged, once (0: none new). */
     public final long huskTakeResize() { long r = resized; resized = 0; return r; }
-    public void surfaceDestroyed(android.view.SurfaceHolder h) { started = false; }
+    public void surfaceDestroyed(android.view.SurfaceHolder h) { started = false; husk.Native.stopGL(this); }
     public void surfaceRedrawNeeded(android.view.SurfaceHolder h) { requestRender(); }
     public void surfaceRedrawNeededAsync(android.view.SurfaceHolder h, Runnable done) { requestRender(); done.run(); }
     public void setRenderer(Renderer r) { renderer = r; if (isAttachedToWindow()) start(); }

@@ -173,7 +173,10 @@ static CTFontRef with_weight(CTFontRef f, int weight, bool italic)
 {
     CTFontRef out = NULL;
     CFArrayRef axes = CTFontCopyVariationAxes(f);
-    if (axes && CFArrayGetCount(axes) > 0 && weight != 400) {
+    /* The axis is set for 400 too (1.0.29): a variable font's default
+     * instance is not guaranteed to be its regular weight, and leaving
+     * 400 unset let the default (thin) instance through. */
+    if (axes && CFArrayGetCount(axes) > 0) {
         int tag = 0x77676874; /* 'wght' */
         CFNumberRef k = CFNumberCreate(NULL, kCFNumberIntType, &tag);
         double w = weight;
@@ -197,11 +200,63 @@ static CTFontRef with_weight(CTFontRef f, int weight, bool italic)
     return out;
 }
 
+/* The CJK fallback (1.0.29): Chinese glyphs render in iOS's PingFang SC
+ * at standard weight through an explicit CoreText cascade, instead of
+ * whatever the implicit fallback picked (which read thin). The core
+ * bundles no CJK font file -- Android's NotoSansCJK is a ~19 MB TTC
+ * (its SC face alone, Source Han Sans SC Regular, measures 16.5 MB)
+ * and the stage trim had already dropped it, leaving CJK to chance.
+ * PingFang SC is the same humanist design at the same standard weight,
+ * already on the device: zero bytes added. Bold requests cascade to
+ * PingFang SC Semibold, Android's bold CJK weight. */
+static CTFontDescriptorRef cjk_descriptor(bool bold)
+{
+    static CTFontDescriptorRef regular, semibold;
+    CTFontDescriptorRef *slot = bold ? &semibold : &regular;
+    if (!*slot) {
+        /* Adaptation chain (1.0.29): the named PingFang SC face first;
+         * if the name does not resolve on this system, the zh-Hans
+         * system font (PingFang SC on every iOS that ships it); if even
+         * that fails, no cascade and CoreText's implicit fallback
+         * stands. The bundled-subset route is the contingency if the
+         * device verdict says the system route does not adapt. */
+        CTFontRef f = CTFontCreateWithName(bold ? CFSTR("PingFangSC-Semibold") : CFSTR("PingFangSC-Regular"), 12, NULL);
+        if (!f) {
+            CFLocaleRef zh = CFLocaleCreate(NULL, CFSTR("zh-Hans"));
+            f = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 12, zh);
+            if (zh) CFRelease(zh);
+            if (f && bold) {
+                CTFontRef b = CTFontCreateCopyWithSymbolicTraits(f, 12, NULL, kCTFontBoldTrait, kCTFontBoldTrait);
+                if (b) { CFRelease(f); f = b; }
+            }
+        }
+        if (f) { *slot = CTFontCopyFontDescriptor(f); CFRelease(f); }
+    }
+    return *slot;
+}
+
+static CTFontRef with_cjk_cascade(CTFontRef f, int weight)
+{
+    CTFontDescriptorRef cjk = cjk_descriptor(weight >= 600);
+    if (!cjk) { CFRetain(f); return f; }
+    const void *list[] = { cjk };
+    CFArrayRef cascade = CFArrayCreate(NULL, list, 1, &kCFTypeArrayCallBacks);
+    const void *ak[] = { kCTFontCascadeListAttribute }; const void *av[] = { cascade };
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CTFontDescriptorRef d = CTFontDescriptorCreateWithAttributes(attrs);
+    CTFontRef out = CTFontCreateCopyWithAttributes(f, 12, NULL, d);
+    CFRelease(d); CFRelease(attrs); CFRelease(cascade);
+    if (!out) { CFRetain(f); return f; }
+    return out;
+}
+
 static gface *face_make(CTFontRef base, int style, int weight)
 {
     gface *g = calloc(1, sizeof(*g));
     if (!weight) weight = (style & 1) ? 700 : 400;
-    g->base = with_weight(base, weight, (style & 2) != 0);
+    CTFontRef weighted = with_weight(base, weight, (style & 2) != 0);
+    g->base = with_cjk_cascade(weighted, weight);
+    CFRelease(weighted);
     g->style = style; g->weight = weight;
     return g;
 }

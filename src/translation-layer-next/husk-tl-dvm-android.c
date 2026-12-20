@@ -43,6 +43,8 @@ static struct {
     atomic_bool ended, paused, render_requested, force_present, gl_surface_recreated, app_done, gl_done;
     atomic_bool first_content;   /* a frame with actual content has been presented (1.0.29): the host's loading overlay lifts on this, not on the initial clear */
     atomic_int runtime_state;    /* 0: the Dalvik runtime is still preparing, 1: ready, 2: failed (1.0.29 prepare gate) */
+    atomic_int display_rotation; /* Surface.ROTATION_* the app hears (1.0.29): set by the host as the presentation turns */
+    atomic_int font_scale_milli; /* Configuration.fontScale x1000 from the host config (1.0.29); 0 = unset (1.0) */
     char fatal_reason[256];   /* set when ended: why the app's main thread died, for the host's death marker */
     jobj *gl_view, *gl_renderer;
     int gl_version;
@@ -571,11 +573,33 @@ NAT(N_startGL)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
     (void)self; (void)ret;
-    if (A.gl_started) { atomic_store(&A.gl_surface_recreated, true); return true; }   /* surface back after a host background spell */
+    if (A.gl_started && A.gl_view == a[0].l) { atomic_store(&A.gl_surface_recreated, true); return true; }   /* same view, surface back after a host background spell */
+    /* A different view (1.0.29): the activity was recreated (rotation
+     * does this), and the old view/renderer belong to a destroyed
+     * activity. Keeping them meant the render thread kept calling a
+     * dead renderer -- after a few rotations the garbage collector
+     * reclaimed it under the native pointer and the app crashed. The
+     * new view takes over; the render thread sees the renderer change,
+     * rebuilds the app context, and gives the new renderer its
+     * onSurfaceCreated. */
+    if (A.gl_started) tl_log_line("javaapp: GL view replaced (activity recreated); the new renderer takes over");
     A.gl_version = a[2].i; A.gl_view = a[0].l;
     A.gl_started = true;
     /* the render thread picks it up; released after the version and view, so it never sees the renderer without them */
     __atomic_store_n(&A.gl_renderer, a[1].l, __ATOMIC_RELEASE);
+    return true;
+}
+NAT(N_stopGL)
+{
+    (void)self; (void)ret;
+    if (A.gl_view == a[0].l) {
+        /* The view's surface is gone: stop calling its renderer. The
+         * render thread destroys the app context when it sees none. */
+        __atomic_store_n(&A.gl_renderer, NULL, __ATOMIC_RELEASE);
+        A.gl_view = NULL;
+        A.gl_started = false;
+        tl_log_line("javaapp: GL view stopped (surface destroyed)");
+    }
     return true;
 }
 
@@ -725,6 +749,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "screenHeight", "()I", N_screenHeight },
     { "density", "()F", N_density },
     { "startGL", "(Ljava/lang/Object;Ljava/lang/Object;I)V", N_startGL },
+    { "stopGL", "(Ljava/lang/Object;)V", N_stopGL },
     { "requestRender", "()V", N_requestRender },
     { "setContentView", "(Ljava/lang/Object;)V", N_setContentView },
     { "pollInput", "()[I", N_pollInput },
@@ -754,6 +779,9 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "hostLocale", "()Ljava/lang/String;", N_hostLocale },
     { "hostLocation", "()[D", N_hostLocation },
     { "uiModeType", "()I", N_uiModeType },
+    { "displayRotation", "()I", N_displayRotation },
+    { "requestAppSwitch", "(Ljava/lang/String;Ljava/lang/String;)V", N_requestAppSwitch },
+    { "fontScale", "()F", N_fontScale },
     { "is24Hour", "()Z", N_is24Hour },
     { "fileStat", "(Ljava/lang/String;Z)[J", N_fileStat },
     { "fileReadlink", "(Ljava/lang/String;)Ljava/lang/String;", N_fileReadlink },
@@ -1191,9 +1219,48 @@ static void *gl_main(void *arg)
     jobj *gl10 = NULL;
     jvalue p1[1];
     int64_t next = now_ns();
+    jobj *app_renderer = NULL;   /* the renderer the app context was created for */
+    int surf_w = A.cfg.width, surf_h = A.cfg.height, surf_recreations = 0;
     while (!atomic_load(&A.ended)) {
         if (atomic_load(&A.paused)) { usleep(20000); next = now_ns(); continue; }
         bool drew = false;
+        /* Rotation stability (1.0.29): the window surface follows the
+         * size at a frame boundary, on this thread, with no swap in
+         * flight -- the drawable pool resets cleanly instead of the
+         * layer resizing under an in-flight present. The renderer
+         * hears onSurfaceCreated again through the recreated flag. */
+        if (A.cfg.width != surf_w || A.cfg.height != surf_h) {
+            surf_w = A.cfg.width; surf_h = A.cfg.height;
+            makeCurrent(dpy, NULL, NULL, NULL);
+            if (destroySurface) destroySurface(dpy, surf);
+            surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
+            surf_recreations++;
+            if (!surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: EGL surface recreation on resize failed; render thread ends"); break; }
+            if (app && !makeCurrent(dpy, surf, surf, app)) {
+                tl_log_line("javaapp: app GL context lost on resize; recreating it");
+                if (destroyContext) destroyContext(dpy, app);
+                app = NULL; app_renderer = NULL;
+            }
+            makeCurrent(dpy, surf, surf, ui);
+            atomic_store(&A.gl_surface_recreated, true);
+            atomic_store(&A.force_present, true);
+            tl_log_line("javaapp: EGL surface recreated for %dx%d (recreation #%d)", surf_w, surf_h, surf_recreations);
+        }
+        /* The renderer changed under the app context (activity recreated
+         * on rotation, or the view stopped): the old context belongs to
+         * a dead renderer. Destroy it; the creation branch below builds
+         * a fresh one and gives the new renderer its onSurfaceCreated.
+         * Calling the old renderer was the repeat-rotation crash. */
+        {
+            jobj *cur = __atomic_load_n(&A.gl_renderer, __ATOMIC_ACQUIRE);
+            if (app && cur != app_renderer) {
+                tl_log_line("javaapp: GL renderer %s; rebuilding the app context", cur ? "replaced" : "stopped");
+                makeCurrent(dpy, NULL, NULL, NULL);
+                if (destroyContext) destroyContext(dpy, app);
+                app = NULL; app_renderer = NULL;
+                makeCurrent(dpy, surf, surf, ui);
+            }
+        }
         /* the app's renderer, once its GLSurfaceView is on screen */
         if (__atomic_load_n(&A.gl_renderer, __ATOMIC_ACQUIRE) && !app) {
             /* GLSurfaceView's default is OpenGL ES 1 (fixed function, through ANGLE's ES1 front end); 2 and 3 as asked */
@@ -1208,6 +1275,7 @@ static void *gl_main(void *arg)
             }
             if (!app || !makeCurrent(dpy, surf, surf, app)) { tl_log_line("javaapp: no GL ES %d context for the app", es); A.gl_renderer = NULL; app = NULL; }
             else {
+                app_renderer = __atomic_load_n(&A.gl_renderer, __ATOMIC_ACQUIRE);
                 tl_log_line("javaapp: the app's GL ES %d context is ready", es);
                 gl10 = dvm_new_object(dvm_class_named("android/opengl/HuskGL10"));
                 dvm_slots(gl10);
@@ -1292,7 +1360,7 @@ static void *gl_main(void *arg)
                 if (app && !makeCurrent(dpy, surf, surf, app)) {
                     tl_log_line("javaapp: app GL context lost; recreating it");
                     if (destroyContext) destroyContext(dpy, app);
-                    app = NULL;
+                    app = NULL; app_renderer = NULL;
                     atomic_store(&A.gl_surface_recreated, true);
                 }
                 makeCurrent(dpy, surf, surf, ui);
@@ -1423,6 +1491,54 @@ static void log_pending_stack(void)
  * brings EGL up and loads resources; the app's main thread waits here
  * for the natives instead of the whole launch serialising on them. */
 void tl_javaapp_set_runtime_state(int state) { atomic_store(&A.runtime_state, state); }
+void tl_javaapp_set_rotation(int rotation) { atomic_store(&A.display_rotation, rotation & 3); }
+NAT(N_displayRotation) { (void)self; (void)a; *ret = I(atomic_load(&A.display_rotation)); return true; }
+void tl_javaapp_set_font_scale(float scale)
+{
+    if (!(scale > 0)) scale = 1.0f;
+    if (scale < 0.5f) scale = 0.5f;
+    if (scale > 2.0f) scale = 2.0f;
+    atomic_store(&A.font_scale_milli, (int)(scale * 1000.0f + 0.5f));
+}
+NAT(N_fontScale)
+{
+    (void)self; (void)a;
+    int m = atomic_load(&A.font_scale_milli);
+    jvalue v; v.f = m > 0 ? m / 1000.0f : 1.0f; *ret = v; return true;
+}
+
+/* Cross-app launch (1.0.29): one process runs one APK, so starting
+ * another installed APK is a host switch. The request lands in
+ * launch-request.json beside launch.json (the ZCDroid folder, found by
+ * walking up from this app's data dir); the Java side then exits
+ * cleanly and the host spawns a fresh core process for the requested
+ * package, exactly as it does for a user-tapped switch. */
+NAT(N_requestAppSwitch)
+{
+    (void)self; (void)ret;
+    const char *pkg = tl_jni_string(a[0].l);
+    const char *comp = tl_jni_string(a[1].l);
+    if (!pkg || !pkg[0]) return true;
+    char dir[1100];
+    snprintf(dir, sizeof(dir), "%s", A.data);
+    bool found = false;
+    for (int i = 0; i < 6; i++) {
+        char *slash = strrchr(dir, '/');
+        if (!slash) break;
+        *slash = 0;
+        const char *base = strrchr(dir, '/');
+        if (base && !strcmp(base + 1, "ZCDroid")) { found = true; break; }
+    }
+    if (!found) { tl_log_line("javaapp: app switch to %s requested but the ZCDroid folder was not found from %s", pkg, A.data); return true; }
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/launch-request.json", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) { tl_log_line("javaapp: cannot write %s for the app switch to %s", path, pkg); return true; }
+    fprintf(f, "{\"package\":\"%s\",\"component\":\"%s\",\"from\":\"%s\"}\n", pkg, comp ? comp : "", A.pkg);
+    fclose(f);
+    tl_log_line("javaapp: app switch requested: %s -> %s (%s)", A.pkg, pkg, comp ? comp : "");
+    return true;
+}
 
 static void *app_main(void *arg)
 {

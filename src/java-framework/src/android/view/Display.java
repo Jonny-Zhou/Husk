@@ -12,8 +12,8 @@ public class Display {
     public void getCurrentSizeRange(android.graphics.Point small, android.graphics.Point large) { int w = husk.Native.screenWidth(), h = husk.Native.screenHeight(); small.set(Math.min(w, h), Math.min(w, h)); large.set(Math.max(w, h), Math.max(w, h)); }
     public int getWidth() { return husk.Native.screenWidth(); }
     public int getHeight() { return husk.Native.screenHeight(); }
-    public int getRotation() { return 0; }
-    @Deprecated public int getOrientation() { return 0; }
+    public int getRotation() { return husk.Native.displayRotation(); }
+    @Deprecated public int getOrientation() { return getRotation(); }
     public float getRefreshRate() { return 60f; }
     public float[] getSupportedRefreshRates() { return new float[] { 60f }; }
     public int getDisplayId() { return 0; }

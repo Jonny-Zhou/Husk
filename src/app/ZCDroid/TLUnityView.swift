@@ -132,6 +132,12 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case fixed(landscape: Bool)
     }
     private var orientationClass: OrientationClass
+    /// Which side a landscape surface faces (1.0.29): landscape and
+    /// userLandscape pin ROTATION_90, reverseLandscape pins ROTATION_270,
+    /// sensorLandscape follows the device. From the manifest at launch;
+    /// setRequestedOrientation updates it.
+    private enum LandscapeSide { case rotation90, rotation270, sensor }
+    private var landscapeSide: LandscapeSide = .sensor
     /// A fixed class starts provisional (from the launch hint) and is
     /// captured from the interface orientation at first layout.
     private var fixedCaptured = false
@@ -244,6 +250,11 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             self.orientationClass = gm == 1 ? .portraitOnly : gm == 0 ? .landscapeOnly : Self.manifestClass(apk, portrait: portrait)
         default:
             self.orientationClass = Self.manifestClass(apk, portrait: portrait)
+        }
+        switch husk_apk_orientation_side(apk) {
+        case 90: self.landscapeSide = .rotation90
+        case 270: self.landscapeSide = .rotation270
+        default: self.landscapeSide = .sensor
         }
         self.dataDir = dataDir
         self.engine = engine
@@ -672,6 +683,15 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// system default (portrait on phones); locked pins the current
     /// surface orientation.
     func appAskedOrientation(_ orientation: Int) {
+        // The side follows the raw value (1.0.29): reverseLandscape
+        // faces ROTATION_270, landscape/userLandscape ROTATION_90,
+        // sensorLandscape follows the device.
+        switch orientation {
+        case 8: landscapeSide = .rotation270
+        case 0, 11: landscapeSide = .rotation90
+        case 6, 2, 4, 10, 13: landscapeSide = .sensor
+        default: break
+        }
         let newClass: OrientationClass
         switch orientation {
         case 0, 6, 8, 11: newClass = .landscapeOnly
@@ -713,11 +733,36 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         }
     }
 
-    /// Which way a landscape surface faces in a portrait window: the side
-    /// the phone is actually turned to, so turning the phone either way
-    /// makes the content upright (Android's sensorLandscape). The device
-    /// orientation is the signal; the interface orientation is the fallback
-    /// while the device is flat or face down.
+    /// Which way a landscape surface faces in a portrait window
+    /// (1.0.29). A pinned side (landscape / reverseLandscape) always
+    /// faces its Android side. A sensor side follows the device: a
+    /// counter-clockwise turn (device .landscapeLeft, home button on
+    /// the right) reads upright with the surface top on the window's
+    /// right -- Android's ROTATION_90; a clockwise turn mirrors it
+    /// (ROTATION_270). Flat or portrait defaults to ROTATION_90, the
+    /// emulator's landscape.
+    private func rotatedMode() -> PresentationMode {
+        switch landscapeSide {
+        case .rotation90: return .rotatedTopRight
+        case .rotation270: return .rotatedTopLeft
+        case .sensor:
+            return UIDevice.current.orientation == .landscapeRight ? .rotatedTopLeft : .rotatedTopRight
+        }
+    }
+
+    /// The Surface.ROTATION_* value the app should hear for the
+    /// current presentation (1.0.29), reported to the runtime so
+    /// Display.getRotation agrees with what is on screen.
+    private func surfaceRotation(mode: PresentationMode, surfaceLandscape: Bool) -> Int32 {
+        switch mode {
+        case .rotatedTopRight: return 1   // ROTATION_90
+        case .rotatedTopLeft: return 3    // ROTATION_270
+        case .letterboxed, .stretchedFill: return 0
+        case .upright:
+            if !surfaceLandscape { return 0 }
+            return window?.windowScene?.interfaceOrientation == .landscapeLeft ? 3 : 1
+        }
+    }
     /// The presentation for the current bounds: surface size in pixels, the
     /// window-space rect it occupies, and how the layer turns it.
     /// One rule (1.0.20): the presentation NEVER squeezes. A declared
@@ -744,12 +789,13 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             return (bw, bh, .upright, bounds)
         }
         if surfaceLandscape {
-            // Landscape surface, portrait window: rotated to fill. Which
-            // way the top faces follows the device (turning the phone
-            // either way makes it upright); flat/portrait defaults to
-            // top-left, Android's ROTATION_90 landscape.
-            let mode: PresentationMode = UIDevice.current.orientation == .landscapeRight ? .rotatedTopRight : .rotatedTopLeft
-            return (long, short, mode, bounds)
+            // Landscape surface, portrait window: rotated to fill. The
+            // side is Android's: ROTATION_90 (the surface top on the
+            // window's right) is the default landscape and the side a
+            // counter-clockwise device turn reads upright; ROTATION_270
+            // is its mirror. The mapping was inverted before 1.0.29
+            // (MarcoTV faced the opposite way from the emulator).
+            return (long, short, rotatedMode(), bounds)
         }
         // Portrait surface, landscape window: aspect-fit, fill the
         // height, centred with side bars. Never stretched.
@@ -768,7 +814,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             presentationRect = rect
             presentationSurface = (w, h)
             let iface = window?.windowScene?.interfaceOrientation.rawValue ?? -1
-            HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) rect=\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height)) class=\(orientationClass) manifest=\(husk_apk_orientation(apk)) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
+            HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) rect=\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height)) class=\(orientationClass) manifest=\(husk_apk_orientation(apk)) side=\(husk_apk_orientation_side(apk)) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
+            if engine == .java {
+                husk_java_set_rotation(surfaceRotation(mode: mode, surfaceLandscape: w > h))
+            }
         }
         // The web host is a sibling: its frame is the presentation rect in
         // superview coordinates.

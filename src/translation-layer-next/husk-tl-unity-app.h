@@ -155,6 +155,12 @@ void husk_sdl_set_safe_insets(int left, int top, int right, int bottom);
 /* Whether an SDL game's manifest asks for a portrait screen (the others are landscape). */
 int husk_sdl_apk_is_portrait(const char *apk);
 int husk_apk_orientation(const char *apk);
+int husk_apk_orientation_side(const char *apk);
+/* The display rotation the app hears (Surface.ROTATION_* 0..3), set by
+ * the host as the presentation turns (1.0.29). */
+void husk_java_set_rotation(int rotation);
+/* Configuration.fontScale from the host config (1.0.29). */
+void husk_java_set_font_scale(float scale);
 int husk_apk_is_game(const char *apk);         /* the manifest files it as a game (appCategory / isGame) */      /* 1 portrait, 0 landscape, -1 the manifest does not say */
 /* 1 when the app needs its split APKs (isSplitRequired, requiredSplitTypes, Play's splits.required) */
 int husk_apk_split_required(const char *apk);

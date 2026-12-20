@@ -658,5 +658,47 @@ check("129 reg compat gate", "ZCDroidCompat.evaluate" in app_swift)
 check("129 reg density guard", "mn / 480.0f" in droid)
 
 
+
+# --- 1.0.29 second wave: orientation side, PM visibility, rotation stability, fonts
+sdl = read(os.path.join(TL, "husk-tl-sdl.c"))
+gfx = read(os.path.join(TL, "husk-tl-dvm-graphics.c"))
+pm = read(os.path.join(ROOT, "src", "java-framework", "src", "android", "content", "pm", "PackageManager.java"))
+runner = read(os.path.join(ROOT, "src", "java-framework", "src", "husk", "AppRunner.java"))
+manifest_j = read(os.path.join(ROOT, "src", "java-framework", "src", "husk", "Manifest.java"))
+glsv = read(os.path.join(ROOT, "src", "java-framework", "src", "android", "opengl", "GLSurfaceView.java"))
+display_j = read(os.path.join(ROOT, "src", "java-framework", "src", "android", "view", "Display.java"))
+config_j = read(os.path.join(ROOT, "src", "java-framework", "src", "android", "content", "res", "Configuration.java"))
+metrics_j = read(os.path.join(ROOT, "src", "java-framework", "src", "android", "util", "DisplayMetrics.java"))
+native_j = read(os.path.join(ROOT, "src", "java-framework", "src", "husk", "Native.java"))
+
+check("129 orient raw", "int tl_manifest_orientation_raw(const char *apk)" in sdl and "int husk_apk_orientation_side(const char *apk)" in unity)
+check("129 orient side map", "if (raw == 8) return 270;" in unity and "if (raw == 0 || raw == 11) return 90;" in unity and "tl_manifest_is_tv(apk)) return 90" in unity)
+check("129 orient swift side", "husk_apk_orientation_side(apk)" in tlview and "case .rotation90: return .rotatedTopRight" in tlview and "case .rotation270: return .rotatedTopLeft" in tlview)
+check("129 orient sensor fixed", "UIDevice.current.orientation == .landscapeRight ? .rotatedTopLeft : .rotatedTopRight" in tlview)
+check("129 orient runtime side", "case 8: landscapeSide = .rotation270" in tlview and "case 0, 11: landscapeSide = .rotation90" in tlview)
+check("129 rotation reported", "husk_java_set_rotation(surfaceRotation(mode: mode" in tlview and "void tl_javaapp_set_rotation(int rotation)" in droid)
+check("129 rotation java", "husk.Native.displayRotation()" in display_j and "public static native int displayRotation();" in native_j and '"displayRotation", "()I", N_displayRotation' in droid)
+
+check("129 pm appsroot apk anchor", "husk.Native.apkPath()" in pm.split("appsRoot()")[1].split("installedApks")[0])
+check("129 pm foreign flags", "archivePackageInfo(apk.getPath(), flags)" in pm and "try { l.add(getPackageInfo(pkg, flags)); }" in pm)
+check("129 pm implicit foreign", "husk.Manifest.matches(f, i)" in pm and "r.activityInfo.applicationInfo = shallowInfo(pkg, false).applicationInfo" in pm)
+check("129 pm leanback", "getLeanbackLaunchIntentForPackage" in pm and "leanbackLauncher()" in pm and "public Component leanbackLauncher()" in manifest_j)
+check("129 pm switch request", '"requestAppSwitch", "(Ljava/lang/String;Ljava/lang/String;)V", N_requestAppSwitch' in droid and "launch-request.json" in droid)
+check("129 pm switch java", "Native.requestAppSwitch(target.activityInfo.packageName, target.activityInfo.name)" in runner)
+check("129 pm switch swift", "pendingSwitchPackage()" in app_swift and 'markCleanExit("app-switch")' in app_swift)
+
+check("129 rot startGL replace", "GL view replaced (activity recreated)" in droid and "A.gl_view == a[0].l" in droid)
+check("129 rot stopGL", "NAT(N_stopGL)" in droid and "husk.Native.stopGL(this)" in glsv)
+check("129 rot renderer change", "cur != app_renderer" in droid and "app_renderer = __atomic_load_n(&A.gl_renderer" in droid)
+check("129 rot surface recreate", "EGL surface recreated for %dx%d (recreation #%d)" in droid and "surf_recreations++" in droid)
+
+check("129 font pingfang cascade", "PingFangSC-Regular" in gfx and "PingFangSC-Semibold" in gfx and "kCTFontCascadeListAttribute" in gfx)
+check("129 font adaptation chain", "CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 12, zh)" in gfx)
+check("129 font wght400 explicit", "if (axes && CFArrayGetCount(axes) > 0) {" in gfx and "weight != 400" not in gfx)
+check("129 fontscale native", "void tl_javaapp_set_font_scale(float scale)" in droid and '"fontScale", "()F", N_fontScale' in droid)
+check("129 fontscale java", "c.fontScale = fs > 0 ? fs : 1;" in config_j and "scaledDensity = density * (fs > 0 ? fs : 1);" in metrics_j)
+check("129 fontscale swift", "fontScale = field(Double.self, .fontScale)" in app_swift and "husk_java_set_font_scale(Float(fontScale))" in app_swift)
+
+
 print(f"\n{passes} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)

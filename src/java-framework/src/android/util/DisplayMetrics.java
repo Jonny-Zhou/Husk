@@ -17,7 +17,9 @@ public class DisplayMetrics {
          * and resource selection all divide pixels by the same number. */
         densityDpi = Math.round(husk.Native.density() * 160);
         density = densityDpi * DENSITY_DEFAULT_SCALE;
-        scaledDensity = density;
+        /* sp follows the host's font-size setting (1.0.29). */
+        float fs = husk.Native.fontScale();
+        scaledDensity = density * (fs > 0 ? fs : 1);
         xdpi = ydpi = densityDpi;
         DENSITY_DEVICE = densityDpi;
     }

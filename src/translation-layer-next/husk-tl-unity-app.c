@@ -643,6 +643,8 @@ void husk_java_set_night_mode(int night)
     if (java_running()) tl_javaapp_set_night_mode(g_java_night);
 }
 void husk_java_resize(int width, int height) { if (java_running()) tl_javaapp_resize(width, height); }
+void husk_java_set_rotation(int rotation) { tl_javaapp_set_rotation(rotation); }
+void husk_java_set_font_scale(float scale) { tl_javaapp_set_font_scale(scale); }
 int husk_java_ended(void) { bool tl_javaapp_ended(void); return tl_javaapp_ended() ? 1 : 0; }
 const char *husk_java_fatal_reason(void) { const char *tl_javaapp_fatal_reason(void); return tl_javaapp_fatal_reason(); }
 void husk_java_set_locale(const char *tag) { tl_set_locale_override(tag); }
@@ -733,6 +735,19 @@ void husk_native_add_package(const char *apk)
 void husk_sdl_set_safe_insets(int left, int top, int right, int bottom) { tl_sdl_set_safe_insets(left, top, right, bottom); }
 int husk_sdl_apk_is_portrait(const char *apk) { return tl_sdl_manifest_portrait(apk) ? 1 : 0; }
 int husk_apk_orientation(const char *apk) { return tl_manifest_orientation(apk); }
+/* Which side a landscape surface faces (1.0.29): 90 for landscape /
+ * userLandscape (ROTATION_90), 270 for reverseLandscape (ROTATION_270),
+ * 0 for sensorLandscape and everything else (follow the device). A TV
+ * app that declared nothing faces 90, the emulator's default landscape. */
+int husk_apk_orientation_side(const char *apk)
+{
+    int raw = tl_manifest_orientation_raw(apk);
+    if (raw == 8) return 270;
+    if (raw == 0 || raw == 11) return 90;
+    if (raw == 6) return 0;
+    if (raw == -2 && tl_manifest_is_tv(apk)) return 90;
+    return 0;
+}
 int husk_apk_is_game(const char *apk) { return tl_manifest_is_game(apk) ? 1 : 0; }
 bool tl_manifest_split_required(const char *apk);
 int husk_apk_split_required(const char *apk) { return tl_manifest_split_required(apk) ? 1 : 0; }

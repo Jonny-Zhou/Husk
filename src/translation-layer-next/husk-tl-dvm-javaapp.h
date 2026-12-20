@@ -68,6 +68,10 @@ bool tl_javaapp_first_frame(void);
 /* The runtime-ready gate (1.0.29): 0 preparing, 1 ready, 2 failed. The
  * app thread waits for 1 before running app code. */
 void tl_javaapp_set_runtime_state(int state);
+/* The display rotation the app hears (Surface.ROTATION_* 0..3, 1.0.29). */
+void tl_javaapp_set_rotation(int rotation);
+/* Configuration.fontScale from the host config (1.0.29), clamped 0.5..2. */
+void tl_javaapp_set_font_scale(float scale);
 bool tl_javaapp_ended(void);
 /* Why the app ended fatally (uncaught exception on its main thread); valid once tl_javaapp_ended(). */
 const char *tl_javaapp_fatal_reason(void);

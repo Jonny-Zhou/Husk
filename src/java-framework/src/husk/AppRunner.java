@@ -280,6 +280,26 @@ public final class AppRunner {
             return;
         }
         if ("android.intent.action.CHOOSER".equals(action)) { Intent inner = i.getParcelableExtra("android.intent.extra.INTENT"); if (inner != null) startActivity(from, inner, request, opts); return; }
+        /* Another installed APK (1.0.29): apps can launch each other.
+         * One process runs one APK, so a foreign start is a host
+         * switch: resolve the target through the package manager
+         * (explicit component or implicit match), write the switch
+         * request for the host, and end this app cleanly. The host
+         * spawns a fresh core process for the requested package. */
+        {
+            android.content.pm.PackageManager pm = from.getPackageManager();
+            android.content.pm.ResolveInfo target = null;
+            try { target = pm.resolveActivity(i, 0); } catch (Exception e) {}
+            if (target != null && target.activityInfo != null
+                    && !Native.packageName().equals(target.activityInfo.packageName)
+                    && !"com.android.packageinstaller".equals(target.activityInfo.packageName)
+                    && !"com.android.browser".equals(target.activityInfo.packageName)) {
+                android.util.Log.d("Husk", "startActivity -> switching to " + target.activityInfo.packageName + "/" + target.activityInfo.name);
+                Native.requestAppSwitch(target.activityInfo.packageName, target.activityInfo.name);
+                Native.exit();
+                return;
+            }
+        }
         /* a screen of the system's (the account chooser, Settings pages, the permission dialog): Husk has none of them -- asked for a
            result, the caller hears the user backed out, as it would on a phone; otherwise nothing opens */
         String pkg = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
