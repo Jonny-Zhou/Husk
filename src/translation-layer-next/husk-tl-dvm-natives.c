@@ -1254,7 +1254,20 @@ static dvm_method *method_of(jobj *exe)
     if (exe->native) return exe->native;
     dvm_class *c = dvm_class_of(dvm_object_class(exe));
     dvm_field *x = c ? dvm_find_field(c, "artMethod", false) : NULL;
-    return x ? tl_art_method_from_header((void *)(uintptr_t)dvm_slots(exe)[x->slot].j) : NULL;
+    if (!x) return NULL;
+    void *p = (void *)(uintptr_t)dvm_slots(exe)[x->slot].j;
+    dvm_method *m = tl_art_method_from_header(p);
+    if (m) return m;
+    /* a hook framework's backup Executable: artMethod points at its copied
+       header. Resolve the copy only when this Executable's own
+       declaringClass/dexMethodIndex slots agree with it. */
+    dvm_field *dc = dvm_find_field(c, "declaringClass", false);
+    dvm_field *di = dvm_find_field(c, "dexMethodIndex", false);
+    if (dc && di) {
+        jvalue *s = dvm_slots(exe);
+        return tl_art_method_from_copy(p, s[dc->slot].l, (uint32_t)s[di->slot].i);
+    }
+    return NULL;
 }
 
 /* annotations and the reflection that reads them (husk-tl-dvm-annotations.c) */
@@ -1520,15 +1533,28 @@ NAT(Method_invoke)
     jvalue args[64];
     if (!unbox_args(m, a[1].l, args)) return false;
     jobj *recv = a[0].l;
+    /* a backup Executable (no native member; artMethod is a copied header
+       outside our ranges) runs the original implementation directly --
+       dispatching through the hooked header would recurse into the hook */
+    void *copy_hdr = NULL;
+    if (!self->native) {
+        dvm_class *ec = dvm_class_of(dvm_object_class(self));
+        dvm_field *x = ec ? dvm_find_field(ec, "artMethod", false) : NULL;
+        void *p = x ? (void *)(uintptr_t)dvm_slots(self)[x->slot].j : NULL;
+        if (p && !tl_art_is_method_header(p)) copy_hdr = p;
+    }
     if (!(m->flags & 8)) {
         if (!recv) return npe("receiver");
         /* a copied method (a hook framework's backup) and a hooked target (private in its header) dispatch
            straight to their entry point, as ART does; virtual dispatch by name would recurse into the hook */
         uint32_t hf = tl_art_method_header_flags(m);
-        if (!(hf & TL_ACC_COPIED) && !(hf & 2) && m->name[0] != '<') { dvm_method *v = dvm_find_virtual(dvm_object_class(recv), m->name, m->sig); if (v) m = v; }
+        if (!copy_hdr && !(hf & TL_ACC_COPIED) && !(hf & 2) && m->name[0] != '<') { dvm_method *v = dvm_find_virtual(dvm_object_class(recv), m->name, m->sig); if (v) m = v; }
     } else if (!dvm_ensure_init(m->cls)) return false;
     jvalue r;
-    if (!dvm_call(m, (m->flags & 8) ? NULL : recv, args, &r)) return wrap_target_exception();
+    bool dvm_call_backup(dvm_method *, void *, jobj *, const jvalue *, jvalue *);
+    bool ok = copy_hdr ? dvm_call_backup(m, copy_hdr, (m->flags & 8) ? NULL : recv, args, &r)
+                       : dvm_call(m, (m->flags & 8) ? NULL : recv, args, &r);
+    if (!ok) return wrap_target_exception();
     return box(m->shorty[0], r, ret);
 }
 NAT(Ctor_newInstance0)

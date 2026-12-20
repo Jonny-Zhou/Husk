@@ -148,23 +148,41 @@ static void range_add(const void *base, size_t bytes)
     g_nranges++;
     pthread_mutex_unlock(&g_range_lock);
 }
-static bool range_has(const void *p, size_t need)
+/* ArtMethod headers are 8-aligned (32-byte struct with pointers); ArtField
+ * headers are only 4-aligned -- ART's LengthPrefixedArray<ArtField> puts a
+ * 4-byte count before 16-byte fields, so class-table field headers sit at
+ * base+4. The alignment test must match the struct, or every class-table
+ * field header is rejected (1.0.25: VarHandle field resolution always
+ * failed, InetAddress's <clinit> threw, System init failed, no app ran). */
+static bool range_has(const void *p, size_t need, uintptr_t align_mask)
 {
-    if (!p || ((uintptr_t)p & 7)) return false;
+    if (!p || ((uintptr_t)p & align_mask)) return false;
     uintptr_t v = (uintptr_t)p;
-    /* the bridge asks on every hooked call: memo the last range that matched */
+    /* the bridge asks on every hooked call: memo the last range that matched
+       (seqlock: lo/hi are a pair, never read a torn pair) */
     static _Atomic uintptr_t memo_lo, memo_hi;
-    if (v >= atomic_load(&memo_lo) && v + need <= atomic_load(&memo_hi)) return true;
+    static _Atomic unsigned memo_seq;
+    unsigned s1 = atomic_load_explicit(&memo_seq, memory_order_acquire);
+    if (!(s1 & 1)) {
+        uintptr_t lo = atomic_load_explicit(&memo_lo, memory_order_relaxed);
+        uintptr_t hi = atomic_load_explicit(&memo_hi, memory_order_relaxed);
+        if (atomic_load_explicit(&memo_seq, memory_order_acquire) == s1 && v >= lo && v + need <= hi) return true;
+    }
     pthread_mutex_lock(&g_range_lock);
     bool ok = false;
     for (int i = 0; i < g_nranges && !ok; i++) {
         ok = v >= g_ranges[i].lo && v + need <= g_ranges[i].hi;
-        if (ok) { atomic_store(&memo_lo, g_ranges[i].lo); atomic_store(&memo_hi, g_ranges[i].hi); }
+        if (ok) {
+            atomic_fetch_add_explicit(&memo_seq, 1, memory_order_acq_rel);
+            atomic_store_explicit(&memo_lo, g_ranges[i].lo, memory_order_relaxed);
+            atomic_store_explicit(&memo_hi, g_ranges[i].hi, memory_order_relaxed);
+            atomic_fetch_add_explicit(&memo_seq, 1, memory_order_release);
+        }
     }
     pthread_mutex_unlock(&g_range_lock);
     return ok;
 }
-bool tl_art_is_method_header(const void *p) { return range_has(p, sizeof(tl_art_method)); }
+bool tl_art_is_method_header(const void *p) { return range_has(p, sizeof(tl_art_method), 7); }
 
 tl_art_method *tl_art_method_of(dvm_method *m)
 {
@@ -253,18 +271,26 @@ static dvm_field *field_by_idx(dvm_class *c, uint32_t idx)
 dvm_method *tl_art_resolve_header(tl_art_method *h)
 {
     if (!h) return NULL;
-    /* a small direct-mapped cache: the bridge resolves on every hooked call */
-    static struct { uintptr_t h; uint32_t dc, idx; dvm_method *impl; } cache[1024];
+    /* a small direct-mapped cache: the bridge resolves on every hooked call.
+       Entries are published h-last with release ordering and re-checked on
+       read, so a concurrent fill can never hand back a torn entry. */
+    static struct { _Atomic uintptr_t h; _Atomic uint32_t dc, idx; _Atomic uintptr_t impl; } cache[1024];
     unsigned slot = (unsigned)(((uintptr_t)h >> 5) & 1023);
     uint32_t dc = h->declaring_class, idx = h->dex_method_index;
-    if (cache[slot].h == (uintptr_t)h && cache[slot].dc == dc && cache[slot].idx == idx && cache[slot].impl)
-        return cache[slot].impl;
+    if (atomic_load_explicit(&cache[slot].h, memory_order_acquire) == (uintptr_t)h
+        && atomic_load_explicit(&cache[slot].dc, memory_order_relaxed) == dc
+        && atomic_load_explicit(&cache[slot].idx, memory_order_relaxed) == idx) {
+        uintptr_t impl = atomic_load_explicit(&cache[slot].impl, memory_order_relaxed);
+        if (impl && atomic_load_explicit(&cache[slot].h, memory_order_acquire) == (uintptr_t)h)
+            return (dvm_method *)impl;
+    }
     dvm_method *impl = method_by_idx(class_of_compressed(dc), idx);
     if (impl) {
-        cache[slot].impl = impl;
-        cache[slot].dc = dc;
-        cache[slot].idx = idx;
-        cache[slot].h = (uintptr_t)h;
+        atomic_store_explicit(&cache[slot].h, 0, memory_order_relaxed);
+        atomic_store_explicit(&cache[slot].dc, dc, memory_order_relaxed);
+        atomic_store_explicit(&cache[slot].idx, idx, memory_order_relaxed);
+        atomic_store_explicit(&cache[slot].impl, (uintptr_t)impl, memory_order_relaxed);
+        atomic_store_explicit(&cache[slot].h, (uintptr_t)h, memory_order_release);
     }
     return impl;
 }
@@ -297,9 +323,47 @@ dvm_method *tl_art_method_from_header(void *p)
 }
 dvm_field *tl_art_field_from_header(void *p)
 {
-    if (!range_has(p, sizeof(tl_art_field))) return NULL;
+    if (!range_has(p, sizeof(tl_art_field), 3)) {
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1)) tl_log_line("art: field header %p is in no header range", p);
+        return NULL;
+    }
     tl_art_field *h = p;
-    return field_by_idx(class_of_compressed(h->declaring_class), h->dex_field_index);
+    dvm_field *f = field_by_idx(class_of_compressed(h->declaring_class), h->dex_field_index);
+    if (!f) {
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1))
+            tl_log_line("art: field header %p (class ref %u, dex index %u) resolves to no field",
+                        p, h->declaring_class, h->dex_field_index);
+    }
+    return f;
+}
+
+bool tl_art_field_is_real(const dvm_field *f)
+{
+    if (!f || !f->cls || !f->name) return false;
+    dvm_class *c = f->cls;
+    return (f >= c->inf && f < c->inf + c->ninf) || (f >= c->sf && f < c->sf + c->nsf);
+}
+
+/* A hook framework's backup header is a copy in guest memory, in none of
+ * our ranges. Resolve it only when the Executable carrying it agrees:
+ * its declaringClass slot must be the mirror the copy's compressed
+ * declaring_class expands to, and its dexMethodIndex slot the copy's
+ * index. The page must be resident (mincore) before any byte is read. */
+dvm_method *tl_art_method_from_copy(void *p, jobj *expect_mirror, uint32_t expect_idx)
+{
+    if (!p || ((uintptr_t)p & 7) || !expect_mirror) return NULL;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) page = 16384;
+    uintptr_t base = (uintptr_t)p & ~(uintptr_t)(page - 1);
+    char vec = 0;
+    if (mincore((void *)base, (size_t)page, &vec) != 0 || !(vec & 1)) return NULL;
+    tl_art_method copy;
+    memcpy(&copy, p, sizeof(copy));
+    if (copy.dex_method_index != expect_idx) return NULL;
+    if (tl_expand(copy.declaring_class) != expect_mirror) return NULL;
+    return method_by_idx(class_of_compressed(copy.declaring_class), copy.dex_method_index);
 }
 
 /* ------------------------------------------------------------ registration */

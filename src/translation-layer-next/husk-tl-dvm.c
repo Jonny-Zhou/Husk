@@ -1410,6 +1410,25 @@ static bool call_native_hdr(dvm_method *m, tl_art_method *h, jobj *self, const j
     return call_native_fn(m, fn, self, params, ret);
 }
 
+/* A hook framework's backup: run the original implementation, bypassing the
+ * (hooked) header entry dispatch entirely. For a native method the backup
+ * copy's data slot carries the original function. copy_hdr was validated
+ * resident by tl_art_method_from_copy before this is called. */
+static bool call_native_fn(dvm_method *m, void *fn, jobj *self, const jvalue *params, jvalue *ret);
+bool dvm_call_backup(dvm_method *m, void *copy_hdr, jobj *self, const jvalue *params, jvalue *ret);
+bool dvm_call_backup(dvm_method *m, void *copy_hdr, jobj *self, const jvalue *params, jvalue *ret)
+{
+    ret->j = 0;
+    if (m->proxy_method || m->intrinsic || m->insns) return dvm_call_resolved(m, self, params, ret);
+    if (m->flags & 0x100) {
+        void *fn = NULL;
+        if (copy_hdr) { tl_art_method copy; memcpy(&copy, copy_hdr, sizeof(copy)); fn = copy.data; }
+        if (!fn) fn = find_jni(m);
+        return call_native_fn(m, fn, self, params, ret);
+    }
+    return dvm_call_resolved(m, self, params, ret);
+}
+
 static bool call_native_fn(dvm_method *m, void *fn, jobj *self, const jvalue *params, jvalue *ret)
 {
     if (m->intrinsic) return m->intrinsic(self, params, ret);
@@ -1815,12 +1834,17 @@ static bool varhandle(const char *mode, const char *shorty, jobj *vh, const uint
         for (dvm_class *k = c; k && !af; k = k->super) { dvm_field *x = dvm_find_field(k, "artField", false); if (x) af = x; }
         /* artField holds an ArtField header address (Field.getArtField since 1.0.23), or an ArtField
            object whose native is the field: resolve either, never cast the slot to dvm_field directly
-           (that read header/object bytes as a field and crashed every app in 1.0.24) */
+           (that read header/object bytes as a field and crashed every app in 1.0.24). The object
+           fallback reads jobj fields, so it may only run on arena objects -- a header pointer is
+           heap memory and must never be read as an object (1.0.25's unguarded fallback). */
         void *p = af ? (void *)(uintptr_t)dvm_slots(vh)[af->slot].j : NULL;
         dvm_field *f = p ? tl_art_field_from_header(p) : NULL;
-        if (!f && p && ((jobj *)p)->kind == TL_K_OBJECT) f = (dvm_field *)((jobj *)p)->native;
-        if (f && (!f->cls || !f->name)) f = NULL;
-        if (!f) return dvm_throw("java/lang/IllegalStateException", "VarHandle without a field");
+        if (!f && p && tl_in_arena(p) && ((jobj *)p)->kind == TL_K_OBJECT) f = (dvm_field *)((jobj *)p)->native;
+        if (f && !tl_art_field_is_real(f)) f = NULL;
+        if (!f) {
+            tl_log_line("dvm: VarHandle %s.%s: artField %p resolves to no field", cn, mode, p);
+            return dvm_throw("java/lang/IllegalStateException", "VarHandle without a field");
+        }
         type = f->type[0] == '[' ? 'L' : f->type[0];
         if (f->flags & 8) {
             if (!dvm_ensure_init(f->cls)) return false;

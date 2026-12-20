@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.25.ipa as
-# the zcdroid-1.0.25 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.26.ipa as
+# the zcdroid-1.0.26 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.25.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.26.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.25 build report"
+            echo "## ZC Droid core 1.0.26 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,12 +101,13 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 16:37
+          notes = f"""更新时间：2026-12-20 16:58
 
-          ZC Droid 安卓转译核心 1.0.25（ZC 客体包，com.jonny.zcdroid）。
+          ZC Droid 安卓转译核心 1.0.26（ZC 客体包，com.jonny.zcdroid）。
 
           修复：
-          - 修复 1.0.24 打开安卓应用黑屏后退回桌面的问题：VarHandle 字段访问按 ART 结构头解析目标字段（此前把结构头地址误当内部字段结构读取，应用启动初始化阶段即崩溃）。
+          - 修复安卓应用打开后提示应用已退出、无法运行的问题：字段结构头按 ART 的 4 字节对齐布局解析（此前按 8 字节对齐校验把全部字段头误判为无效，VarHandle 字段访问失败，导致网络地址类初始化失败、系统初始化连带失败）。
+          - ART 结构头消费者全族复核：VarHandle 对象回退只读对象竞技场并校验字段真实性；反射备份方法按复制头交叉校验后直达原始实现；头解析缓存改原子发布，杜绝并发撕裂读。
           - 保留 1.0.24 的注册语义修复：JNI 注册回写不再提前初始化类。
 
           注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.22 回滚包保留。
@@ -120,18 +121,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.25
+          name: ZCDroid-1.0.26
           path: |
-            ZCDroid-1.0.25.ipa
+            ZCDroid-1.0.26.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.25
+      - name: Publish GitHub release zcdroid-1.0.26
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.25 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.25 --title "ZC Droid core 1.0.25" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.26 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.26 --title "ZC Droid core 1.0.26" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.25 ZCDroid-1.0.25.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.25 --notes-file notes.md
-          gh release view zcdroid-1.0.25 --json url,assets
+          gh release upload zcdroid-1.0.26 ZCDroid-1.0.26.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.26 --notes-file notes.md
+          gh release view zcdroid-1.0.26 --json url,assets

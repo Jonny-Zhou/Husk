@@ -75,6 +75,10 @@ dvm_method *tl_art_resolve_header(tl_art_method *h);
 dvm_method *tl_art_method_from_header(void *p);         /* NULL when p is no header we made */
 dvm_field *tl_art_field_from_header(void *p);
 bool tl_art_is_method_header(const void *p);
+bool tl_art_field_is_real(const dvm_field *f);          /* f is one of its class's own field records */
+dvm_method *tl_art_method_from_copy(void *p, jobj *expect_mirror, uint32_t expect_idx);
+                                                        /* a hook framework's copied header, cross-checked
+                                                           against the Executable's own class/index slots */
 
 /* Native registration, as libart's RegisterNative/UnregisterNative do it:
  * data_ and entry_ in the header are the truth dispatch reads. */
