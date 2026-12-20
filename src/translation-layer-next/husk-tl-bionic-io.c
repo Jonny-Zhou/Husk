@@ -358,10 +358,33 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
  * stored in the APK). It is shown to the game under its usual name, and reads go to the right place in the APK, so nothing is unpacked. Matching is by file name.
  */
 typedef struct { char name[160]; char host[1024]; uint64_t off, size; } vfile;
-typedef struct { bool on; uint64_t off, size, pos; } vfd;
+/* A virtual file's state is shared by every fd dup()ed from it, as the file offset is: a dup that lost the
+ * mapping would read the host file (the APK) from its start instead of the entry. */
+typedef struct { uint64_t off, size, pos; int refs; } vfd;
 static vfile g_vfiles[8];
 static int g_nvfiles;
-static vfd g_vfd[4096];
+static vfd *g_vfd[4096];
+
+static void vfd_attach(int fd, uint64_t off, uint64_t size)
+{
+    if (fd < 0 || fd >= 4096) return;
+    vfd *v = calloc(1, sizeof(*v));
+    if (!v) return;
+    v->off = off; v->size = size; v->refs = 1;
+    g_vfd[fd] = v;
+}
+static void vfd_release(int fd)
+{
+    if (fd < 0 || fd >= 4096 || !g_vfd[fd]) return;
+    if (--g_vfd[fd]->refs <= 0) free(g_vfd[fd]);
+    g_vfd[fd] = NULL;
+}
+static void vfd_dup_to(int from, int to)
+{
+    if (from < 0 || from >= 4096 || to < 0 || to >= 4096 || from == to) return;
+    vfd_release(to);
+    if (g_vfd[from]) { g_vfd[from]->refs++; g_vfd[to] = g_vfd[from]; }
+}
 
 void tl_vfile_add(const char *guest_name, const char *host_path, uint64_t off, uint64_t size)
 {
@@ -380,7 +403,7 @@ static const vfile *vfile_find(const char *path)
     for (int i = 0; i < g_nvfiles; i++) if (!strcmp(base, g_vfiles[i].name)) return &g_vfiles[i];
     return NULL;
 }
-static bool vfd_is(int fd) { return fd >= 0 && fd < 4096 && g_vfd[fd].on; }
+static bool vfd_is(int fd) { return fd >= 0 && fd < 4096 && g_vfd[fd] != NULL; }
 
 static void ftrace_open_jar(const char *path, int fd)
 {
@@ -629,7 +652,7 @@ static int b_open(const char *path, int flags, unsigned mode)
         int fd;
         if (jar.method == 0) {
             TL_ERRNO_BEGIN(); fd = open(jar.apk, O_RDONLY); TL_ERRNO_END();
-            if (fd >= 0 && fd < 4096) g_vfd[fd] = (vfd){ true, jar.off, jar.size, 0 };
+            vfd_attach(fd, jar.off, jar.size);
         } else {
             char inflated[1200];
             const char *real = jar_inflated(&jar, inflated, sizeof(inflated));
@@ -654,7 +677,7 @@ static int b_open(const char *path, int flags, unsigned mode)
         int fd = open(vf->host, O_RDONLY);
         int e = errno;
         TL_ERRNO_END();
-        if (fd >= 0 && fd < 4096) g_vfd[fd] = (vfd){ true, vf->off, vf->size, 0 };
+        vfd_attach(fd, vf->off, vf->size);
         { static int tr = -1; if (tr < 0) tr = getenv("TL_FILE_TRACE") ? atoi(getenv("TL_FILE_TRACE")) : 0; if (tr) tl_log_line("file: open(%s) -> %d (virtual: %llu bytes at %llu of %s)%s", path, fd, (unsigned long long)vf->size, (unsigned long long)vf->off, vf->host, fd < 0 ? (e == ENOENT ? " ENOENT" : " error") : ""); }
         return fd;
     }
@@ -676,7 +699,7 @@ static int evfd_peer(int fd) { return fd >= 0 && fd < 1024 ? g_evfd_peer[fd] - 1
 static int b_close(int fd) {
     if (husk_binder_is_fd(fd)) husk_binder_close(fd);
     if (evfd_peer(fd) >= 0) { close(evfd_peer(fd)); g_evfd_peer[fd] = 0; }
-    if (vfd_is(fd)) g_vfd[fd].on = false;
+    vfd_release(fd);
     bool sock = net_trace_fd(fd);
     TL_ERRNO_BEGIN(); int r = close(fd); tl_atomic_closed(fd); TL_ERRNO_END();
     if (sock) tl_log_line("net: close(fd %d)", fd);
@@ -695,7 +718,7 @@ static bool net_trace_fd(int fd)
 static long b_read(int fd, void *p, size_t n)
 {
     if (vfd_is(fd)) {
-        vfd *v = &g_vfd[fd];
+        vfd *v = g_vfd[fd];
         if (v->pos >= v->size) return 0;
         if (n > v->size - v->pos) n = (size_t)(v->size - v->pos);
         { static int tr = -1, said; if (tr < 0) tr = getenv("TL_FILE_TRACE") ? atoi(getenv("TL_FILE_TRACE")) : 0; if (tr && said++ < (tr > 1 ? 4000000 : 400)) tl_log_line("file: read(fd %d, %zu bytes at %llu of the virtual file)", fd, n, (unsigned long long)v->pos); }
@@ -746,7 +769,7 @@ static long b_writev(int fd, const struct iovec *v, int n) { TL_ERRNO_BEGIN(); l
 static long b_pread64(int fd, void *p, size_t n, long off)
 {
     if (vfd_is(fd)) {
-        const vfd *v = &g_vfd[fd];
+        const vfd *v = g_vfd[fd];
         if (off < 0) { tl_set_guest_errno(22); return -1; }
         if ((uint64_t)off >= v->size) return 0;
         if (n > v->size - (uint64_t)off) n = (size_t)(v->size - (uint64_t)off);
@@ -769,7 +792,7 @@ static long b___pread64_chk(int fd, void *p, size_t n, long off, size_t bufsz)
 static long b_lseek(int fd, long off, int whence)
 {
     if (vfd_is(fd)) {
-        vfd *v = &g_vfd[fd];
+        vfd *v = g_vfd[fd];
         int64_t np = whence == 0 ? off : whence == 1 ? (int64_t)v->pos + off : (int64_t)v->size + off;
         if (np < 0) { tl_set_guest_errno(22); return -1; }
         v->pos = (uint64_t)np;
@@ -777,10 +800,10 @@ static long b_lseek(int fd, long off, int whence)
     }
     TL_ERRNO_BEGIN(); long r = lseek(fd, off, whence); TL_ERRNO_END(); return r;
 }
-static int b_dup(int fd) { TL_ERRNO_BEGIN(); int r = dup(fd); TL_ERRNO_END(); return r; }
+static int b_dup(int fd) { TL_ERRNO_BEGIN(); int r = dup(fd); TL_ERRNO_END(); if (r >= 0) vfd_dup_to(fd, r); return r; }
 /* The host's stdin/stdout/stderr stay the host's: apps that send stdout/stderr to logcat dup2 a pipe over them (Waze), which
  * would swallow Husk's own log. The redirect is reported done; their pipe simply stays empty. */
-static int b_dup2(int a, int b) { if (b >= 0 && b <= 2 && a != b) return b; TL_ERRNO_BEGIN(); int r = dup2(a, b); if (r >= 0 && a != b) tl_atomic_closed(b); TL_ERRNO_END(); return r; }
+static int b_dup2(int a, int b) { if (b >= 0 && b <= 2 && a != b) return b; TL_ERRNO_BEGIN(); int r = dup2(a, b); if (r >= 0 && a != b) tl_atomic_closed(b); TL_ERRNO_END(); if (r >= 0) vfd_dup_to(a, b); return r; }
 static int b_pipe(int fds[2]) { TL_ERRNO_BEGIN(); int r = pipe(fds); TL_ERRNO_END(); return r; }
 static int b_fsync(int fd) { TL_ERRNO_BEGIN(); int r = fsync(fd); TL_ERRNO_END(); return r; }
 static int b_ftruncate(int fd, long n) { TL_ERRNO_BEGIN(); int r = ftruncate(fd, n); TL_ERRNO_END(); return r; }
@@ -933,7 +956,7 @@ static int b_fstat(int fd, guest_stat *g)
 {
     struct stat s;
     TL_ERRNO_BEGIN(); int r = fstat(fd, &s); TL_ERRNO_END();
-    if (r == 0) { fill_stat(g, &s); if (vfd_is(fd)) g->st_size = (int64_t)g_vfd[fd].size; }
+    if (r == 0) { fill_stat(g, &s); if (vfd_is(fd)) g->st_size = (int64_t)g_vfd[fd]->size; }
     return r;
 }
 
@@ -987,6 +1010,7 @@ static int b_fcntl(int fd, int cmd, long arg)
     default: errno = EINVAL; r = -1; break;
     }
     TL_ERRNO_END();
+    if (r >= 0 && (cmd == 0 || cmd == 1030)) vfd_dup_to(fd, r);
     return r;
 }
 
@@ -1506,7 +1530,7 @@ static void *b_mmap(void *addr, size_t len, int prot, int flags, int fd, long of
      * effective offset is host-page-aligned and the mapping stays inside the entry, else anonymous memory filled
      * from the entry (zero past its end, as a file mapping reads). */
     if (!(flags & 0x20) && fd >= 0 && vfd_is(fd)) {
-        uint64_t voff = g_vfd[fd].off, vsize = g_vfd[fd].size;
+        uint64_t voff = g_vfd[fd]->off, vsize = g_vfd[fd]->size;
         if (off < 0 || (uint64_t)off > vsize) { tl_set_guest_errno(22); return MAP_FAILED; }
         size_t avail = (size_t)(vsize - (uint64_t)off);
         TL_ERRNO_BEGIN();
@@ -2010,7 +2034,7 @@ static long linux_syscall_impl(long a0, long a1, long a2, long a3, long a4, long
         int fd = b_open((const char *)a1, (int)a2, (unsigned)a3);
         return fd < 0 ? -*tl_guest_errno_ptr() : fd;
     }
-    case 57: { int r = close((int)a0); if (r == 0) tl_atomic_closed((int)a0); return r < 0 ? -tl_errno_to_guest(errno) : r; }
+    case 57: { vfd_release((int)a0); int r = close((int)a0); if (r == 0) tl_atomic_closed((int)a0); return r < 0 ? -tl_errno_to_guest(errno) : r; }
     case 63: { long r = read((int)a0, (void *)a1, (size_t)a2); return r < 0 ? -tl_errno_to_guest(errno) : r; }
     case 64: { long r = write((int)a0, (const void *)a1, (size_t)a2); return r < 0 ? -tl_errno_to_guest(errno) : r; }
     case 113: { int r = clock_gettime(clock_to_darwin((int)a0), (struct timespec *)a1); return r < 0 ? -tl_errno_to_guest(errno) : 0; }
@@ -2313,7 +2337,7 @@ static int b_close_range(unsigned int first, unsigned int last, int flags)
 {
     (void)flags;
     if (last > (1u << 20)) last = 1u << 20;
-    for (unsigned int fd = first; fd <= last; fd++) close((int)fd);
+    for (unsigned int fd = first; fd <= last; fd++) { vfd_release((int)fd); close((int)fd); }
     return 0;
 }
 /* No password/group database in the guest: lookups answer "not found" (MT管理器 and

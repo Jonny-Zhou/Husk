@@ -5,11 +5,13 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "husk-tl-bionic.h"
@@ -926,6 +928,124 @@ _Thread_local dvm_method *t_frames[8192];
 _Thread_local uint32_t t_pcs[8192];             /* each frame's pc at its last call out: the line a stack trace shows */
 _Thread_local int t_depth;
 
+/* ================================================================== stall watchdog
+ *
+ * A guest thread stuck inside a JNI native (or a library load) used to end the log at the last heartbeat: the
+ * stop was real but unnamed. Every native call now publishes itself -- thread, method, start time, the Java
+ * frames above it -- into a shared slot, and a watchdog names any call still running after two seconds (and
+ * repeats every five), so the next stop point is in the log instead of inferred. Slow calls (>200ms) are
+ * logged on exit too. */
+#define STALL_SLOTS 64
+#define STALL_DEPTH 8
+typedef struct {
+    _Atomic uint64_t start_ns;                  /* 0 = idle */
+    _Atomic uint64_t last_report_ns;
+    char thread[32];
+    char label[512];
+    char frames[1024];
+} stall_slot;
+static stall_slot g_stall[STALL_SLOTS];
+static _Atomic int g_stall_next;
+static _Thread_local int t_stall_slot = -1;
+static _Thread_local struct { uint64_t start; char label[512]; } t_stall[STALL_DEPTH];
+static _Thread_local int t_stall_depth;
+
+static uint64_t stall_mono_ns(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static void stall_publish(void)
+{
+    if (t_stall_slot < 0) t_stall_slot = atomic_fetch_add(&g_stall_next, 1) % STALL_SLOTS;
+    stall_slot *sl = &g_stall[t_stall_slot];
+    if (t_stall_depth <= 0) { atomic_store(&sl->start_ns, 0); return; }
+    pthread_getname_np(pthread_self(), sl->thread, sizeof(sl->thread));
+    snprintf(sl->label, sizeof(sl->label), "%s", t_stall[t_stall_depth - 1].label);
+    size_t k = 0; sl->frames[0] = 0;
+    int d = t_depth < 8192 ? t_depth : 8192;
+    for (int i = d - 1, n = 0; i >= 0 && n < 6; i--, n++) {
+        dvm_method *fm = t_frames[i];
+        if (!fm) continue;
+        int w = snprintf(sl->frames + k, sizeof(sl->frames) - k, "%s%s.%s", n ? " <- " : "", fm->cls->name, fm->name);
+        if (w < 0 || (size_t)w >= sizeof(sl->frames) - k) break;
+        k += (size_t)w;
+    }
+    atomic_store(&sl->last_report_ns, 0);
+    atomic_store(&sl->start_ns, t_stall[t_stall_depth - 1].start);
+}
+static void *stall_watchdog(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        struct timespec ts = { 1, 0 }; nanosleep(&ts, NULL);
+        uint64_t now = stall_mono_ns();
+        for (int i = 0; i < STALL_SLOTS; i++) {
+            uint64_t st = atomic_load(&g_stall[i].start_ns);
+            if (!st || now - st < 2000000000ull) continue;
+            uint64_t lr = atomic_load(&g_stall[i].last_report_ns);
+            if (lr && now - lr < 5000000000ull) continue;
+            /* a java slot stops republishing when its thread dies too: name it for half a minute, then let it rest */
+            if (!strncmp(g_stall[i].label, "java ", 5) && now - st > 30000000000ull) continue;
+            atomic_store(&g_stall[i].last_report_ns, now);
+            bool java = !strncmp(g_stall[i].label, "java ", 5);
+            tl_log_line("stall: thread %s %s %s for %.1fs; java: %s",
+                        g_stall[i].thread[0] ? g_stall[i].thread : "?",
+                        java ? "last seen in" : "in", g_stall[i].label,
+                        (double)(now - st) / 1e9, g_stall[i].frames);
+        }
+    }
+    return NULL;
+}
+static void stall_watchdog_start(void)
+{
+    static _Atomic int once;
+    int exp = 0;
+    if (!atomic_compare_exchange_strong(&once, &exp, 1)) return;
+    pthread_t th; if (pthread_create(&th, NULL, stall_watchdog, NULL) == 0) pthread_detach(th);
+}
+/* Mark a native call (or a library load) as running on this thread; pop when it returns. */
+void tl_stall_push(const char *label)
+{
+    stall_watchdog_start();
+    if (t_stall_depth >= STALL_DEPTH) return;
+    t_stall[t_stall_depth].start = stall_mono_ns();
+    snprintf(t_stall[t_stall_depth].label, sizeof(t_stall[0].label), "%s", label);
+    t_stall_depth++;
+    stall_publish();
+}
+void tl_stall_pop(void)
+{
+    if (t_stall_depth <= 0) return;
+    t_stall_depth--;
+    uint64_t dur = stall_mono_ns() - t_stall[t_stall_depth].start;
+    if (dur > 200000000ull)
+        tl_log_line("slow: %s took %.0fms", t_stall[t_stall_depth].label, (double)dur / 1e6);
+    stall_publish();
+}
+/* The interpreter republishes its position every million instructions: a thread that stops republishing is
+ * blocked outside the interpreter (a monitor, a wait, an unmarked native), and the watchdog names where it
+ * was last seen. A pure-Java infinite loop keeps republishing the same frame. */
+static void stall_publish_java(dvm_method *m, uint32_t pc)
+{
+    stall_watchdog_start();
+    if (t_stall_depth > 0) return;                  /* a native marker owns the slot */
+    if (t_stall_slot < 0) t_stall_slot = atomic_fetch_add(&g_stall_next, 1) % STALL_SLOTS;
+    stall_slot *sl = &g_stall[t_stall_slot];
+    pthread_getname_np(pthread_self(), sl->thread, sizeof(sl->thread));
+    snprintf(sl->label, sizeof(sl->label), "java %s.%s @%u", m->cls->name, m->name, pc);
+    size_t k = 0; sl->frames[0] = 0;
+    int d = t_depth < 8192 ? t_depth : 8192;
+    for (int i = d - 1, n = 0; i >= 0 && n < 6; i--, n++) {
+        dvm_method *fm = t_frames[i];
+        if (!fm) continue;
+        int w = snprintf(sl->frames + k, sizeof(sl->frames) - k, "%s%s.%s", n ? " <- " : "", fm->cls->name, fm->name);
+        if (w < 0 || (size_t)w >= sizeof(sl->frames) - k) break;
+        k += (size_t)w;
+    }
+    atomic_store(&sl->start_ns, stall_mono_ns());
+}
+
 /* The source line of a pc in a method, from its debug info; -1 without one. */
 int dvm_line_of(dvm_method *m, uint32_t pc)
 {
@@ -1139,6 +1259,15 @@ static void *find_jni(dvm_method *m)
     return fn;
 }
 
+/* ART sets a native method's entry point when the method is linked, so reflection handing out artMethod finds
+ * it set. Entry-point scanners (Matrix's JniHook reads the placeholder method's artMethod looking for its own
+ * function pointer) walk the struct for that pointer: leave it unset and the scan runs past the method into
+ * whatever follows. Populate it before any artMethod leaves the interpreter. */
+void dvm_populate_jni(dvm_method *m)
+{
+    if (m && (m->flags & 0x100) && !m->intrinsic) (void)find_jni(m);
+}
+
 /* A call into a JNI function with any number of arguments: x0-x7 and d0-d7 from the arrays, the rest as 8-byte stack slots (the
  * Android ABI), however many there are -- proxygen's HTTPClient.init takes over eighty. Returns x0, and d0 through dret. */
 int64_t tl_dvm_jcall(void *fn, const int64_t *gp, const double *fp, const int64_t *stk, uint64_t nstk, double *dret);
@@ -1232,7 +1361,10 @@ static bool call_native(dvm_method *m, jobj *self, const jvalue *params, jvalue 
         return dvm_throw("java/lang/UnsatisfiedLinkError", "No implementation found for %s.%s%s", m->cls->name, m->name, m->sig);
     }
     if (g_dvm_trace >= 2) tl_log_line("dvm: jni %s.%s%s", m->cls->name, m->name, m->sig);
-    if (tl_a32_is_fn(fn)) return tl_a32_jni_native(fn, m, self, params, ret);
+    char stall_label[512];
+    snprintf(stall_label, sizeof(stall_label), "native %s.%s%s", m->cls->name, m->name, m->sig);
+    tl_stall_push(stall_label);
+    if (tl_a32_is_fn(fn)) { bool ok = tl_a32_jni_native(fn, m, self, params, ret); tl_stall_pop(); return ok; }
     int64_t gp[8]; double fp[8]; int64_t stk[256];
     int ng = 0, nf = 0, ns = 0;
     memset(gp, 0, sizeof(gp)); memset(fp, 0, sizeof(fp));
@@ -1261,6 +1393,7 @@ static bool call_native(dvm_method *m, jobj *self, const jvalue *params, jvalue 
     char rk = m->shorty[0];
     double dr = 0;
     int64_t r = tl_dvm_jcall(fn, gp, fp, stk, (uint64_t)ns, &dr);
+    tl_stall_pop();
     if (rk == 'F' || rk == 'D') {
         union { double d; uint64_t u; } u = { .d = dr };
         if (rk == 'F') ret->i = (int32_t)(uint32_t)u.u; else ret->j = (int64_t)u.u;
@@ -1680,6 +1813,7 @@ static bool interpret(dvm_method *m, uint64_t *regs, jvalue *ret)
     if ((m->flags & 0x20) /* synchronized */) dvm_monitor_enter((m->flags & 8) ? m->cls->jc->mirror : RL(regs, m->regs - m->ins));
 
 dispatch:;
+    { static _Thread_local uint32_t t_insn_tick; if (++t_insn_tick >= (1u << 20)) { t_insn_tick = 0; stall_publish_java(m, pc); } }
     uint16_t w = insns[pc];
     switch (w & 0xFF) {
     case 0x00: {                                                   /* nop, and the data payloads (skipped by size) */

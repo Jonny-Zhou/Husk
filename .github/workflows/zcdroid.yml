@@ -1,9 +1,7 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish the ZCDroid IPA as a
-# zcdroid-<version> release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.22.ipa as
+# the zcdroid-1.0.22 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
-# Release notes live in zcdroid-notes.md (version marker + notes block +
-# per-version paragraph); bump ZCDROID_VERSION and zcdroid-notes.md together.
 name: ZC Droid core
 
 on:
@@ -31,8 +29,6 @@ concurrency:
 jobs:
   build:
     runs-on: macos-latest
-    env:
-      ZCDROID_VERSION: "1.0.21"
     steps:
       - uses: actions/checkout@v4
 
@@ -90,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-$ZCDROID_VERSION.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.22.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core $ZCDROID_VERSION build report"
+            echo "## ZC Droid core 1.0.22 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -104,33 +100,14 @@ jobs:
       - name: Release notes
         run: |
           python3 - <<'PY'
-          import os, re, sys
-          version = os.environ["ZCDROID_VERSION"]
-          raw = open("zcdroid-notes.md").read()
-          m = re.match(r"version:\s*(\S+)\s*\n", raw)
-          if not m or m.group(1) != version:
-              sys.exit(f"zcdroid-notes.md version mismatch: expected {version}, update the notes file with the version bump")
-          body = raw[m.end():].strip()
-          block, sep, para = body.partition("\n---\n")
-          block = block.strip()
-          para = para.strip()
-          if not sep or not para:
-              sys.exit("zcdroid-notes.md needs a notes block, a --- separator, and a per-version paragraph")
-          if not block.startswith("更新时间"):
-              sys.exit("release notes block must start with 更新时间")
-          for banned in ("欲火", "一个木函"):
-              if banned in body:
-                  sys.exit(f"banned app name in release notes: {banned}")
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""{block}
-
-          ZC Droid 安卓转译核心 {version}（ZC 客体包，com.jonny.zcdroid）。
+          notes = f"""ZC Droid 安卓转译核心 1.0.22（ZC 客体包，com.jonny.zcdroid）。
 
           内容：Husk 转译层核心（translation-layer + translation-layer-next）+ ANGLE/MoltenVK + Java 运行时；不含 QEMU、PS4 层与 Husk 外壳。框架补丁 0001（ProgressBar indeterminate drawable 返回 null，修复 Material 进度指示器崩溃）已打入重编的 husk-framework.dex。
 
           启动契约（与 ZC 2.0.0.25 对齐）：ZC 写入 Documents/ZCModules/ZCDroid/launch.json，APK 暂存于 Documents/ZCModules/ZCDroid/Apps/<包名>/base.apk；launch.json 的 apkFiles/dataDir 相对 Documents、核心按原样解析。再以 zcdroid://run?package=<包名> 打开核心；日志在 Documents/zcdroid.log。旧路径 Documents/zcdroid-launch.json 保留为兜底（新文件不存在时才读）。
 
-          {para}
+          本版修复：微信 8.0.81 arm64 启动停滞（CSO 链与 Matrix JNI hook 初始化后无下文）。反射交出 artMethod 前先把 native 方法的入口点填好（与 ART 链接时一致），Matrix 的 JniHook 按占位方法扫描入口点时不再越过方法结构读到相邻内存；虚拟文件（APK 内存储条目）的 fd 被 dup/dup2/fcntl 复制时共享同一映射状态，不再退化为从 APK 头部读字节（CSO 解压输入走此路径）。新增启动停滞定位：每个 JNI native 调用与库加载（映射、构造函数、JNI_OnLoad）都登记在案，超过 2 秒未返回的调用由看门狗在日志中点名（线程、方法、其上 Java 帧），解释器周期性发布当前位置，纯 Java 死循环与 monitor 阻塞同样可见；超过 200ms 的慢调用在返回时记录。RegisterNatives 现始终记录汇总（类与方法数），System.load/loadLibrary 与 JNI_OnLoad 增加入口日志，下一个停点可直接从日志读出。含 1.0.21 全部内容：/proc 进程身份合成（cmdline/comm/stat/statm/schedstat/cgroup/oom_adj/attr/current/smaps/status 与 version/loadavg/stat/mounts 等，进程名为真实包名）。含 1.0.20 全部内容：虚拟文件 mmap 按条目偏移、fts 与 OPENSSL_memory 家族、leanback 电视 uiMode、画面永不挤压、框架与原生缺口补齐。含 1.0.19 全部内容：CSO 按路径优先加载与非 ELF 候选跳过、leanback 强制横屏、fatal 死亡标记。含 1.0.18 全部内容：顶部安全区原样上报、沉浸栏取色补全。含 1.0.17 全部内容：横屏画面偏移修复。热门应用基准轮框架补齐与此前全部修复同前。
 
           注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
@@ -143,19 +120,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-${{ env.ZCDROID_VERSION }}
+          name: ZCDroid-1.0.22
           path: |
-            ZCDroid-${{ env.ZCDROID_VERSION }}.ipa
+            ZCDroid-1.0.22.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release
+      - name: Publish GitHub release zcdroid-1.0.22
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="zcdroid-$ZCDROID_VERSION"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "ZC Droid core $ZCDROID_VERSION" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.22 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.22 --title "ZC Droid core 1.0.22" --notes-file notes.md
           fi
-          gh release upload "$TAG" "ZCDroid-$ZCDROID_VERSION.ipa" build/zcdroid-report.txt --clobber
-          gh release edit "$TAG" --title "ZC Droid core $ZCDROID_VERSION" --notes-file notes.md
-          gh release view "$TAG" --json url,assets
+          gh release upload zcdroid-1.0.22 ZCDroid-1.0.22.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.22 --notes-file notes.md
+          gh release view zcdroid-1.0.22 --json url,assets

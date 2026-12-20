@@ -1215,6 +1215,7 @@ static jobj *make_executable(dvm_method *m)
     jobj *o = dvm_new_object(ec); jvalue *s = dvm_slots(o);
     dvm_class *c = dvm_class_of(ec);
     dvm_field *x;
+    { void dvm_populate_jni(dvm_method *); dvm_populate_jni(m); }   /* artMethod's entry point set, as ART links it */
     if ((x = dvm_find_field(c, "artMethod", false))) s[x->slot] = J((int64_t)(uintptr_t)m);
     if ((x = dvm_find_field(c, "declaringClass", false))) s[x->slot] = L(m->cls->jc->mirror);
     if ((x = dvm_find_field(c, "declaringClassOfOverriddenMethod", false))) s[x->slot] = L(m->cls->jc->mirror);
@@ -2182,6 +2183,7 @@ NAT(System_loadLibrary)
     const char *n = tl_jni_string(a[0].l);
     if (!n) return npe("libname");
     char base[300]; snprintf(base, sizeof(base), "lib%s.so", n);
+    tl_log_line("javaapp: System.loadLibrary(%s) ...", base);
     if (!tl_dvm_load_library(base)) { tl_log_line("javaapp: System.loadLibrary(%s) FAILED", base); return dvm_throw("java/lang/UnsatisfiedLinkError", "dlopen failed: library \"%s\" not found", base); }
     tl_log_line("javaapp: System.loadLibrary(%s) ok", base);
     return !tl_jni_pending();
@@ -2191,6 +2193,7 @@ NAT(System_load)
     (void)self; (void)ret;
     const char *n = tl_jni_string(a[0].l);
     if (!n) return npe("path");
+    tl_log_line("javaapp: System.load(%s) ...", n);
     if (!tl_dvm_load_library(n)) { tl_log_line("javaapp: System.load(%s) FAILED", n); return dvm_throw("java/lang/UnsatisfiedLinkError", "dlopen failed: library \"%s\" not found", n); }
     tl_log_line("javaapp: System.load(%s) ok", n);
     return !tl_jni_pending();

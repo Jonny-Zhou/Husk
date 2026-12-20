@@ -524,6 +524,8 @@ static void v8_jitless(tl_lib *L, const char *base)
     set_flags("--jitless");
     tl_log_line("jni: %s carries V8: told to run without its JIT (--jitless)", base);
 }
+void tl_stall_push(const char *label);
+void tl_stall_pop(void);
 static bool load_native_library(const char *base)
 {
     const char *leaf = strrchr(base, '/');
@@ -531,9 +533,13 @@ static bool load_native_library(const char *base)
     /* System.loadLibrary("libc") becomes liblibc.so; treat that as the system libc. */
     if (!strcmp(leaf, "liblibc.so")) leaf = "libc.so";
     if (tl_bionic_is_system_lib(leaf)) return true;
+    char stall_label[320];
+    snprintf(stall_label, sizeof(stall_label), "load %s (map+constructors)", base);
+    tl_stall_push(stall_label);
     tl_lib *L = tl_ld_load(base);
-    if (!L) return false;
+    if (!L) { tl_stall_pop(); return false; }
     tl_ld_init(L);
+    tl_stall_pop();
     pthread_mutex_lock(&g_onload_mu);
     bool first = true;
     for (int i = 0; i < g_nonload; i++) if (g_onload_done[i] == L) first = false;
@@ -552,9 +558,13 @@ static bool load_native_library(const char *base)
             pthread_mutex_unlock(&g_onload_mu);
         }
         if (onload) {
+            tl_log_line("jni: %s JNI_OnLoad enter", base);
+            snprintf(stall_label, sizeof(stall_label), "JNI_OnLoad %s", base);
+            tl_stall_push(stall_label);
             int32_t ver = tl_a32_is_fn((void *)onload)
                 ? tl_a32_jni_onload(owner ? owner : L)
                 : onload(tl_jni_vm(), NULL);
+            tl_stall_pop();
             tl_log_line("jni: %s JNI_OnLoad -> %#x", base, ver);
         }
     }

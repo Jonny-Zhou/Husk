@@ -1125,6 +1125,10 @@ static int32_t jni_RegisterNatives(void *env, jo cls, const native_method *m, in
     }
     pthread_mutex_unlock(&g_lock);
     __atomic_add_fetch(&g_natives_generation, 1, __ATOMIC_RELEASE);
+    /* always-on summary: post-JNI_OnLoad registration is where several startup stalls hid (the per-method
+     * detail stays behind TRACE) */
+    tl_log_line("jni: RegisterNatives %s: %d method%s%s%s", given->name, (int)n, n == 1 ? "" : "s",
+                n > 0 ? ", first " : "", n > 0 ? m[0].name : "");
     return 0;
 }
 int32_t tl_jni_register_one(jobj *cls, const char *name, const char *sig, void *fn)
