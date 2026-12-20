@@ -342,9 +342,11 @@ static void cmsg_from_host(struct msghdr *m, guest_msghdr *g)
             if (h->cmsg_level == SOL_SOCKET) {
                 if (h->cmsg_type == SCM_RIGHTS) gtype = G_SCM_RIGHTS;
                 else if (h->cmsg_type == SCM_TIMESTAMP) gtype = G_SCM_TIMESTAMP;
-                else if (h->cmsg_type == SCM_CREDS && dlen >= sizeof(struct cmsgcred)) {
-                    const struct cmsgcred *cc = (const struct cmsgcred *)data;
-                    int32_t u[3] = { (int32_t)cc->cmcred_pid, (int32_t)cc->cmcred_uid, TL_APP_UID };
+                else if (h->cmsg_type == SCM_CREDS && dlen >= 12) {
+                    /* Darwin has no struct cmsgcred; its SCM_CREDS payload (sockcred)
+                     * starts with pid/uid/gid like Linux's, which is all we forward. */
+                    const int32_t *cc = (const int32_t *)data;
+                    int32_t u[3] = { cc[0], cc[1], TL_APP_UID };
                     memcpy(creds, u, sizeof(u));
                     gdata = creds; glen = sizeof(u); gtype = G_SCM_CREDENTIALS;
                 }
