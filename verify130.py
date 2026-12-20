@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 """ZC Droid core 1.0.30 static verification (1.0.29 checks carried over, adjusted where 1.0.30 supersedes them).
 
-1.0.30 regression line: MarcoTV and Cows Vs Aliens wedged at the host
-loading overlay on 1.0.29 (MarcoTV opened on 1.0.28). Leading root:
-1.0.29 released the app thread and ran three prewarm workers doing
-concurrent <clinit> beside it; concurrent class initialisation can
-form a permanent class-init cycle (each thread holding one class and
-waiting on the other's), and dvm_ensure_init's wait had no cycle
-breaking. 1.0.30: prewarm is sequential and completes before the app
-thread is released (still overlapped with the JIT claim); the
-class-init wait detects a cycle back to the waiting thread and breaks
-it (proceed partially initialised, as same-thread reentry does);
-proto_sig_cached publication is CAS-based (the 1.0.29 fill raced on
-the array allocation); web-visible content counts as a first frame
-and the host lifts the loading overlay if swaps complete without a
-content signal.
+1.0.30 regression line: every APK wedged at the host loading overlay
+on 1.0.29 (device log zcdroid-a369da6a.log: boot stages stop after
+dvm-open; "dvm: start (jit xmem open=0)"; "art: fopen
+/tmp/.husk-libart.so failed"; render thread presents only the
+initial clear, frames=0, swap completed=1). Log-confirmed root:
+tl_art_init waited passively for tl_xmem_is_open(), but the flag
+only turns true inside tl_xmem_open, whose callers are the library
+loader and art_init's own libart load -- a self-deadlock parking
+the prepare thread in finish_start for the full 45 s bound, so
+runtime_state never became 1 and app_main never left its gate.
+Contributing: tl_data_dir() was still "/tmp" during prepare
+(tl_set_data_dir ran in tl_javaapp_start), so the libart write hit
+the sandbox-denied path first; and neither wait was stall-named,
+so the log showed no stall lines. 1.0.30: art_init opens xmem
+actively with retries; java_boot_run sets the data dir first; a
+boot-complete gate replaces the tl_dvm_running() shortcut; both
+waits are stall-named. Hardening from the same round: prewarm is
+sequential and completes before release (concurrent <clinit> can
+form a permanent class-init cycle; dvm_ensure_init now also breaks
+such cycles); proto_sig_cached publication is CAS-based;
+web-visible content counts as a first frame and the host lifts
+the loading overlay if swaps complete without a content signal;
+URLConnection connect() gets finite default timeouts (5 s/10 s)
+when the app set none (Cows Vs Aliens main-thread update check
+against a dead server).
 
 WeChat/JniHook stall line (this file's first section): WeChat loads
 libmatrix-jnihook.so, JNI_OnLoad succeeds ("Hidden API restrictions
@@ -620,7 +631,7 @@ template = read(os.path.join(ROOT, "scripts", "zcdroid_version_template.json"))
 # --- version surfaces 1.0.30 / build 31
 check("130 version plist", "<string>1.0.30</string>" in info_plist and "<string>31</string>" in info_plist)
 check("130 version package", '"1.0.30"' in package_sh and '"build": 31' in package_sh and "1.0.29" not in package_sh)
-check("130 version workflow", "zcdroid-1.0.30" in workflow and "ZCDroid-1.0.30.ipa" in workflow and "1.0.29" not in workflow.replace("保留 1.0.29", "").replace("1.0.29 已知", "").replace("回滚 1.0.28", "").replace("1.0.29 的框架类预热", ""))
+check("130 version workflow", "zcdroid-1.0.30" in workflow and "ZCDroid-1.0.30.ipa" in workflow and "1.0.29" not in workflow.replace("保留 1.0.29", "").replace("1.0.29 已知", "").replace("回滚 1.0.28", "").replace("1.0.29 回归", ""))
 check("130 version template", '"latest":"1.0.30"' in template and '"build":31' in template)
 
 # --- boot clock + stage lines (one clock, Swift and native)
@@ -742,6 +753,13 @@ check("130 init wait still named", 'snprintf(label, sizeof(label), "class-init w
 check("130 web content is first frame", "bool content = drew || fresh || app_fresh || tl_web_any_visible();" in droid)
 check("130 overlay fallback", "first-frame fallback: swaps completing" in tlview and "tl_egl_swap_completed() >= 3" in tlview)
 check("130 watchdog still owns wedge", "tl_egl_swap_completed() <= 1" in tlview and "startup failure: no first frame in 45s" in tlview)
+art_c = read(os.path.join(TL, "husk-tl-art.c"))
+check("130 art opens xmem actively", "if (tl_xmem_open(768u << 20, err, sizeof(err))) break;" in art_c and "while (!tl_xmem_is_open() && tl_boot_elapsed_ms() - waited_from < 45000) usleep(50000);" not in art_c)
+check("130 art wait named", 'tl_stall_wait_begin("jit mapping for libart")' in art_c)
+check("130 data dir before boot", "tl_set_data_dir(data_dir)" in unity)
+check("130 boot-complete gate", "g_java_boot_state" in unity and "java boot in flight" in unity and "if (tl_dvm_running()) { tl_javaapp_set_runtime_state(1); return true; }" not in unity)
+check("130 runtime gate named", 'tl_stall_wait_begin("runtime-ready gate")' in droid)
+check("130 urlconnection default timeouts", "URLConnection default timeouts applied (connect 5s, read 10s)" in dvm and '"java/net/URLConnection"' in dvm and '"connectTimeout", "I"' in dvm)
 
 print(f"\n{passes} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)

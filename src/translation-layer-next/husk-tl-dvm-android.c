@@ -1551,8 +1551,15 @@ static void *app_main(void *arg)
     pthread_setname_np("main");
     {
         long tl_boot_elapsed_ms(void);
+        void tl_stall_wait_begin(const char *);
+        void tl_stall_wait_end(void);
         long from = tl_boot_elapsed_ms();
+        /* named wait (1.0.30): the 1.0.29 device log showed frames=0
+         * with no stall lines at all while this gate and the prepare
+         * thread's JIT wait parked invisibly */
+        tl_stall_wait_begin("runtime-ready gate");
         while (atomic_load(&A.runtime_state) == 0 && tl_boot_elapsed_ms() - from < 60000) usleep(2000);
+        tl_stall_wait_end();
         if (atomic_load(&A.runtime_state) != 1) {
             tl_log_line("javaapp: the Dalvik runtime did not become ready (state=%d after %ldms)", atomic_load(&A.runtime_state), tl_boot_elapsed_ms() - from);
             snprintf(A.fatal_reason, sizeof(A.fatal_reason), "java runtime failed to start");

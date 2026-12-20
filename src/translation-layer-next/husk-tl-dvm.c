@@ -1448,6 +1448,31 @@ bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
             tl_jni_clear(); if (saved) tl_jni_set_pending(saved);
         }
     }
+    /* Default HTTP timeouts (1.0.30): libcore leaves URLConnection's
+     * connect/read timeouts at 0 (infinite) unless the app sets them.
+     * Old apps that check for updates on the main thread against
+     * long-dead servers then wedge the whole app before its first
+     * frame (Cows Vs Aliens' CheckForUpdate against xmgames.ca). At
+     * connect() time, give an unset timeout a finite default --
+     * 5 s to connect, 10 s to read -- so the request fails the way
+     * the app's own error handling expects instead of never
+     * returning. An app that set either timeout keeps its values. */
+    if (self && !strcmp(m->name, "connect") && !strcmp(m->sig, "()V")) {
+        for (dvm_class *c = dvm_class_of(dvm_object_class(self)); c; c = c->super) {
+            if (!strcmp(c->name, "java/net/URLConnection")) {
+                jvalue ct = tl_jni_get_field(self, "connectTimeout", "I");
+                jvalue rt = tl_jni_get_field(self, "readTimeout", "I");
+                if (ct.i == 0 || rt.i == 0) {
+                    if (ct.i == 0) { jvalue v; v.j = 0; v.i = 5000; tl_jni_set_field(self, "connectTimeout", "I", v); }
+                    if (rt.i == 0) { jvalue v; v.j = 0; v.i = 10000; tl_jni_set_field(self, "readTimeout", "I", v); }
+                    static atomic_int net_logged;
+                    if (atomic_fetch_add(&net_logged, 1) < 5)
+                        tl_log_line("net: URLConnection default timeouts applied (connect 5s, read 10s) for %s", dvm_object_class(self)->name);
+                }
+                break;
+            }
+        }
+    }
     bool ok = dvm_call_inner(m, self, params, ret);
     t_depth--;
     return ok;

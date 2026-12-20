@@ -263,10 +263,40 @@ static bool manifest_launcher_activity(const char *apk, const char *package, cha
 static atomic_int g_java_prepare_state;   /* 0 idle, 1 running, 2 done */
 static bool g_java_prepare_ok;
 static char g_java_prepare_data[1200];
+static atomic_int g_java_boot_state;      /* 0 idle, 1 booting, 2 done (1.0.30 boot-complete gate) */
+static atomic_int g_java_boot_ok;
 
 static bool java_boot_run(const char *data_dir)
 {
-    if (tl_dvm_running()) { tl_javaapp_set_runtime_state(1); return true; }
+    /* The data dir must be known before finish_start writes libart.so
+     * (1.0.30): tl_data_dir() falls back to "/tmp" until
+     * tl_javaapp_start sets it, and the guest sandbox refuses writes
+     * there ("art: fopen /tmp/.husk-libart.so failed: Operation not
+     * permitted" on device). Set it here, where both the prepare
+     * thread and the inline launch path pass through. */
+    { void tl_set_data_dir(const char *); if (data_dir && data_dir[0]) tl_set_data_dir(data_dir); }
+    /* Boot-complete gate (1.0.30): tl_dvm_running() turns true at the
+     * top of finish_start, long before natives load, so it must never
+     * release the app thread by itself. A second caller waits for the
+     * boot in flight to finish and takes its result; only a completed
+     * boot releases the gate. */
+    {
+        int expected = 0;
+        if (!atomic_compare_exchange_strong(&g_java_boot_state, &expected, 1)) {
+            long tl_boot_elapsed_ms(void);
+            void tl_stall_wait_begin(const char *);
+            void tl_stall_wait_end(void);
+            long from = tl_boot_elapsed_ms();
+            tl_stall_wait_begin("java boot in flight");
+            while (atomic_load(&g_java_boot_state) != 2 && tl_boot_elapsed_ms() - from < 60000) usleep(2000);
+            tl_stall_wait_end();
+            if (atomic_load(&g_java_boot_state) == 2) return atomic_load(&g_java_boot_ok) != 0;
+            tl_log_line("java: boot in flight did not finish in 60s; failing the launch");
+            tl_javaapp_set_runtime_state(2);
+            return false;
+        }
+        /* this call owns the boot; every exit below publishes g_java_boot_state=2 */
+    }
     const char *r = g_java_root;
     static char paths[20][1200];
     const char *boot[20];
@@ -279,8 +309,8 @@ static bool java_boot_run(const char *data_dir)
     snprintf(v, sizeof(v), "%s", data_dir); setenv("ANDROID_ROOT", v, 1);
     snprintf(v, sizeof(v), "%s", data_dir); setenv("ANDROID_DATA", v, 1);
     tl_jni_init();
-    if (!tl_dvm_open_boot(boot, nb)) { tl_log_line("java: the runtime did not start"); tl_javaapp_set_runtime_state(2); return false; }
-    if (!tl_dvm_finish_start()) { tl_log_line("java: the runtime did not start"); tl_javaapp_set_runtime_state(2); return false; }
+    if (!tl_dvm_open_boot(boot, nb)) { tl_log_line("java: the runtime did not start"); tl_javaapp_set_runtime_state(2); atomic_store(&g_java_boot_state, 2); return false; }
+    if (!tl_dvm_finish_start()) { tl_log_line("java: the runtime did not start"); tl_javaapp_set_runtime_state(2); atomic_store(&g_java_boot_state, 2); return false; }
     snprintf(v, sizeof(v), "%s/com.android.i18n/lib64", r); tl_ld_add_search_dir(v);
     snprintf(v, sizeof(v), "%s/com.android.conscrypt/lib64", r); tl_ld_add_search_dir(v);
     snprintf(v, sizeof(v), "%s/com.android.art/lib64", r);
@@ -301,6 +331,8 @@ static bool java_boot_run(const char *data_dir)
     tl_dvm_prewarm_hot();
     tl_javaapp_set_runtime_state(1);
     tl_log_line("boot: stage=engine-running t=%ldms", tl_boot_elapsed_ms());
+    atomic_store(&g_java_boot_ok, 1);
+    atomic_store(&g_java_boot_state, 2);
     return true;
 }
 

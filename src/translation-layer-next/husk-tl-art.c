@@ -1343,16 +1343,33 @@ void tl_art_init(void)
         if (!art_write_libart(g_libart_path)) { tl_log_line("art: could not write libart.so"); return; }
     }
     atomic_store(&g_art_ready, 1);
-    /* The libart stub executes from the JIT dual mapping (1.0.29): when
-     * the runtime is prepared ahead of the JIT claim, wait for the
-     * mapping instead of failing the load and leaving hook frameworks
-     * without ART symbols for the whole run. The wait is bounded; on
-     * timeout the load proceeds and fails exactly as it did before. */
+    /* The libart stub executes from the JIT dual mapping. When the
+     * runtime is prepared ahead of the JIT claim the mapping is not
+     * there yet -- but waiting passively for it deadlocks (1.0.29
+     * device regression): tl_xmem_is_open only turns true inside
+     * tl_xmem_open, whose callers are the library loader and this
+     * load, so a passive wait parks the prepare thread for the full
+     * bound, the runtime never becomes ready, and the app's main
+     * thread never leaves its gate (MarcoTV/Cows stuck at the loading
+     * overlay, frames=0, swap completed=1). Open actively instead:
+     * tl_xmem_open fails fast before the claim lands and succeeds
+     * after it, so retrying it is the wait -- bounded at 45 s, after
+     * which the load proceeds and fails exactly as it did before
+     * 1.0.29. */
     {
+        bool tl_xmem_open(size_t, char *, size_t);
         bool tl_xmem_is_open(void);
         long tl_boot_elapsed_ms(void);
+        void tl_stall_wait_begin(const char *);
+        void tl_stall_wait_end(void);
         long waited_from = tl_boot_elapsed_ms();
-        while (!tl_xmem_is_open() && tl_boot_elapsed_ms() - waited_from < 45000) usleep(50000);
+        if (!tl_xmem_is_open()) tl_stall_wait_begin("jit mapping for libart");
+        while (!tl_xmem_is_open() && tl_boot_elapsed_ms() - waited_from < 45000) {
+            char err[160];
+            if (tl_xmem_open(768u << 20, err, sizeof(err))) break;
+            usleep(50000);
+        }
+        tl_stall_wait_end();
         if (tl_xmem_is_open() && tl_boot_elapsed_ms() - waited_from >= 100)
             tl_log_line("art: waited %ldms for the JIT mapping before loading libart.so", tl_boot_elapsed_ms() - waited_from);
     }
