@@ -145,7 +145,7 @@ with zipfile.ZipFile(ipa) as z:
         fail(f"bundle id {info.get('CFBundleIdentifier')}")
     if info.get("CFBundleShortVersionString") != "1.0.35":
         fail(f"version {info.get('CFBundleShortVersionString')}")
-    if info.get("CFBundleVersion") != "35":
+    if info.get("CFBundleVersion") != "36":
         fail(f"build {info.get('CFBundleVersion')}")
     if info.get("ZCDroidContractVersion") != 1:
         fail(f"contract version {info.get('ZCDroidContractVersion')}")

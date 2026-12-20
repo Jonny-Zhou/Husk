@@ -119,6 +119,7 @@ check("<string>36</string>" in text("src/app/ZCDroid/Info.plist"), "Info.plist b
 pkg = text("scripts/zcdroid_package.sh")
 check(pkg.count("1.0.35") >= 4 and "1.0.34" not in pkg, "package script on 1.0.35")
 check('manifest.get("build") != 36' in pkg, "manifest build gate 36")
+check('info.get("CFBundleVersion") != "36"' in pkg, "plist build gate 36")
 wf = text(".github/workflows/zcdroid.yml")
 check("更新版本：1.0.35" in wf, "release notes first line")
 check("zcdroid-1.0.35" in wf, "release tag 1.0.35")
