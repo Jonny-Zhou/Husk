@@ -109,7 +109,7 @@ jobs:
 
           本版修复：微信 8.0.81 arm64 启动崩溃（续 1.0.19 的 CSO 占位修复）——APK 内存储型条目（libapp.$cso.so 等）的虚拟文件被 mmap 时，核心按访客偏移直接映射 APK 文件，映射到的是 APK 头部字节而非条目内容，CSO 解压读到垃圾数据致初始化失败；现虚拟文件 mmap 按条目偏移映射，越界部分零填充。libwechatcommon 全局导入的 fts 目录遍历（fts_open/read/set/close）此前未实现（空桩返回 NULL），现按 bionic 布局实现；补 OPENSSL_memory_alloc/free/get_size 与 close_range。dlopen 与 System.load/loadLibrary 失败现始终记录路径与原因，启动停点可直接从日志定位。MarcoTV 等 TV（leanback）应用现同时获得横屏表面与电视 uiMode（UI_MODE_TYPE_TELEVISION，含 UiModeManager 与 leanback 系统特性），渲染 TV 界面而非手机界面。画面呈现永不挤压：横屏表面在竖屏窗口中旋转填充（表面为窗口转置，旋转精确无变形），不再拉伸挤压；传感器应用取窗口形状（窗口模式下设备方向与窗口形状不一致时不再误判横屏）；活动方向按活动应用——回到前一活动时重新应用其方向，横屏活动结束不再锁死横屏（ES 文件管理器图标被压扁的根源）。含 1.0.19 全部内容：CSO 按路径优先加载与非 ELF 候选跳过、leanback 强制横屏、fatal 死亡标记与退出码 70、框架小缺口（Unsafe.copyMemory、CopyOnWriteArray.start/end、RecentTaskInfo.isRunning）。含 1.0.18 全部内容：顶部安全区原样上报、沉浸栏取色补全。含 1.0.17 全部内容：横屏画面偏移修复、信箱模式不改窗口尺寸。热门应用基准轮框架补齐与此前全部修复同前。
 
-注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
+          注意：本版未经真机测试（CI 构建通过，窗口尺寸/触摸/JIT 需 ZC 真机验证）。
 
           构建报告：
           ```
