@@ -328,13 +328,17 @@ public final class ResTable {
     /** The device's configuration, and Android's rules for which resource configuration suits it best. */
     public static final class Config {
         static final int MCC = 0, MNC = 1, LANG = 2, COUNTRY = 3, ORIENTATION = 4, TOUCH = 5, DENSITY = 6, KEYBOARD = 7, NAV = 8, INPUT = 9,
-            SCREEN_W = 10, SCREEN_H = 11, SDK = 12, LAYOUT = 13, UIMODE = 14, SMALLEST_W = 15, WIDTH_DP = 16, HEIGHT_DP = 17, LAYOUT2 = 18, COLOR = 19, N = 20;
+            SCREEN_W = 10, SCREEN_H = 11, SDK = 12, LAYOUT = 13, UIMODE = 14, SMALLEST_W = 15, WIDTH_DP = 16, HEIGHT_DP = 17, LAYOUT2 = 18, COLOR = 19, SCRIPT = 20, N = 21;
         final int[] d = new int[N];
         static void read(ByteBuffer b, int o, int[] c) {
             int size = b.getInt(o);
             java.util.Arrays.fill(c, 0);
             if (size >= 8) { c[MCC] = b.getShort(o + 4) & 0xffff; c[MNC] = b.getShort(o + 6) & 0xffff; }
             if (size >= 12) { c[LANG] = b.getShort(o + 8) & 0xffff; c[COUNTRY] = b.getShort(o + 10) & 0xffff; }
+            /* BCP 47 script (zh-Hans vs zh-Hant) at +36 (1.0.32): without
+               it both scripts matched a zh device and the wrong one
+               could win a label. */
+            if (size >= 40) c[SCRIPT] = b.getInt(o + 36);
             if (size >= 16) { c[ORIENTATION] = b.get(o + 12) & 255; c[TOUCH] = b.get(o + 13) & 255; c[DENSITY] = b.getShort(o + 14) & 0xffff; }
             if (size >= 20) { c[KEYBOARD] = b.get(o + 16) & 255; c[NAV] = b.get(o + 17) & 255; c[INPUT] = b.get(o + 18) & 255; }
             if (size >= 24) { c[SCREEN_W] = b.getShort(o + 20) & 0xffff; c[SCREEN_H] = b.getShort(o + 22) & 0xffff; }
@@ -348,6 +352,12 @@ public final class ResTable {
          *  selection and Configuration.screenLayout can never name different buckets for the same window. */
         public Config(String lang, String country, int widthDp, int heightDp, int densityDpi, boolean night, int sdk, int screenLayout) {
             d[LANG] = pack(lang); d[COUNTRY] = pack(country);
+            /* The device's script: zh-Hans-CN reads Hans, zh-TW/HK/MO
+               reads Hant (1.0.32). */
+            if ("zh".equals(lang)) {
+                String s = ("TW".equals(country) || "HK".equals(country) || "MO".equals(country)) ? "Hant" : "Hans";
+                d[SCRIPT] = s.charAt(0) | s.charAt(1) << 8 | s.charAt(2) << 16 | s.charAt(3) << 24;
+            }
             d[ORIENTATION] = widthDp > heightDp ? 2 : 1;
             d[TOUCH] = 3; d[DENSITY] = densityDpi; d[KEYBOARD] = 1; d[NAV] = 1;
             d[SDK] = sdk;
@@ -362,6 +372,7 @@ public final class ResTable {
         /** Whether a resource configuration can be used on this device at all. */
         boolean matches(int[] c) {
             if (c[LANG] != 0 && c[LANG] != d[LANG]) return false;
+            if (c[SCRIPT] != 0 && d[SCRIPT] != 0 && c[SCRIPT] != d[SCRIPT]) return false;
             if (c[COUNTRY] != 0 && c[COUNTRY] != d[COUNTRY]) return false;
             if (c[MCC] != 0 || c[MNC] != 0) return false;
             if (c[ORIENTATION] != 0 && c[ORIENTATION] != d[ORIENTATION]) return false;
@@ -394,6 +405,7 @@ public final class ResTable {
         /** Whether configuration a suits the device better than b (both match). */
         boolean isBetter(int[] a, int[] b) {
             if (a[LANG] != b[LANG]) return a[LANG] != 0;
+            if (a[SCRIPT] != b[SCRIPT]) return a[SCRIPT] != 0;
             if (a[COUNTRY] != b[COUNTRY]) return a[COUNTRY] != 0;
             if ((a[LAYOUT] & 0xc0) != (b[LAYOUT] & 0xc0)) return (a[LAYOUT] & 0xc0) != 0;
             if (a[SMALLEST_W] != b[SMALLEST_W]) return a[SMALLEST_W] > b[SMALLEST_W];

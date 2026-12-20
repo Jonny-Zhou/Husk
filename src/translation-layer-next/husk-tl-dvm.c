@@ -102,35 +102,44 @@ static void proto_sig(const dvm_dex *d, uint32_t pi, char *out, size_t n, char *
  * work on the cold path. The cached strings are never freed or mutated
  * (method sig/shorty pointers were already treated as immortal).
  *
- * Publication is CAS-based (1.0.30): the 1.0.29 fill raced -- two threads
- * could both see psig NULL and allocate, and a reader that saw psig set
- * but pshorty not yet allocated wrote through a NULL array. Here the
- * three arrays are allocated into locals and psig is CAS-published last
- * (pshorty/pnparams stored before it, so an acquire load that sees psig
- * sees them); each proto's sig is likewise CAS-published, the loser
- * freeing its duplicate instead of overwriting the winner's shorty. */
+ * Publication is a single CAS (1.0.32): the 1.0.30 three-array
+ * publish stored pshorty/pnparams into the dex before CAS-publishing
+ * psig, so a racing loser's free() could release the very arrays
+ * d->pshorty pointed at -- a use-after-free under MT's multi-threaded
+ * method-resolution storm. Here the three arrays live in one
+ * proto_cache built into a local and CAS-published as one pointer;
+ * a loser frees only its own unpublished struct. Each proto's sig
+ * is likewise CAS-published, the loser freeing its duplicate. */
+struct proto_cache { const char **sig, **shorty; int *nparams; };
 static void proto_sig_cached(dvm_dex *d, uint32_t pi, const char **sig, const char **shorty, int *nparams)
 {
     if (pi >= d->nproto) { *sig = "()V"; *shorty = "V"; if (nparams) *nparams = 0; return; }
-    if (!__atomic_load_n(&d->psig, __ATOMIC_ACQUIRE)) {
-        const char **psig = calloc(d->nproto, sizeof(*psig));
-        const char **pshorty = calloc(d->nproto, sizeof(*pshorty));
-        int *pnparams = calloc(d->nproto, sizeof(*pnparams));
-        if (!psig || !pshorty || !pnparams) {   /* allocation failed: uncached build, as before 1.0.29 */
-            free(psig); free(pshorty); free(pnparams);
+    struct proto_cache *pc = __atomic_load_n(&d->pcache, __ATOMIC_ACQUIRE);
+    if (!pc) {
+        struct proto_cache *mine = malloc(sizeof(*mine));
+        if (mine) {
+            mine->sig = calloc(d->nproto, sizeof(*mine->sig));
+            mine->shorty = calloc(d->nproto, sizeof(*mine->shorty));
+            mine->nparams = calloc(d->nproto, sizeof(*mine->nparams));
+            if (!mine->sig || !mine->shorty || !mine->nparams) { free(mine->sig); free(mine->shorty); free(mine->nparams); free(mine); mine = NULL; }
+        }
+        if (!mine) {   /* allocation failed: uncached build, as before 1.0.29 */
             char sg[8192], sh[300]; int np = 0;
             proto_sig(d, pi, sg, sizeof(sg), sh, sizeof(sh), &np);
             *sig = strdup(sg); *shorty = strdup(sh); if (nparams) *nparams = np;
             return;
         }
-        d->pshorty = pshorty;
-        d->pnparams = pnparams;
-        const char **expected = NULL;
-        if (!__atomic_compare_exchange_n(&d->psig, &expected, psig, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-            free(psig); free(pshorty); free(pnparams);   /* another thread published first */
+        struct proto_cache *expected = NULL;
+        if (__atomic_compare_exchange_n(&d->pcache, &expected, mine, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            pc = mine;
+        } else {
+            free(mine->sig); free(mine->shorty); free(mine->nparams); free(mine);   /* unpublished: safe to free */
+            pc = expected;
+            static int race_said;
+            if (!race_said) { race_said = 1; tl_log_line("dvm: proto cache race on %s (loser freed unpublished)", d->name); }
         }
     }
-    const char *s = __atomic_load_n(&d->psig[pi], __ATOMIC_ACQUIRE);
+    const char *s = __atomic_load_n(&pc->sig[pi], __ATOMIC_ACQUIRE);
     if (!s) {
         char sg[8192], sh[300];
         int np = 0;
@@ -140,10 +149,10 @@ static void proto_sig_cached(dvm_dex *d, uint32_t pi, const char **sig, const ch
          * an acquire reader that sees sig sees them too. A racing fill
          * writes its own identical copies to the same slots; whichever
          * CAS wins, the slots hold a valid copy (the loser's leaks). */
-        d->pshorty[pi] = my_shorty;
-        d->pnparams[pi] = np;
+        pc->shorty[pi] = my_shorty;
+        pc->nparams[pi] = np;
         const char *expected = NULL;
-        if (__atomic_compare_exchange_n(&d->psig[pi], &expected, my_sig, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        if (__atomic_compare_exchange_n(&pc->sig[pi], &expected, my_sig, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
             s = my_sig;
         } else {
             free(my_sig);
@@ -151,8 +160,8 @@ static void proto_sig_cached(dvm_dex *d, uint32_t pi, const char **sig, const ch
         }
     }
     *sig = s;
-    *shorty = d->pshorty[pi];
-    if (nparams) *nparams = d->pnparams[pi];
+    *shorty = pc->shorty[pi];
+    if (nparams) *nparams = pc->nparams[pi];
 }
 
 /* ---- the class index: every class any DEX defines, first definition wins (boot class path first) */
@@ -162,16 +171,31 @@ typedef struct cdef { const char *name; dvm_dex *dex; uint32_t def; struct cdef 
 static cdef *g_cdefs[CBUCKETS];
 static uint32_t hstr(const char *s) { uint32_t h = 2166136261u; while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; } return h; }
 
-static cdef *cdef_find(const char *name)
+/* The class index is written by dex_add (prepare thread at boot,
+   launch thread for the app, any thread at run time) and read by
+   every class lookup: a rwlock makes publication safe (1.0.32;
+   MT's 32k-class dex_add raced prewarm's lookups and the boot-dex
+   boundary). Lock order: the JNI link lock, then this one;
+   dex_add takes only this one. */
+static pthread_rwlock_t g_cdef_lock = PTHREAD_RWLOCK_INITIALIZER;
+static cdef *cdef_find_locked(const char *name)
 {
     for (cdef *c = g_cdefs[hstr(name) % CBUCKETS]; c; c = c->next) if (!strcmp(c->name, name)) return c;
     return NULL;
+}
+static cdef *cdef_find(const char *name)
+{
+    pthread_rwlock_rdlock(&g_cdef_lock);
+    cdef *c = cdef_find_locked(name);
+    pthread_rwlock_unlock(&g_cdef_lock);
+    return c;
 }
 
 static bool dex_add(const uint8_t *b, size_t size, const char *label)
 {
     if (size < 0x70 || memcmp(b, "dex\n", 4)) { tl_log_line("dvm: %s is not a DEX file", label); return false; }
-    if (g_ndex >= 256) return false;
+    pthread_rwlock_wrlock(&g_cdef_lock);
+    if (g_ndex >= 256) { pthread_rwlock_unlock(&g_cdef_lock); return false; }
     dvm_dex *d = calloc(1, sizeof(*d));
     d->b = b; d->size = size;
     d->nstr = rd32(b + 0x38); d->str_off = rd32(b + 0x3c);
@@ -190,11 +214,11 @@ static bool dex_add(const uint8_t *b, size_t size, const char *label)
     for (uint32_t i = 0; i < d->ncls; i++) {
         const char *desc = dex_type(d, rd32(b + d->cls_off + 32 * i));
         char name[512]; desc_to_name(desc, name, sizeof(name));
-        if (cdef_find(name)) {
+        if (cdef_find_locked(name)) {
             /* a run-time loader's class named like one already defined: its own, in its namespace (name@ns) */
             if (!d->ns) continue;
             char key[540]; snprintf(key, sizeof(key), "%s@%d", name, d->ns);
-            if (cdef_find(key)) continue;
+            if (cdef_find_locked(key)) continue;
             snprintf(name, sizeof(name), "%s", key);
         }
         cdef *c = malloc(sizeof(*c));
@@ -204,6 +228,7 @@ static bool dex_add(const uint8_t *b, size_t size, const char *label)
         added++;
     }
     g_dex[g_ndex++] = d;
+    pthread_rwlock_unlock(&g_cdef_lock);
     tl_log_line("dvm: %s: %u classes (%d new)", label, d->ncls, added);
     return true;
 }
@@ -215,7 +240,7 @@ static char *g_cp[64]; static int g_ncp, g_nboot_cp;
 int tl_dvm_class_path(const char **out, int max) { int n = g_ncp < max ? g_ncp : max; for (int i = 0; i < n; i++) out[i] = g_cp[i]; return n; }
 static bool open_path(const char *path)
 {
-    { size_t pl = strlen(path); if (pl > 4 && strcmp(path + pl - 4, ".dex") && g_ncp < 64) { bool dup = false; for (int i = 0; i < g_ncp && !dup; i++) dup = !strcmp(g_cp[i], path); if (!dup) g_cp[g_ncp++] = strdup(path); } }
+    { size_t pl = strlen(path); if (pl > 4 && strcmp(path + pl - 4, ".dex")) { pthread_rwlock_wrlock(&g_cdef_lock); if (g_ncp < 64) { bool dup = false; for (int i = 0; i < g_ncp && !dup; i++) dup = !strcmp(g_cp[i], path); if (!dup) g_cp[g_ncp++] = strdup(path); } pthread_rwlock_unlock(&g_cdef_lock); } }
     size_t l = strlen(path);
     if (l > 4 && !strcmp(path + l - 4, ".dex")) {
         FILE *f = fopen(path, "rb");
@@ -1018,13 +1043,24 @@ static dvm_class *init_waiting_on(pthread_t th)
 }
 static bool init_cycle_back_to_me(dvm_class *c)
 {
+    /* Read state and init_thread together (1.0.32): a holder that
+       finished initialising `on` but has not unregistered yet is
+       not a cycle, and breaking on it hands out a partially
+       initialised class (MT's native hooks then read half-built
+       statics). */
     pthread_t holder;
-    pthread_mutex_lock(&c->init_lock); holder = c->init_thread; pthread_mutex_unlock(&c->init_lock);
+    pthread_mutex_lock(&c->init_lock);
+    if (c->state != CS_INITIALIZING) { pthread_mutex_unlock(&c->init_lock); return false; }
+    holder = c->init_thread;
+    pthread_mutex_unlock(&c->init_lock);
     for (int hop = 0; hop < 8; hop++) {
         dvm_class *on = init_waiting_on(holder);
         if (!on) return false;                       /* holder is running, not waiting: no cycle through it */
         if (on == c) return true;
-        pthread_mutex_lock(&on->init_lock); holder = on->init_thread; pthread_mutex_unlock(&on->init_lock);
+        pthread_mutex_lock(&on->init_lock);
+        if (on->state != CS_INITIALIZING) { pthread_mutex_unlock(&on->init_lock); return false; }
+        holder = on->init_thread;
+        pthread_mutex_unlock(&on->init_lock);
         if (pthread_equal(holder, pthread_self())) return true;
     }
     return false;
@@ -1055,7 +1091,13 @@ bool dvm_ensure_init(dvm_class *c)
         while (c->state == CS_INITIALIZING) {
             usleep(200);
             waited_ms += 1;   /* usleep(200) plus loop overhead: close enough for a 500ms gate */
-            if (waited_ms >= 2500 && (waited_ms % 250) == 0 && init_cycle_back_to_me(c)) { broke = true; break; }
+            /* A cycle must read as a cycle twice, 100ms apart, before
+               it is broken (1.0.32): a transient read of the wait
+               registry must never hand out a half-initialised class. */
+            if (waited_ms >= 2500 && (waited_ms % 250) == 0 && init_cycle_back_to_me(c)) {
+                usleep(100000);
+                if (c->state == CS_INITIALIZING && init_cycle_back_to_me(c)) { broke = true; break; }
+            }
         }
         init_wait_unregister();
         tl_stall_wait_end();
@@ -2778,6 +2820,17 @@ bool tl_dvm_open_boot(const char *const *boot, int nboot)
         k += (size_t)snprintf(g_dvm_boot_path + k, sizeof(g_dvm_boot_path) - k, "%s%s", i ? ":" : "", boot[i]);
     for (int i = 0; i < nboot; i++) if (!open_path(boot[i])) tl_log_line("dvm: could not open %s", boot[i]);
     if (!cdef_find("java/lang/Object")) { tl_log_line("dvm: no java/lang/Object on the boot class path"); return false; }
+    /* The boot dexes are exactly the ones open_boot opened (1.0.32):
+       fixing the boundary here, under the write lock, means the
+       app's dex_add on the launch thread can never be counted as
+       boot no matter how the two threads interleave (MT's classes
+       read as boot classes and its integrity checks killed the
+       process). */
+    pthread_rwlock_wrlock(&g_cdef_lock);
+    g_nboot_dex = g_ndex;
+    g_nboot_cp = g_ncp;
+    pthread_rwlock_unlock(&g_cdef_lock);
+    tl_log_line("dvm: boot dexes=%d (app dexes from %d)", g_nboot_dex, g_nboot_dex);
     tl_log_line("boot: stage=dvm-open t=%ldms", tl_boot_elapsed_ms());
     return true;
 }
@@ -2801,8 +2854,6 @@ bool tl_dvm_finish_start(void)
     /* The core classes, linked in the order everything else leans on. */
     g_class_class = tl_jni_class("java/lang/Class");
     tl_jni_class("java/lang/Object");
-    g_nboot_dex = g_ndex;
-    g_nboot_cp = g_ncp;
     g_string_class = tl_jni_class("java/lang/String");
     tl_log_line("boot: stage=dvm-ready t=%ldms", tl_boot_elapsed_ms());
     return true;
@@ -2892,7 +2943,15 @@ void tl_dvm_prewarm_hot(void)
     tl_log_line("boot: stage=prewarm-start t=%ldms classes=%d sequential", t0, ninit + nlink);
     for (int i = 0; i < ninit; i++) {
         dvm_class *c = dvm_class_of(dvm_class_named(k_prewarm_init[i]));
-        if (c) dvm_ensure_init(c);
+        if (c && !dvm_ensure_init(c)) {
+            /* A <clinit> that fails on the prepare thread must not
+               poison the class for the app (1.0.32): reset it to
+               linked so the app thread retries in its own context,
+               as 1.0.28's first-use initialisation did. */
+            pthread_mutex_lock(&c->init_lock);
+            if (c->state == CS_FAILED) { c->state = CS_LINKED; tl_log_line("dvm: prewarm %s failed; left for the app thread to retry", c->name); }
+            pthread_mutex_unlock(&c->init_lock);
+        }
         if (tl_jni_pending()) tl_jni_clear();
     }
     for (int i = 0; i < nlink; i++) tl_jni_class(k_prewarm_link[i]);
@@ -2900,6 +2959,26 @@ void tl_dvm_prewarm_hot(void)
 }
 
 bool tl_dvm_defines_class(const char *jni_name) { return jni_name && cdef_find(jni_name) != NULL; }
+
+/* A dex opened through ART's DexFile::OpenMemory (a packer shell's
+   decrypted payload, 1.0.32): index its classes like a run-time
+   DexFile open, in a fresh namespace so same-named classes do not
+   collide with the app's. The bytes are copied: the caller's
+   buffer is theirs to free. */
+bool tl_dvm_add_dex_bytes(const uint8_t *b, size_t size, const char *label)
+{
+    if (!b || size < 0x70 || memcmp(b, "dex\n", 4)) return false;
+    uint8_t *copy = malloc(size);
+    if (!copy) return false;
+    memcpy(copy, b, size);
+    pthread_mutex_lock(&g_open_lock);
+    g_add_ns = ++g_next_ns;
+    bool ok = dex_add(copy, size, label ? label : "art-open");
+    g_add_ns = 0;
+    pthread_mutex_unlock(&g_open_lock);
+    if (!ok) free(copy);
+    return ok;
+}
 
 bool tl_dvm_add_apk(const char *apk) { return open_path(apk); }
 
@@ -2963,6 +3042,7 @@ void tl_dvm_drop_app(void)
 {
     if (!g_running || g_nboot_dex < 0) return;
     tl_jni_forget_if(forget_app_class, NULL);
+    pthread_rwlock_wrlock(&g_cdef_lock);
     for (int b = 0; b < CBUCKETS; b++) {
         cdef **pp = &g_cdefs[b];
         while (*pp) {
@@ -2989,6 +3069,7 @@ void tl_dvm_drop_app(void)
     }
     g_nopened = w;
     pthread_mutex_unlock(&g_open_lock);
+    pthread_rwlock_unlock(&g_cdef_lock);
     tl_log_line("dvm: the app's classes are dropped; the boot path stays");
 }
 

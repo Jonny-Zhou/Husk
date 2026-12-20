@@ -34,6 +34,11 @@ bool tl_egl_init(const char *egl_path, const char *gles_path, const char *frame_
 /* The address of a GLES/EGL function by name, adapters first, or NULL. */
 void *tl_egl_resolve(const char *name);
 
+/* The Java compositor's present surface: the real window surface on the
+ * layer, never the composited pbuffer guest windows get (1.0.32).
+ * EGL handles are void* in every translation unit here. */
+void *tl_egl_create_present_surface(void *d, void *cfg, void *win);
+
 unsigned long tl_egl_frames_presented(void);
 
 /*

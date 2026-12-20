@@ -517,6 +517,29 @@ static EGLSurface w_eglCreateWindowSurface(EGLDisplay d, EGLConfig cfg, void *wi
     tl_log_line("egl: window surface %p on layer %p (%dx%d), eglGetError %#x", s, layer, tl_nwindow_width(win), tl_nwindow_height(win), a_eglGetError());
     return s;
 }
+/* The Java compositor's own present surface (gl_main): always the real
+ * window surface on the layer. w_eglCreateWindowSurface redirects window
+ * surfaces to composited pbuffers once tl_javaapp_compositing() is true --
+ * right for guest EGL windows, fatal for the compositor itself: its swaps
+ * would read back into tl_javaapp_app_pixels and never present, leaving
+ * the layer's last drawable stretched over the new bounds (the 1.0.29
+ * rotation regression: recreation runs after E2.ready). Off-screen test
+ * runs keep a pbuffer, as the initial surface had. */
+void *tl_egl_create_present_surface(void *dv, void *cfgv, void *win)
+{
+    EGLDisplay d = dv; EGLConfig cfg = cfgv;
+    cfg = cfg_real(cfg);
+    if (E.frame_dir[0] || g_offscreen_windows) {
+        EGLint pb[] = { EGL_WIDTH, tl_nwindow_width(win), EGL_HEIGHT, tl_nwindow_height(win), EGL_NONE };
+        EGLSurface s = a_eglCreatePbufferSurface ? a_eglCreatePbufferSurface(d, cfg, pb) : NULL;
+        tl_log_line("egl: present surface %p off-screen %dx%d", s, pb[1], pb[3]);
+        return s;
+    }
+    void *layer = tl_nwindow_native(win);
+    EGLSurface s = a_eglCreateWindowSurface ? a_eglCreateWindowSurface(d, cfg, layer, NULL) : NULL;
+    tl_log_line("egl: present surface %p on layer %p (%dx%d), eglGetError %#x", s, layer, tl_nwindow_width(win), tl_nwindow_height(win), a_eglGetError());
+    return s;
+}
 static EGLBoolean w_eglDestroySurface(EGLDisplay d, EGLSurface s)
 {
     pthread_mutex_lock(&g_tex_lock);

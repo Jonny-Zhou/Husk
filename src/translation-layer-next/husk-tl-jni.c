@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "husk-tl-bionic.h"
+#include "husk-tl-dvm.h"
 #include "husk-tl-dexindex.h"
 #include "husk-tl-va.h"
 #include "husk-tl-art.h"
@@ -650,6 +651,29 @@ static jo jni_FindClass(void *env, const char *name)
     TRACE("jni: FindClass(%s) -> NoClassDefFoundError", name);
     char msg[200]; snprintf(msg, sizeof(msg), "%s", name);
     tl_jni_throw("java/lang/NoClassDefFoundError", msg);
+    return NULL;
+}
+
+/* DefineClass (1.0.32): ART takes dex bytes here. Index them like a
+   run-time DexFile open, then hand back the named class. Packer
+   shells reach for this slot; leaving it NULL crashed the call. */
+static jo jni_DefineClass(void *env, const char *name, jo loader, const signed char *buf, int32_t len)
+{
+    (void)env; (void)loader;
+    if (!buf || len < 0x70 || memcmp(buf, "dex\n", 4) || !tl_dvm_add_dex_bytes((const uint8_t *)buf, (size_t)len, "define-class")) {
+        tl_log_line("jni: DefineClass(%s) -> NoClassDefFoundError (not dex)", name ? name : "?");
+        tl_jni_throw("java/lang/NoClassDefFoundError", name ? name : "DefineClass");
+        return NULL;
+    }
+    if (name && tl_dvm_defines_class(name)) return tl_jni_class(name)->mirror;
+    if (name) {
+        tl_log_line("jni: DefineClass(%s) -> NoClassDefFoundError (not in dex)", name);
+        tl_jni_throw("java/lang/NoClassDefFoundError", name);
+        return NULL;
+    }
+    /* No name: ART derives it from the dex; we cannot cheaply, and
+       callers that pass NULL on Android are rare. Fail clean. */
+    tl_jni_throw("java/lang/NoClassDefFoundError", "DefineClass");
     return NULL;
 }
 
@@ -1322,7 +1346,7 @@ void *tl_jni_env(void) { return thread_env(); }
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static void build_tables(void)
 {
-    SLOT(4, jni_GetVersion); SLOT(6, jni_FindClass); SLOT(10, jni_GetSuperclass); SLOT(11, jni_IsAssignableFrom);
+    SLOT(4, jni_GetVersion); SLOT(5, jni_DefineClass); SLOT(6, jni_FindClass); SLOT(10, jni_GetSuperclass); SLOT(11, jni_IsAssignableFrom);
     SLOT(7, jni_FromReflectedMethod); SLOT(8, jni_FromReflectedField); SLOT(9, jni_ToReflectedMethod); SLOT(12, jni_ToReflectedField);
     SLOT(13, jni_Throw); SLOT(14, jni_ThrowNew); SLOT(15, jni_ExceptionOccurred); SLOT(16, jni_ExceptionDescribe);
     SLOT(17, jni_ExceptionClear); SLOT(18, jni_FatalError); SLOT(19, jni_PushLocalFrame); SLOT(20, jni_PopLocalFrame);

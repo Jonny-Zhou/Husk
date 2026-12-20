@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.31.ipa as
-# the zcdroid-1.0.31 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.32.ipa as
+# the zcdroid-1.0.32 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.31.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.32.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.31 build report"
+            echo "## ZC Droid core 1.0.32 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,24 +102,26 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 21:55
+          notes = f"""更新时间：2026-12-20 22:53
 
-          ZC Droid 安卓转译核心 1.0.31（ZC 客体包，com.jonny.zcdroid）。
+          ZC Droid 安卓转译核心 1.0.32（ZC 客体包，com.jonny.zcdroid）。
 
-          修复（32 位老游戏适配，以《奶牛大战外星人》为基准逐项定位）：
-          - 32 位原生库的静态构造函数此前从不运行，游戏的全局对象（引擎单例）没有构造，场景永不创建、首帧永不出现。现按库顺序真正执行全部构造函数并记录日志。
-          - C++ 运行时补齐：operator new/delete、静态局部初始化守卫、纯虚调用处理。此前所有 C++ 分配返回空指针且对象互相覆盖，单例与调度器状态全乱。
-          - 文件与压缩桥补齐：stdio 全家（含旧版 bionic 的 __sF/__srget/__swbuf 内部入口）、zlib inflate/deflate 与 gz 家族、stat 结构回填、ctype 真表。此前游戏读不到任何资源（zip 打开失败、解压不出数据、纹理路径被空表截断）。
-          - 原生 GLES1 桥：50 个 gl* 入口按签名封送到 ANGLE ES1 前端（浮点位模式、指针与出参、客户端顶点数组、字符串返回、帧缓冲扩展名映射）。此前全部是空操作，画面必然黑屏。
-          - 导入与 JNI 槽位分离：真实导入曾越过 JNI 表基址被误路由成 JNI 调用（含误触发 ThrowNew 毒化后续调用）。JNI 槽移到 4096 起，JavaVM 补 Attach/Detach。
-          - 跨库符号重绑定：依赖库晚于引用库映射时，此前被 stub 的符号在新库映射后自动重绑到真实实现。
-          - 指令预算改墙钟上限（25 秒）并记录截断点：此前每次原生调用 200 万条指令硬截断，游戏初始化（纹理预载、脚本执行）在中途被静默砍掉。
-          - 解释器修正：Thumb-16 半字/有符号加载存储误译（PNG/JPEG 解码像素写坏、STRH 按字写踩相邻字节）、CLZ 缺失（整数除法错误）、ARM 双字加载存储、Thumb-32 除法与数据处理标志位、条件宽跳转、跳转表、符号扩展与字节反转。
-          - JNI 补齐：V/A 变体调用（老游戏实际走的变体此前全部空转）、数组区读写与数组创建、字段访问全类型、非虚拟调用；原生方法栈上参数错位修正（触摸 Y 恒为 0、多参方法参数错乱）；64 位返回值高字不再丢失。
-          - setjmp/longjmp 用解释器寄存器快照实现（图片解码错误处理与脚本错误路径依赖它）；realloc 真正拷贝旧数据；静态初始化的互斥锁首次使用时自动建宿主锁；libm、时间、字符串、随机数等常用库函数补齐。
-          - 保留 1.0.30 全部修复与优化：启动卡死回归修复、框架预热顺序化、HTTP 默认超时、启动并行化、横屏方向、应用互读、旋转稳定、中文字体、字体大小、内建设置页、视频解码、版本兼容门。
+          修复（1.0.31 真机反馈轮：奶牛/计算器/CarMore/豌豆荚/系统设置/MarcoTV/MT/OneApp/微信/myDV/TV 应用逐项定位）：
+          - 横屏拉伸与黑屏有声（计算器、myDV、TV 应用同源）：旋转重建的呈现表面误入离屏合成分支，画面永远停在旋转前一帧被拉伸。现呈现表面专用创建，旋转后正确重排并呈现。
+          - 横屏双转（CarMore）：宿主与核心各转一次叠加成两次。现旋转只有一个权威：场景已转时核心正立呈现，不再叠加。
+          - 旋转后触摸断开：横→竖后所有应用点不动的根源是触摸指针表残留与取消事件误报。旋转时重注册输入、重算坐标变换，丢失的抬起事件自愈恢复；连转多次触摸保持可用。
+          - TV 应用触摸映射：电视模式下点按移动焦点、再次点按确认，滑动发方向键，长按返回，TV 应用可直接触摸操作。
+          - 弹窗被导航栏遮挡（豌豆荚同意按钮点不到）：对话框按可用区（扣除底部导航栏）测量与放置，按钮不再落到栏下。
+          - 竖屏顶部安全区：内容不再被状态栏压住（顶部内边距按状态栏实际高度兜底）。
+          - 系统设置类应用闪退：打开系统设置页的请求改为打开核心内建设置页，不再因无处可去而退出。
+          - 奶牛仍卡启动：32 位解释器控制流两处确定性错误（导入调用与寄存器间接调用返回时不恢复 Thumb 状态）已修；longjmp 同步修正；GL 渲染改为表面就绪后才启动（消除 0×0 尺寸竞态）；优先选 ES1 可渲染配置、上下文创建失败自动重试、GL 入口解析缓存；JNI 入口调用预算放宽到 180 秒并加进度日志；互斥锁阻塞时释放解释器锁；LDREX/STREX/SWP 原子指令补齐解码。
+          - MT 管理器闪退：类索引读写锁与启动计数竞态、归档包扫描异常防护与缓存上限、类初始化环误判、签名缓存单指针发布、预热失败可重试、应用互跳只认显式目标。
+          - 微信黑屏闪退（真机日志定位）：64 位应用里误加载 32 位 libmmkv.so 被解释器接管后跑飞。现按真机 bionic 行为拒绝 64 位应用中的 32 位库，让应用回退其 64 位库；同时 32 位解释器补齐 MMKV 所需的 mmap/文件锁/目录/syscall/fortify 等真实实现，批量拷贝加边界钳制。
+          - OneApp（加固壳+Flutter 混合）启动面：补 ART DexFileLoader 与 libdexfile、JNI DefineClass、旧版 DexPathList 元素构造、Context/Resources/AssetManager 的壳反射面、原生库目录按 arm64 形状报告。
+          - 应用名称语言：资源表按简繁脚本匹配（zh-Hans/zh-Hant 不再混选）。
 
-          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；回滚 1.0.30/1.0.28（电视应用可开）/1.0.27/1.0.22 保留，1.0.29 已知卡启动请勿停留。
+          说明：Kiwi 等 Chromium 多进程浏览器仍不支持（需多进程架构，非本版可修）；CarMore 界面偏大是其车机界面按更高高度设计，核心报告的分辨率与密度已核对正确。
+          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；回滚 1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
 
           构建报告：
           ```
@@ -173,19 +175,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.31
+          name: ZCDroid-1.0.32
           path: |
-            ZCDroid-1.0.31.ipa
+            ZCDroid-1.0.32.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.31
+      - name: Publish GitHub release zcdroid-1.0.32
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.31 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.31 --title "ZC Droid core 1.0.31" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.32 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.32 --title "ZC Droid core 1.0.32" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.31 ZCDroid-1.0.31.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.31 --notes-file notes.md
-          gh release view zcdroid-1.0.31 --json url,assets
+          gh release upload zcdroid-1.0.32 ZCDroid-1.0.32.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.32 --notes-file notes.md
+          gh release view zcdroid-1.0.32 --json url,assets

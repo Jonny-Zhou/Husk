@@ -595,6 +595,40 @@ NAT(N_requestAppSwitch)
     return true;
 }
 
+/* A system Settings screen (1.0.32): android.settings.* intents open
+ * the core's own settings page, the same page the host's ZCDroid
+ * settings entry opens (launch.json mode "settings"). The request
+ * rides launch-request.json like an app switch; the Java side exits
+ * cleanly after asking, and the host opens a fresh core process in
+ * settings mode. Before this, the intent was swallowed as a system
+ * screen Husk has none of -- an app whose whole job is opening
+ * Settings (com.example.real_android_settings) finished its only
+ * activity and exited, which read as a crash. */
+NAT(N_openSystemSettings)
+{
+    (void)self; (void)ret;
+    const char *action = tl_jni_string(a[0].l);
+    char dir[1100];
+    snprintf(dir, sizeof(dir), "%s", A.data);
+    bool found = false;
+    for (int i = 0; i < 6; i++) {
+        char *slash = strrchr(dir, '/');
+        if (!slash) break;
+        *slash = 0;
+        const char *base = strrchr(dir, '/');
+        if (base && !strcmp(base + 1, "ZCDroid")) { found = true; break; }
+    }
+    if (!found) { tl_log_line("javaapp: system settings requested but the ZCDroid folder was not found from %s", A.data); return true; }
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/launch-request.json", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) { tl_log_line("javaapp: cannot write %s for the system settings request", path); return true; }
+    fprintf(f, "{\"mode\":\"settings\",\"action\":\"%s\",\"from\":\"%s\"}\n", action ? action : "", A.pkg);
+    fclose(f);
+    tl_log_line("javaapp: system settings requested: %s -> settings page (%s)", A.pkg, action ? action : "");
+    return true;
+}
+
 /* 24-hour time as the phone's region and Settings > General > Date & Time choose it: the locale's hour pattern ("j") has no am/pm */
 NAT(N_is24Hour)
 {
@@ -830,6 +864,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "uiModeType", "()I", N_uiModeType },
     { "displayRotation", "()I", N_displayRotation },
     { "requestAppSwitch", "(Ljava/lang/String;Ljava/lang/String;)V", N_requestAppSwitch },
+    { "openSystemSettings", "(Ljava/lang/String;)V", N_openSystemSettings },
     { "fontScale", "()F", N_fontScale },
     { "is24Hour", "()Z", N_is24Hour },
     { "fileStat", "(Ljava/lang/String;Z)[J", N_fileStat },
@@ -1242,13 +1277,25 @@ static void *gl_main(void *arg)
     initialize(dpy, &major, &minor);
     bindAPI(0x30A0);
     EGLConfig cfg = NULL; EGLint ncfg = 0;
+    /* Prefer a config renderable by ES1 as well as ES2/ES3 (1.0.32):
+       an ES3-only config makes ES1 context creation fail and the
+       app silently falls back to ES2, where its fixed-function
+       calls no-op (Cows Vs Aliens black). */
+    const EGLint wantAll[] = { 0x3040, 0x45, 0x3033, 0x5, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, EGL_NONE };
     const EGLint want3[] = { 0x3040, 0x40, 0x3033, 0x5, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, EGL_NONE };
     const EGLint want2[] = { 0x3040, 0x4, 0x3033, 0x5, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, EGL_NONE };
-    bool es3 = chooseConfig(dpy, want3, &cfg, 1, &ncfg) && ncfg >= 1;
+    bool es3 = chooseConfig(dpy, wantAll, &cfg, 1, &ncfg) && ncfg >= 1;
+    if (!es3) es3 = chooseConfig(dpy, want3, &cfg, 1, &ncfg) && ncfg >= 1;
     if (!es3 && (!chooseConfig(dpy, want2, &cfg, 1, &ncfg) || ncfg < 1)) { tl_log_line("javaapp: no EGL config"); atomic_store(&A.gl_done, true); return NULL; }
+    {
+        unsigned (*getConfigAttrib)(EGLDisplay, EGLConfig, EGLint, EGLint *) = tl_egl_resolve("eglGetConfigAttrib");
+        EGLint rend = 0;
+        if (getConfigAttrib) getConfigAttrib(dpy, cfg, 0x3040, &rend);
+        tl_log_line("javaapp: app config renderable=%#x es=%d", rend, es3 ? 3 : 2);
+    }
     const EGLint ui_attr[] = { 0x3098, 2, EGL_NONE };
     EGLContext ui = createContext(dpy, cfg, NULL, ui_attr), app = NULL;
-    EGLSurface surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
+    EGLSurface surf = tl_egl_create_present_surface(dpy, cfg, tl_nwindow_get());
     if (!ui || !surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: no GL context"); atomic_store(&A.gl_done, true); return NULL; }
     if (swapInterval) swapInterval(dpy, 0);   /* the loop below paces itself to 60 Hz, so ANGLE need not also wait on display timing inside the swap (that wait holds a drawable out of the pool) (1.0.28 present-stall fix) */
     overlay ov = { 0 }, appov = { 0 }, appup = { 0 };
@@ -1282,7 +1329,7 @@ static void *gl_main(void *arg)
             surf_w = A.cfg.width; surf_h = A.cfg.height;
             makeCurrent(dpy, NULL, NULL, NULL);
             if (destroySurface) destroySurface(dpy, surf);
-            surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
+            surf = tl_egl_create_present_surface(dpy, cfg, tl_nwindow_get());
             surf_recreations++;
             if (!surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: EGL surface recreation on resize failed; render thread ends"); break; }
             if (app && !makeCurrent(dpy, surf, surf, app)) {
@@ -1322,7 +1369,17 @@ static void *gl_main(void *arg)
                 const EGLint attr2[] = { 0x3098, 2, EGL_NONE };
                 app = createContext(dpy, cfg, NULL, attr2);
             }
-            if (!app || !makeCurrent(dpy, surf, surf, app)) { tl_log_line("javaapp: no GL ES %d context for the app", es); A.gl_renderer = NULL; app = NULL; }
+            if (!app || !makeCurrent(dpy, surf, surf, app)) {
+                /* Do not clear the renderer (1.0.32): one transient
+                   failure used to mean no GL for the life of the
+                   view. Retry on a later frame. */
+                static int gl_retry_wait;
+                if (gl_retry_wait <= 0) { tl_log_line("javaapp: no GL ES %d context for the app (err %#x); retrying", es, getError ? getError() : 0); gl_retry_wait = 60; }
+                else gl_retry_wait--;
+                if (app && destroyContext) destroyContext(dpy, app);
+                app = NULL;
+                makeCurrent(dpy, surf, surf, ui);
+            }
             else {
                 app_renderer = __atomic_load_n(&A.gl_renderer, __ATOMIC_ACQUIRE);
                 tl_log_line("javaapp: the app's GL ES %d context is ready", es);
@@ -1408,7 +1465,7 @@ static void *gl_main(void *arg)
                 tl_log_line("javaapp: swap failed (egl error 0x%x); recreating the EGL surface", getError ? (unsigned)getError() : 0);
                 makeCurrent(dpy, NULL, NULL, NULL);
                 if (destroySurface) destroySurface(dpy, surf);
-                surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
+                surf = tl_egl_create_present_surface(dpy, cfg, tl_nwindow_get());
                 if (!surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: EGL surface recreation failed; render thread ends"); break; }
                 if (app && !makeCurrent(dpy, surf, surf, app)) {
                     tl_log_line("javaapp: app GL context lost; recreating it");
@@ -1659,7 +1716,7 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     setenv("EXTERNAL_STORAGE", "/sdcard", 0); setenv("ANDROID_ASSETS", "/system/app", 0); setenv("BOOTCLASSPATH", "", 0);
     if (!tl_ld_add_apk(cfg->apk_path)) return false;
     if (!tl_dvm_add_apk(cfg->apk_path)) return false;
-    { char lib[1100]; snprintf(lib, sizeof(lib), "%s/lib", A.data); mkdir(lib, 0755); tl_ld_apk_libs(stub_lib, lib); }
+    { char lib[1100]; snprintf(lib, sizeof(lib), "%s/lib", A.data); mkdir(lib, 0755); snprintf(lib, sizeof(lib), "%s/lib/arm64", A.data); mkdir(lib, 0755); tl_ld_apk_libs(stub_lib, lib); }
     { pthread_attr_t rt; pthread_attr_init(&rt); pthread_attr_setstacksize(&rt, 64u << 20); A.gl_thread_started = pthread_create(&A.gl_thread, &rt, gl_main, NULL) == 0; }
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256u << 20);
     A.app_started = pthread_create(&A.app_thread, &at, app_main, NULL) == 0;
@@ -1697,6 +1754,20 @@ void tl_javaapp_touch(int phase, int id, float x, float y)
 {
     union { float f; int32_t i; } fx, fy; fx.f = x; fy.f = y;
     pthread_mutex_lock(&A.q_lock);
+    /* A dropped UP/CANCEL strands a pointer in the Java table and
+       every later tap becomes a POINTER_DOWN with no DOWN -- dead
+       touch until reopen (1.0.32). MOVEs are expendable: when the
+       queue is full, compact them out to make room for anything
+       that is not a MOVE; a MOVE that finds no room is dropped. */
+    if (A.qn + 4 > 4096 && phase != 1) {
+        int w = 0;
+        for (int r = 0; r + 4 <= A.qn; r += 4) {
+            if (A.q[r] == 1) continue;
+            A.q[w] = A.q[r]; A.q[w + 1] = A.q[r + 1]; A.q[w + 2] = A.q[r + 2]; A.q[w + 3] = A.q[r + 3];
+            w += 4;
+        }
+        A.qn = w;
+    }
     if (A.qn + 4 <= 4096) { A.q[A.qn++] = phase; A.q[A.qn++] = id; A.q[A.qn++] = fx.i; A.q[A.qn++] = fy.i; }
     pthread_mutex_unlock(&A.q_lock);
 }

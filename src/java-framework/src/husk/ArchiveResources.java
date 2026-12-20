@@ -19,7 +19,8 @@ import java.util.zip.ZipFile;
  */
 public final class ArchiveResources extends Resources {
     private final String mApk;
-    private final ResTable mTable;
+    private ResTable mTable;
+    private boolean mTableTried;
     private ZipFile mZip;
 
     public ArchiveResources(String apkPath) { this(apkPath, null); }
@@ -27,12 +28,20 @@ public final class ArchiveResources extends Resources {
     public ArchiveResources(String apkPath, android.content.res.Configuration cfg) {
         super(new AssetManager(), null, cfg);
         mApk = apkPath;
-        ResTable t = null;
-        try {
-            byte[] d = readEntry("resources.arsc");
-            if (d != null) t = new ResTable(d);
-        } catch (RuntimeException e) { android.util.Log.w("Husk", "archive resources: " + apkPath + ": " + e); }
-        mTable = t;
+        /* The table parses lazily (1.0.32): constructing this for
+           every installed APK during a package scan read every
+           resources.arsc up front and kept them all resident. */
+    }
+
+    private ResTable table() {
+        if (!mTableTried) {
+            mTableTried = true;
+            try {
+                byte[] d = readEntry("resources.arsc");
+                if (d != null) mTable = new ResTable(d);
+            } catch (Throwable t) { android.util.Log.w("Husk", "archive resources: " + mApk + ": " + t); }
+        }
+        return mTable;
     }
 
     public String apkPath() { return mApk; }
@@ -56,17 +65,18 @@ public final class ArchiveResources extends Resources {
     }
 
     @Override public boolean huskValue(int id, TypedValue out, boolean resolveRefs) {
-        if (mTable == null || id == 0) return false;
+        ResTable table = table();
+        if (table == null || id == 0) return false;
         ResTable.Config cfg = cfg();
         for (int depth = 0; depth < 20; depth++) {
-            ResTable.Entry e = mTable.find(id, cfg);
+            ResTable.Entry e = table.find(id, cfg);
             if (e == null) return false;
             out.resourceId = id;
             out.changingConfigurations = 0;
             out.assetCookie = 0;
             out.sourceResourceId = id;
             if (e.complex()) { out.type = TypedValue.TYPE_NULL; out.data = 0; out.string = null; out.density = e.density; return true; }
-            mTable.value(e, out);
+            table.value(e, out);
             out.resourceId = id;
             if (!resolveRefs || out.type != TypedValue.TYPE_REFERENCE || out.data == 0) return true;
             id = out.data;
@@ -89,7 +99,8 @@ public final class ArchiveResources extends Resources {
     }
 
     @Override public int getIdentifier(String name, String defType, String defPackage) {
-        if (mTable == null || name == null) return 0;
+        ResTable table = table();
+        if (table == null || name == null) return 0;
         String type = defType, entry = name;
         int slash = name.indexOf('/');
         if (slash >= 0) { type = name.substring(0, slash); entry = name.substring(slash + 1); }
@@ -97,12 +108,12 @@ public final class ArchiveResources extends Resources {
         if (colon >= 0) type = type.substring(colon + 1);
         if (type == null) return 0;
         ResTable.Config cfg = cfg();
-        for (ResTable.Package p : mTable.packages) {
+        for (ResTable.Package p : table.packages) {
             for (int t = 1; t < 256; t++) {
                 int base = (p.id << 24) | (t << 16);
-                if (!type.equals(mTable.typeName(base))) continue;
+                if (!type.equals(table.typeName(base))) continue;
                 for (int e = 0; e < 8192; e++) {
-                    String k = mTable.keyName(base | e, cfg);
+                    String k = table.keyName(base | e, cfg);
                     if (k == null) { if (e > 0) break; else continue; }
                     if (k.equals(entry)) return base | e;
                 }

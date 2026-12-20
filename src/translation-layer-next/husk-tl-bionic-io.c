@@ -257,6 +257,11 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
         const char *h = tl_art_libart_host_path();
         if (h) return h;
     }
+    if (!strcmp(path, "/apex/com.android.art/lib64/libdexfile.so") || !strcmp(path, "/apex/com.android.art/lib/libdexfile.so") ||
+        !strcmp(path, "/system/lib64/libdexfile.so") || !strcmp(path, "/system/lib/libdexfile.so")) {
+        const char *h = tl_art_libdexfile_host_path();
+        if (h) return h;
+    }
     if (g_sysfonts[0]) {
         const char *font_suffix = NULL;
         if (!strncmp(path, "/system/fonts", 13) && (path[13] == 0 || path[13] == '/'))

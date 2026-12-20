@@ -26,16 +26,23 @@ public class GLSurfaceView extends android.view.SurfaceView implements android.v
 
     public GLSurfaceView(android.content.Context c) { this(c, null); }
     public GLSurfaceView(android.content.Context c, android.util.AttributeSet a) { super(c, a); getHolder().addCallback(this); }
-    public void surfaceCreated(android.view.SurfaceHolder h) { start(); }
+    /* The GL thread starts when the surface exists (1.0.32), as on
+       Android: starting at attach raced the first layout, and a
+       renderer reading its size from a layout listener (Cows Vs
+       Aliens) got 0x0 and never recovered. SurfaceView posts its
+       size change after the traversal, so by surfaceCreated the
+       layout listeners have run. */
+    private volatile boolean surfaceLive;
+    public void surfaceCreated(android.view.SurfaceHolder h) { surfaceLive = true; start(); }
     /** A new size for the surface (the view was laid out again: bars hidden, rotated): the GL thread tells the renderer. */
     public void surfaceChanged(android.view.SurfaceHolder h, int format, int w, int ht) { if (w > 0 && ht > 0) { resized = ((long) w << 32) | ht; requestRender(); } }
     private volatile long resized;
     /** @hide Husk's GL thread: the size to give onSurfaceChanged, once (0: none new). */
     public final long huskTakeResize() { long r = resized; resized = 0; return r; }
-    public void surfaceDestroyed(android.view.SurfaceHolder h) { started = false; husk.Native.stopGL(this); }
+    public void surfaceDestroyed(android.view.SurfaceHolder h) { surfaceLive = false; started = false; husk.Native.stopGL(this); }
     public void surfaceRedrawNeeded(android.view.SurfaceHolder h) { requestRender(); }
     public void surfaceRedrawNeededAsync(android.view.SurfaceHolder h, Runnable done) { requestRender(); done.run(); }
-    public void setRenderer(Renderer r) { renderer = r; if (isAttachedToWindow()) start(); }
+    public void setRenderer(Renderer r) { renderer = r; if (surfaceLive) start(); }
     public void setEGLContextClientVersion(int v) { version = v; versionSet = true; }
     public void setEGLConfigChooser(EGLConfigChooser c) {}
     public void setEGLConfigChooser(boolean depth) {}
@@ -53,7 +60,7 @@ public class GLSurfaceView extends android.view.SurfaceView implements android.v
     public void onPause() { paused = true; }
     public void onResume() { paused = false; dirty = true; }
     public void queueEvent(Runnable r) { synchronized (queue) { queue.add(r); } husk.Native.requestRender(); }
-    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); start(); }
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); }
     private void start() {
         if (renderer == null || started) return;
         started = true;

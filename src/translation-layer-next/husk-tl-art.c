@@ -931,13 +931,106 @@ static void *art_instrumentation_get_optimized_code(void *self, tl_art_method *h
 }
 static void *art_jit_noop(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return NULL; }
 
+/* art::DexFile as guest code reads it (1.0.32): vtable@0,
+   begin_@8, size_@16, header_@24. The old stub put base@0 and
+   size@8, so a shell reading begin_ got the size as a pointer.
+   Opening also indexes the dex for real: a packer shell's
+   decrypted payload must define its classes. */
+bool tl_dvm_add_dex_bytes(const uint8_t *b, size_t size, const char *label);
+static void *art_dexfile_wrap(const uint8_t *base, size_t size, const char *what)
+{
+    if (!base || size < 0x70 || memcmp(base, "dex\n", 4)) {
+        tl_log_line("art: %s refused a non-dex image", what);
+        return NULL;
+    }
+    tl_dvm_add_dex_bytes(base, size, what);
+    uint8_t *s = calloc(1, 512);
+    if (!s) return NULL;
+    memcpy(s + 8, &base, 8);
+    memcpy(s + 16, &size, 8);
+    memcpy(s + 24, &base, 8);
+    return s;
+}
 static void *art_dexfile_open_memory(const uint8_t *base, size_t size, void *a, uint32_t b, void *c, void *d)
 {
     (void)a; (void)b; (void)c; (void)d;
-    uint8_t *s = calloc(1, 512);
-    memcpy(s, &base, 8);
-    memcpy(s + 8, &size, 8);
-    return s;
+    return art_dexfile_wrap(base, size, "DexFile::OpenMemory");
+}
+/* DexFile::Open(base, size, location, checksum, oat, verify, error) */
+static void *art_dexfile_open(const uint8_t *base, size_t size, void *a, uint32_t b, void *c, int verify, void *err)
+{
+    (void)a; (void)b; (void)c; (void)verify; (void)err;
+    return art_dexfile_wrap(base, size, "DexFile::Open");
+}
+/* DexFile::OpenCommon(..., verify, verify_result): report success. */
+static void *art_dexfile_open_common(const uint8_t *base, size_t size, void *a, uint32_t b, void *c, int v1, int v2, void *err, void *vresult)
+{
+    (void)a; (void)b; (void)c; (void)v1; (void)v2; (void)err;
+    void *r = art_dexfile_wrap(base, size, "DexFile::OpenCommon");
+    if (vresult) *(int32_t *)vresult = r ? 1 : 2;   /* kVerifySucceeded / kVerifyFailed */
+    return r;
+}
+/* DexFileLoader::Open / ArtDexFileLoader::Open (const methods: the
+   loader is x0, base x1, size x2; the rest is location/checksum/
+   oat/verify/error/container words we do not need). */
+static void *art_dexloader_open(void *self, const uint8_t *base, size_t size, void *a, uint32_t b, void *c, int v1, int v2, void *err, void *container)
+{
+    (void)self; (void)a; (void)b; (void)c; (void)v1; (void)v2; (void)err; (void)container;
+    return art_dexfile_wrap(base, size, "DexFileLoader::Open");
+}
+/* DexFileLoader::OpenCommon(shared_ptr container, base, data, size, ...) */
+static void *art_dexloader_open_common_shared(void *sp0, void *sp1, const uint8_t *base, const uint8_t *data, size_t size, void *a, void *opt, void *c, int v1, int v2, void *err, void *ecode)
+{
+    (void)sp0; (void)sp1; (void)data; (void)a; (void)opt; (void)c; (void)v1; (void)v2; (void)err;
+    void *r = art_dexfile_wrap(base, size, "DexFileLoader::OpenCommon");
+    if (ecode) *(int32_t *)ecode = r ? 0 : 1;
+    return r;
+}
+/* DexFileLoader::OpenCommon(base, data, size, ...) */
+static void *art_dexloader_open_common(const uint8_t *base, const uint8_t *data, size_t size, void *a, uint32_t b, void *c, int v1, int v2, void *err, void *container, void *vresult)
+{
+    (void)data; (void)a; (void)b; (void)c; (void)v1; (void)v2; (void)err; (void)container;
+    void *r = art_dexfile_wrap(base, size, "DexFileLoader::OpenCommon");
+    if (vresult) *(int32_t *)vresult = r ? 1 : 2;
+    return r;
+}
+static int art_dbg_is_debugger_active(void) { return 0; }
+/* JavaVMExt::VisitRoots: shells scan roots for classes. Walking
+   our mirrors would hand guest code host object layouts it cannot
+   read; report the visit as done and log it so a shell that then
+   fails leaves a trace. */
+static void art_vmext_visit_roots(void *self, void *visitor)
+{
+    (void)self; (void)visitor;
+    static int said;
+    if (!said) { said = 1; tl_log_line("art: JavaVMExt::VisitRoots visited no roots (guest layouts differ)"); }
+}
+/* dexFindClass(const DexFile*, const char* descriptor): the
+   class_def_item for the descriptor in our wrapped dex, or NULL. */
+static void *art_dex_find_class(const uint8_t *dexfile, const char *desc)
+{
+    if (!dexfile || !desc) return NULL;
+    const uint8_t *base;
+    memcpy(&base, dexfile + 8, 8);
+    if (!base || memcmp(base, "dex\n", 4)) return NULL;
+    uint32_t nstr, str_off, ntype, type_off, ncls, cls_off;
+    memcpy(&nstr, base + 0x38, 4); memcpy(&str_off, base + 0x3c, 4);
+    memcpy(&ntype, base + 0x40, 4); memcpy(&type_off, base + 0x44, 4);
+    memcpy(&ncls, base + 0x60, 4); memcpy(&cls_off, base + 0x64, 4);
+    (void)nstr; (void)str_off;
+    for (uint32_t i = 0; i < ncls; i++) {
+        uint32_t type_idx;
+        memcpy(&type_idx, base + cls_off + 32 * i, 4);
+        if (type_idx >= ntype) continue;
+        uint32_t desc_off;
+        memcpy(&desc_off, base + type_off + 4 * type_idx, 4);
+        /* string_data: uleb128 length, then MUTF-8 */
+        const uint8_t *p = base + str_off + desc_off;
+        uint32_t len = 0; int shift = 0;
+        while (shift < 35) { uint8_t ch = *p++; len |= (uint32_t)(ch & 0x7f) << shift; shift += 7; if (!(ch & 0x80)) break; }
+        if (strlen(desc) == len && !memcmp(p, desc, len)) return (void *)(base + cls_off + 32 * i);
+    }
+    return NULL;
 }
 static void art_dexfile_set_trusted(void *env, void *cls, void *dexfile) { (void)env; (void)cls; (void)dexfile; }
 static uint32_t art_encode_generic_id(void *thread, tl_art_method *h) { (void)thread; (void)h; return 0; }
@@ -1030,6 +1123,18 @@ static const art_sym k_art_syms[] = {
     { "_ZN3art7DexFile10OpenMemoryEPKhmRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPNS_6MemMapEPKNS_10OatDexFileEPS9_", (void *)art_dexfile_open_memory, false },
     { "_ZN3art7DexFile10OpenMemoryEPKhmRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPNS_6MemMapEPKNS_7OatFileEPS9_", (void *)art_dexfile_open_memory, false },
     { "_ZN3art7DexFile10OpenMemoryEPKhmRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPNS_6MemMapEPS9_", (void *)art_dexfile_open_memory, false },
+    { "_ZN3art7DexFile4OpenEPKhmRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPKNS_10OatDexFileEbPS9_", (void *)art_dexfile_open, false },
+    { "_ZN3art7DexFile10OpenCommonEPKhmRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPKNS_10OatDexFileEbbPS9_PNS0_12VerifyResultE", (void *)art_dexfile_open_common, false },
+    { "_ZNK3art13DexFileLoader4OpenEPKhmRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPKNS_10OatDexFileEbbPS9_NS3_10unique_ptrINS_16DexFileContainerENS3_14default_deleteISH_EEEE", (void *)art_dexloader_open, false },
+    { "_ZNK3art13DexFileLoader4OpenEPKhmRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPKNS_10OatDexFileEbbPS9_", (void *)art_dexloader_open, false },
+    { "_ZNK3art16ArtDexFileLoader4OpenEPKhmRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPKNS_10OatDexFileEbbPS9_", (void *)art_dexloader_open, false },
+    { "_ZN3art13DexFileLoader10OpenCommonEPKhmS2_mRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPKNS_10OatDexFileEbbPS9_NS3_10unique_ptrINS_16DexFileContainerENS3_14default_deleteISH_EEEEPNS0_12VerifyResultE", (void *)art_dexloader_open_common, false },
+    { "_ZN3art13DexFileLoader10OpenCommonENSt3__110shared_ptrINS_16DexFileContainerEEEPKhmRKNS1_12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEENS1_8optionalIjEEPKNS_10OatDexFileEbbPSC_PNS_22DexFileLoaderErrorCodeE", (void *)art_dexloader_open_common_shared, false },
+    { "_ZN3art3Dbg16IsDebuggerActiveEv", (void *)art_dbg_is_debugger_active, false },
+    { "_Z25dvmDbgIsDebuggerConnectedv", (void *)art_dbg_is_debugger_active, false },
+    { "_ZN3art9JavaVMExt10VisitRootsEPNS_11RootVisitorE", (void *)art_vmext_visit_roots, false },
+    { "_Z12dexFindClassPK7DexFilePKc", (void *)art_dex_find_class, false },
+    { "_ZN3art3Dbg15gDebuggerActiveE", NULL, true },
     { "Java_dalvik_system_DexFile_setTrusted", (void *)art_dexfile_set_trusted, false },
     { "_ZN3artL18DexFile_setTrustedEP7_JNIEnvP7_jclassP8_jobject", (void *)art_dexfile_set_trusted, false },
     { "_ZN3art3jni12JniIdManager15EncodeGenericIdINS_9ArtMethodEEEmNS_16ReflectiveHandleIT_EE", (void *)art_encode_generic_id, false },
@@ -1142,7 +1247,7 @@ static void w64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }
 #define TEXT_VADDR 0x10000u
 #define DATA_VADDR 0x20000u
 
-static bool art_write_libart(const char *path)
+static bool art_write_artlib(const char *path, const char *soname)
 {
     /* symbols sorted by GNU-hash bucket (the hash table requires it) */
     int order[N_ART_SYMS];
@@ -1156,7 +1261,7 @@ static bool art_write_libart(const char *path)
     /* string table */
     size_t strsz = 1;
     for (size_t i = 0; i < N_ART_SYMS; i++) strsz += strlen(k_art_syms[i].name) + 1;
-    strsz += strlen("libart.so") + 1;
+    strsz += strlen(soname) + 1;
     /* layout */
     size_t phoff = 64, phnum = 3;
     size_t dynoff = phoff + phnum * 56;
@@ -1221,7 +1326,7 @@ static bool art_write_libart(const char *path)
         memcpy(b + so, k_art_syms[i].name, l);
         so += l;
     }
-    memcpy(b + so, "libart.so", 10);
+    memcpy(b + so, soname, strlen(soname) + 1);
     for (int i = 0; i < (int)N_ART_SYMS; i++) {
         int s = order[i];
         size_t o = symoff + (size_t)(i + 1) * 24;
@@ -1315,6 +1420,12 @@ const char *tl_art_libart_host_path(void)
     if (!g_libart_path[0]) snprintf(g_libart_path, sizeof(g_libart_path), "%s/.husk-libart.so", tl_data_dir());
     return g_libart_path;
 }
+static char g_libdexfile_path[1024];
+const char *tl_art_libdexfile_host_path(void)
+{
+    if (!g_libdexfile_path[0]) snprintf(g_libdexfile_path, sizeof(g_libdexfile_path), "%s/.husk-libdexfile.so", tl_data_dir());
+    return g_libdexfile_path;
+}
 
 static void *g_stub_register_native, *g_stub_unregister_native, *g_stub_mark_visibly;
 static tl_lib *g_libart;
@@ -1334,14 +1445,20 @@ void tl_art_init(void)
     art_ensure_runtime();
     if (atomic_load(&g_art_ready)) return;
     mkdir(tl_data_dir(), 0755);
-    if (!art_write_libart(tl_art_libart_host_path())) {
+    if (!art_write_artlib(tl_art_libart_host_path(), "libart.so")) {
         /* the data dir write failed on device in 1.0.23 (no libart, hook frameworks saw no ART symbols):
            fall back to the process temp dir, and leave g_art_ready clear so a later call retries */
         const char *tmp = getenv("TMPDIR");
         if (!tmp || !tmp[0]) { tl_log_line("art: could not write libart.so"); return; }
         snprintf(g_libart_path, sizeof(g_libart_path), "%s/.husk-libart.so", tmp);
-        if (!art_write_libart(g_libart_path)) { tl_log_line("art: could not write libart.so"); return; }
+        snprintf(g_libdexfile_path, sizeof(g_libdexfile_path), "%s/.husk-libdexfile.so", tmp);
+        if (!art_write_artlib(g_libart_path, "libart.so")) { tl_log_line("art: could not write libart.so"); return; }
     }
+    /* libdexfile.so carries the same symbol table (1.0.32): shells
+       dlopen it for the DexFileLoader family and abort when the
+       dlopen fails. */
+    if (!art_write_artlib(tl_art_libdexfile_host_path(), "libdexfile.so"))
+        tl_log_line("art: could not write libdexfile.so");
     atomic_store(&g_art_ready, 1);
     /* The libart stub executes from the JIT dual mapping. When the
      * runtime is prepared ahead of the JIT claim the mapping is not
@@ -1379,6 +1496,9 @@ void tl_art_init(void)
         return;
     }
     tl_ld_init(g_libart);
+    tl_lib *libdexfile = tl_ld_load("/apex/com.android.art/lib64/libdexfile.so");
+    if (libdexfile) { tl_ld_init(libdexfile); tl_log_line("art: libdexfile.so loaded for DexFileLoader probes"); }
+    else tl_log_line("art: libdexfile.so did not load");
     g_stub_register_native = tl_ld_sym(g_libart, "_ZN3art11ClassLinker14RegisterNativeEPNS_6ThreadEPNS_9ArtMethodEPKv");
     g_stub_unregister_native = tl_ld_sym(g_libart, "_ZN3art11ClassLinker16UnregisterNativeEPNS_6ThreadEPNS_9ArtMethodE");
     g_stub_mark_visibly = tl_ld_sym(g_libart, "_ZN3art26VisiblyInitializedCallback23MarkVisiblyInitializedEPNS_6ThreadENS_6ObjPtrINS_6mirror5ClassEEE");

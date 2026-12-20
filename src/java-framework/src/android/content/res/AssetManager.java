@@ -92,11 +92,17 @@ public final class AssetManager implements AutoCloseable {
     public static int getGlobalAssetManagerCount() { return 0; }
     public static android.content.res.AssetManager getSystem() { return null; }
     public void addApkKeys(java.util.List p0, boolean p1) {}
-    public int addAssetPath(java.lang.String p0) { return 0; }
-    public int addAssetPathAsSharedLibrary(java.lang.String p0) { return 0; }
-    public int addOverlayPath(java.lang.String p0) { return 0; }
+    /* A real cookie (1.0.32): shells treat 0 as failure and abort
+       their resources exchange. Cookies are 1-based per manager. */
+    private final java.util.ArrayList<String> mAssetPaths = new java.util.ArrayList<>();
+    public int addAssetPath(java.lang.String p0) {
+        if (p0 == null) return 0;
+        synchronized (mAssetPaths) { int i = mAssetPaths.indexOf(p0); if (i >= 0) return i + 1; mAssetPaths.add(p0); return mAssetPaths.size(); }
+    }
+    public int addAssetPathAsSharedLibrary(java.lang.String p0) { return addAssetPath(p0); }
+    public int addOverlayPath(java.lang.String p0) { return addAssetPath(p0); }
     public boolean containsAllocatedTable() { return false; }
-    public int findCookieForPath(java.lang.String p0) { return 0; }
+    public int findCookieForPath(java.lang.String p0) { synchronized (mAssetPaths) { int i = mAssetPaths.indexOf(p0); return i >= 0 ? i + 1 : 0; } }
     public android.content.res.ApkAssets[] getApkAssets() { return (android.content.res.ApkAssets[]) huskFill.get("ApkAssets"); }
     public java.lang.String[] getApkPaths() { return null; }
     public android.util.SparseArray getAssignedPackageIdentifiers() { return null; }

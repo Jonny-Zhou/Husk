@@ -113,7 +113,14 @@ public class PackageManager {
         husk.ArchiveResources resources;
         long mtime;
     }
-    private static final java.util.HashMap<String, ArchiveInfo> sArchives = new java.util.HashMap<>();
+    /* Bounded (1.0.32): an unbounded archive cache kept every
+       installed APK's resource table resident, and one unreadable
+       archive's exception escaped into the asking app's main thread
+       (MT died building its app list). Failures are cached too, so
+       a broken archive is not re-parsed on every query. */
+    private static final java.util.LinkedHashMap<String, ArchiveInfo> sArchives = new java.util.LinkedHashMap<String, ArchiveInfo>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, ArchiveInfo> e) { return size() > 8; }
+    };
     static ArchiveInfo archiveInfo(String apkPath) {
         if (apkPath == null) return null;
         java.io.File f = new java.io.File(apkPath);
@@ -123,10 +130,26 @@ public class PackageManager {
             if (ai != null && ai.mtime == f.lastModified()) return ai;
             ai = new ArchiveInfo();
             ai.mtime = f.lastModified();
-            ai.archive = husk.Manifest.parseArchive(apkPath);
-            ai.resources = new husk.ArchiveResources(apkPath);
+            try {
+                ai.archive = husk.Manifest.parseArchive(apkPath);
+                ai.resources = new husk.ArchiveResources(apkPath);
+            } catch (Throwable t) {
+                android.util.Log.w("PackageManager", "pm: archive unreadable: " + apkPath + ": " + t);
+                ai.archive = null;
+                ai.resources = null;
+            }
             sArchives.put(apkPath, ai);
             return ai;
+        }
+    }
+    /** A foreign archive's label, or null: never throws into the caller. */
+    private static String archiveLabel(ArchiveInfo ai) {
+        try {
+            if (ai == null || ai.archive == null) return null;
+            if (ai.archive.appLabelText != null) return ai.archive.appLabelText;
+            return ai.resources != null ? ai.resources.label(ai.archive.appLabelRes) : null;
+        } catch (Throwable t) {
+            return null;
         }
     }
     private static java.io.File installedApkFile(String pkg) {
@@ -168,7 +191,7 @@ public class PackageManager {
             java.io.File apk = new java.io.File(new java.io.File(root, pkg), "base.apk");
             if (apk.isFile()) {
                 a.sourceDir = a.publicSourceDir = apk.getPath();
-                a.nativeLibraryDir = apk.getParent() + "/lib";
+                a.nativeLibraryDir = apk.getParent() + "/lib/arm64";
                 a.dataDir = "/data/data/" + pkg;
                 p.firstInstallTime = p.lastUpdateTime = apk.lastModified();
                 ArchiveInfo ai = archiveInfo(apk.getPath());
@@ -180,14 +203,16 @@ public class PackageManager {
                     a.labelRes = ai.archive.appLabelRes;
                     a.icon = ai.archive.appIconRes;
                     a.theme = ai.archive.appTheme;
-                    String label = ai.archive.appLabelText != null ? ai.archive.appLabelText : ai.resources.label(ai.archive.appLabelRes);
+                    String label = archiveLabel(ai);
                     if (label != null) a.nonLocalizedLabel = label;
                     p.requestedPermissions = ai.archive.permissions.toArray(new String[0]);
                     p.requestedPermissionsFlags = new int[p.requestedPermissions.length];
                     java.util.Arrays.fill(p.requestedPermissionsFlags, PackageInfo.REQUESTED_PERMISSION_GRANTED);
                 }
-                p.signatures = husk.ApkSigner.signatures(apk.getPath());
-                p.signingInfo = new SigningInfo(p.signatures, husk.ApkSigner.schemeVersion(apk.getPath()));
+                try {
+                    p.signatures = husk.ApkSigner.signatures(apk.getPath());
+                    p.signingInfo = new SigningInfo(p.signatures, husk.ApkSigner.schemeVersion(apk.getPath()));
+                } catch (Throwable t) { /* a foreign archive's signature read must not kill the asker (1.0.32) */ }
             }
         }
         p.applicationInfo = a;
@@ -231,10 +256,10 @@ public class PackageManager {
         a.labelRes = ar.appLabelRes;
         a.icon = ar.appIconRes;
         a.theme = ar.appTheme;
-        String label = ar.appLabelText != null ? ar.appLabelText : ai.resources.label(ar.appLabelRes);
+        String label = archiveLabel(ai);
         a.nonLocalizedLabel = label != null ? label : pkg;
         a.sourceDir = a.publicSourceDir = apkPath;
-        a.nativeLibraryDir = apk.getParent() != null ? apk.getParent() + "/lib" : "/data/app/" + pkg + "/lib";
+        a.nativeLibraryDir = apk.getParent() != null ? apk.getParent() + "/lib/arm64" : "/data/app/" + pkg + "/lib/arm64";
         a.dataDir = "/data/data/" + pkg;
         a.flags = ApplicationInfo.FLAG_HAS_CODE | ApplicationInfo.FLAG_ALLOW_BACKUP | ApplicationInfo.FLAG_SUPPORTS_RTL
             | ApplicationInfo.FLAG_HARDWARE_ACCELERATED | ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS
@@ -604,6 +629,18 @@ public class PackageManager {
             r.nonLocalizedLabel = "Package installer";
             l.add(r);
         }
+        /* The system Settings screens resolve (1.0.32): the core's own
+         * settings page answers android.settings.*, as com.android.settings
+         * does on a phone -- apps that check resolveActivity before
+         * asking must find it. AppRunner.startActivity routes the
+         * intent to the settings page (it excludes com.android.settings
+         * from the app-switch path by reaching the system branch). */
+        if (l.isEmpty() && i.getAction() != null && i.getAction().startsWith("android.settings.")) {
+            ResolveInfo r = new ResolveInfo(); r.activityInfo = new ActivityInfo();
+            r.activityInfo.name = "com.android.settings.Settings"; r.activityInfo.packageName = "com.android.settings";
+            r.activityInfo.exported = true; r.activityInfo.enabled = true;
+            r.nonLocalizedLabel = "Settings"; l.add(r);
+        }
         if (l.isEmpty() && i.getData() != null && ("http".equals(i.getData().getScheme()) || "https".equals(i.getData().getScheme()) || "mailto".equals(i.getData().getScheme()))) {
             ResolveInfo r = new ResolveInfo(); r.activityInfo = new ActivityInfo(); r.activityInfo.name = "com.android.browser.Browser"; r.activityInfo.packageName = "com.android.browser"; r.nonLocalizedLabel = "Browser"; l.add(r);
         }
@@ -710,7 +747,7 @@ public class PackageManager {
     public List<PackageInfo> getInstalledPackages(int flags) {
         ArrayList<PackageInfo> l = new ArrayList<>();
         for (String pkg : installedApks()) {
-            try { l.add(getPackageInfo(pkg, flags)); } catch (NameNotFoundException e) {}
+            try { l.add(getPackageInfo(pkg, flags)); } catch (Throwable t) { /* one unreadable package must not kill the list (1.0.32) */ }
         }
         try { l.add(getPackageInfo("android", flags)); } catch (NameNotFoundException e) {}
         for (String g : new String[] { husk.GooglePackages.GMS, husk.GooglePackages.VENDING, husk.GooglePackages.GSF, husk.GooglePackages.WEBVIEW })

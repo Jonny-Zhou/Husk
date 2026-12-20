@@ -62,6 +62,7 @@ public final class Native {
     public static native int uiModeType();                   // Configuration UI_MODE_TYPE_*: 1 normal, 4 television
     public static native int displayRotation();              // Surface.ROTATION_* (1.0.29): follows the presentation's turn
     public static native void requestAppSwitch(String pkg, String component);   // another installed APK should take over (1.0.29)
+    public static native void openSystemSettings(String action);   // android.settings.* opens the core's settings page (1.0.32)
     public static native void stopGL(Object view);           // the GLSurfaceView's surface is gone (1.0.29)
     public static native float fontScale();                  // Configuration.fontScale from the host config (1.0.29)
     public static native boolean is24Hour();                 // the phone's clock shows 24-hour time

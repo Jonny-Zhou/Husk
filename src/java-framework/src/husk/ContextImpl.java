@@ -22,6 +22,11 @@ public final class ContextImpl extends Context {
     /* AOSP's names, read by packers and loader shells: the APK record, the process's ActivityThread and a loader of the context's own */
     final android.app.LoadedApk mPackageInfo = android.app.LoadedApk.self();
     final android.app.ActivityThread mMainThread = android.app.ActivityThread.currentActivityThread();
+    /* AOSP ContextImpl.mOuterContext (1.0.32): loader shells
+       (Virbox) read and swap it during attach; absent, their
+       GetFieldID fails and the shell aborts the process. */
+    Context mOuterContext;
+    void setOuterContext(Context outer) { mOuterContext = outer; }
     private ClassLoader mClassLoader;
     private final String mBasePackageName = Native.packageName(), mOpPackageName = mBasePackageName;
     private Resources.Theme mTheme;

@@ -24,6 +24,10 @@ public class Resources {
     private static Resources sSystem;
 
     private final AssetManager mAssets;
+    /* AOSP's delegate (1.0.32): loader shells replace the asset
+       manager through ResourcesImpl during attach, so getAssets
+       answers through it. */
+    private ResourcesImpl mResourcesImpl;
     private final DisplayMetrics mMetrics = new DisplayMetrics();
     private final Configuration mConfig = Configuration.huskDevice();
     private ResTable.Config mCfg;
@@ -37,6 +41,8 @@ public class Resources {
     public Resources(AssetManager a) { this(a, null, null); }
     public Resources(AssetManager a, DisplayMetrics m, Configuration c) {
         mAssets = a;
+        mResourcesImpl = new ResourcesImpl(a);
+        android.app.ResourcesManager.getInstance().register(this);
         mMetrics.setToDefaults();
         if (m != null) mMetrics.setTo(m);
         /* a configuration given here overrides the device's only where it says something (Android's updateFrom) */
@@ -140,7 +146,9 @@ public class Resources {
     static ResTable table(int id) { return ((id >>> 24) == 1) ? sFramework : sApp; }
 
     public static Resources getSystem() { synchronized (sLock) { if (sSystem == null) sSystem = new Resources(new AssetManager()); return sSystem; } }
-    public final AssetManager getAssets() { return mAssets; }
+    public final AssetManager getAssets() { ResourcesImpl impl = mResourcesImpl; return impl != null && impl.getAssets() != null ? impl.getAssets() : mAssets; }
+    /** AOSP's accessor shells use to reach the delegate. */
+    public ResourcesImpl getImpl() { return mResourcesImpl; }
     public DisplayMetrics getDisplayMetrics() { refreshConfigIfNeeded(); return mMetrics; }
     public Configuration getConfiguration() { refreshConfigIfNeeded(); return mConfig; }
     public void updateConfiguration(Configuration c, DisplayMetrics m) {

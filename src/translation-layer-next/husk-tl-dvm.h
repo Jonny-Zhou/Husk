@@ -46,6 +46,7 @@ void tl_dvm_prewarm_hot(void);
 bool tl_dvm_defines_class(const char *jni_name);
 /* Add an app's DEX files (every classesN.dex in the APK), after the boot class path. */
 bool tl_dvm_add_apk(const char *apk);
+bool tl_dvm_add_dex_bytes(const uint8_t *b, size_t size, const char *label);
 /* Drop every DEX added after the boot class path, so another app can load. The runtime stays up. */
 void tl_dvm_drop_app(void);
 bool tl_dvm_running(void);

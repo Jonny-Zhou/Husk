@@ -132,6 +132,9 @@ public final class AppRunner {
         android.app.ActivityThread.huskBind(app);
         Application.huskSet(app);
         ContextImpl.setApplication(app);
+        /* AOSP: the base ContextImpl's outer context is the
+           Application wrapping it (1.0.32) */
+        if (base instanceof ContextImpl) ((ContextImpl) base).setOuterContext(app);
         app.huskAttach(base);
         installProviders(app);
         Looper.setInputSink(AppRunner::deliver);
@@ -286,13 +289,20 @@ public final class AppRunner {
          * (explicit component or implicit match), write the switch
          * request for the host, and end this app cleanly. The host
          * spawns a fresh core process for the requested package. */
-        {
+        /* Only an intent that names its target (explicit component or
+           package scope) switches apps (1.0.32): a bare implicit
+           intent an app fires at startup (MT's housekeeping) must
+           not end the app because some other APK happens to match
+           it. Launchers reach foreign apps through explicit
+           components, as Android launchers do. */
+        if (i.getComponent() != null || i.getPackage() != null) {
             android.content.pm.PackageManager pm = from.getPackageManager();
             android.content.pm.ResolveInfo target = null;
             try { target = pm.resolveActivity(i, 0); } catch (Exception e) {}
             if (target != null && target.activityInfo != null
                     && !Native.packageName().equals(target.activityInfo.packageName)
                     && !"com.android.packageinstaller".equals(target.activityInfo.packageName)
+                    && !"com.android.settings".equals(target.activityInfo.packageName)
                     && !"com.android.browser".equals(target.activityInfo.packageName)) {
                 android.util.Log.d("Husk", "startActivity -> switching to " + target.activityInfo.packageName + "/" + target.activityInfo.name);
                 Native.requestAppSwitch(target.activityInfo.packageName, target.activityInfo.name);
@@ -309,6 +319,24 @@ public final class AppRunner {
             // a screen for these; Husk has none, so the caller hears the user said no (#170: SwagCycle asked for Bluetooth)
             || (action != null && action.startsWith("android.") && pkg == null && i.getComponent() == null);
         if (system) {
+            /* A Settings screen (1.0.32): the core has one -- its own
+             * settings page, opened the way the host's ZCDroid settings
+             * entry opens it. Swallowing the intent left an app whose
+             * only job is opening Settings to finish and exit, which
+             * read as a crash. Asked for a result, the caller still
+             * hears the user backed out (the settings page is a host
+             * switch, not a child activity); otherwise this app ends
+             * cleanly and the host opens the settings page. */
+            boolean settings = "com.android.settings".equals(pkg)
+                || (action != null && action.startsWith("android.settings."));
+            if (settings) {
+                android.util.Log.d("Husk", "startActivity -> system settings page (" + action + ")");
+                Native.openSystemSettings(action != null ? action : "android.settings.SETTINGS");
+                if (request < 0) { Native.exit(); return; }
+                final Activity caller = from instanceof Activity ? (Activity) from : top();
+                if (caller != null) sHandler.post(() -> caller.huskActivityResult(request, Activity.RESULT_CANCELED, null));
+                return;
+            }
             final Activity caller = from instanceof Activity ? (Activity) from : top();
             if (request >= 0 && caller != null) sHandler.post(() -> caller.huskActivityResult(request, Activity.RESULT_CANCELED, null));
             return;
@@ -465,8 +493,21 @@ public final class AppRunner {
             for (int i = 0; i < g.getChildCount(); i++) walkSurfaceViews(g.getChildAt(i), created);
         }
     }
+    private static long sLastTouchAt;
+    /** Rotation re-registers input (1.0.32): forget every pointer the
+     *  host thinks is down, so the next tap starts a fresh gesture
+     *  instead of joining a stale one. */
+    public static void resetTouchPointers() { down = 0; downTime = 0; sLastTouchAt = 0; }
     private static void touch(int phase, int id, float x, float y) {
         long now = SystemClock.uptimeMillis();
+        /* Self-heal (1.0.32): a pointer whose UP/CANCEL was lost
+           (rotation, queue pressure) would turn every later tap
+           into POINTER_DOWN with no DOWN before it -- dead touch
+           until reopen. A fresh DOWN after a quiet gap while
+           pointers are still tabled means the old gesture is gone:
+           forget it and start clean. */
+        if (phase == 0 && down > 0 && now - sLastTouchAt > 1500) resetTouchPointers();
+        sLastTouchAt = now;
         int idx = -1;
         for (int i = 0; i < down; i++) if (ids[i] == id) idx = i;
         int action;

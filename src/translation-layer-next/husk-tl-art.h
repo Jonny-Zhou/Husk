@@ -99,6 +99,7 @@ bool tl_quick_call(void *entry, tl_art_method *h, dvm_method *m, jobj *self, con
 /* ---- libart.so and the runtime singletons ---- */
 void tl_art_init(void);                 /* arena, Runtime, libart.so generated and loaded */
 const char *tl_art_libart_host_path(void);  /* the generated file (for path translation) */
+const char *tl_art_libdexfile_host_path(void);
 void *tl_art_thread(void);              /* this thread's art::Thread stand-in */
 void tl_art_thread_set_env(void *env);  /* record the thread's JNIEnv in its Thread struct */
 void tl_art_mark_visibly_initialized(dvm_class *c);     /* after <clinit>: through the guest stub */

@@ -322,6 +322,13 @@ static const tl_jhle k_gms[] = {
     M("dalvik/system/PathClassLoader", "loadClass", CLS_, CL_loadClass), M("dalvik/system/PathClassLoader", "findClass", CLS_, CL_loadClass),
     M("dalvik/system/DexClassLoader", "loadClass", CLS_, CL_loadClass),
     M("dalvik/system/DexClassLoader", "<init>", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V", CL_init),
+    /* DexPathList$Element's pre-API-26 constructors (1.0.32): packer
+       shells (Virbox) build elements with them; API 34's DexPathList
+       dropped them, and a NoSuchMethodError here aborts the shell.
+       The element's fields are set by the shell itself afterwards. */
+    M("dalvik/system/DexPathList$Element", "<init>", "(Ljava/io/File;ZLjava/io/File;Ldalvik/system/DexFile;)V", CL_init),
+    M("dalvik/system/DexPathList$Element", "<init>", "(Ljava/io/File;Ljava/io/File;Ldalvik/system/DexFile;)V", CL_init),
+    M("dalvik/system/DexPathList$Element", "<init>", "(Ljava/io/File;Ljava/util/zip/ZipFile;Ldalvik/system/DexFile;)V", CL_init),
 
     /* Task */
     M(TASK, "isComplete", "()Z", Task_isComplete), M(TASK, "isSuccessful", "()Z", Task_isSuccessful),

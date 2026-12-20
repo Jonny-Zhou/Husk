@@ -515,13 +515,32 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // Android status-bar-height inset.
         let topFloor: CGFloat = 24
         func floorTop(_ v: CGFloat) -> CGFloat { max(v, topFloor) }
+        // The window's top edge carries the iOS status bar (59pt on
+        // Dynamic Island phones): the guest view runs full-bleed under
+        // it, so a component sourced from the top edge is floored at
+        // the status bar's real height, not the 24pt Android default.
+        // With only the 24pt floor the app padded 24dp and its header
+        // slid under the status bar (TV app, Jonny 22:28 CST). In
+        // landscape the status bar is hidden (height 0) and the 24pt
+        // floor stands. Side-sourced surface-top components keep the
+        // 24pt floor: no bar sits on a window side edge (1.0.32).
+        let statusBarH = window?.windowScene?.statusBarManager?.statusBarFrame.height ?? 0
+        let topEdge = max(s.top, statusBarH, topFloor)
+        // The host's Android navigation bar (52pt, drawn over the guest's
+        // bottom edge) is the surface's bottom inset, as Android's nav bar
+        // is: the guest safe area reports only the home indicator (34pt),
+        // so bottom-anchored dialogs slid under the bar and their buttons
+        // could not be tapped (Wandoujia, Jonny 22:11 CST). Floor every
+        // component sourced from the window's bottom edge at the bar's
+        // height (1.0.32).
+        let sb = max(s.bottom, 52)
         switch presentationMode {
         case .rotatedTopRight:
             // Surface left = window top, surface top = window right.
-            return (px(s.top), px(floorTop(s.right)), px(s.bottom), px(s.left))
+            return (px(topEdge), px(floorTop(s.right)), px(sb), px(s.left))
         case .rotatedTopLeft:
             // Surface left = window bottom, surface top = window left.
-            return (px(s.bottom), px(floorTop(s.left)), px(s.top), px(s.right))
+            return (px(sb), px(floorTop(s.left)), px(topEdge), px(s.right))
         case .letterboxed, .stretchedFill:
             // The bars already clear the side insets; what remains of the
             // top/bottom insets scales with the surface (per-axis, so the
@@ -532,10 +551,20 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             let ky = CGFloat(presentationSurface.h) / r.height
             func pxX(_ v: CGFloat) -> Int32 { Int32((max(0, v) * kx).rounded()) }
             func pxY(_ v: CGFloat) -> Int32 { Int32((max(0, v) * ky).rounded()) }
-            return (pxX(s.left - r.minX), pxY(floorTop(s.top - r.minY)),
-                    pxX(s.right - (bounds.width - r.maxX)), pxY(s.bottom - (bounds.height - r.maxY)))
+            return (pxX(s.left - r.minX), pxY(floorTop(topEdge - r.minY)),
+                    pxX(s.right - (bounds.width - r.maxX)), pxY(sb - (bounds.height - r.maxY)))
         case .upright:
-            return (px(s.left), px(floorTop(s.top)), px(s.right), px(s.bottom))
+            // Scene-rotated presentation (1.0.32): the rect is transposed
+            // and the scene carries the turn, so the surface's edges face
+            // the window's side edges exactly as in the rotated modes;
+            // report the matching rotated tuple.
+            if presentationRect.width > 0, presentationRect != bounds {
+                if window?.windowScene?.interfaceOrientation == .landscapeLeft {
+                    return (px(sb), px(floorTop(s.left)), px(topEdge), px(s.right))
+                }
+                return (px(topEdge), px(floorTop(s.right)), px(sb), px(s.left))
+            }
+            return (px(s.left), px(topEdge), px(s.right), px(sb))
         }
     }
 
@@ -788,6 +817,23 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         if surfaceLandscape == windowLandscape {
             return (bw, bh, .upright, bounds)
         }
+        // One rotation authority (1.0.32): when the scene's interface
+        // orientation already disagrees with the window's shape, the host
+        // has turned the scene content itself (ZC rotates the guest scene
+        // and swaps the frame, so the bounds come back portrait-shaped
+        // while the interface reads landscape). Rotating the layer on top
+        // of that stacked two turns and cropped the edges (CarMore,
+        // Jonny 22:09 CST). In that state the scene provides the turn:
+        // present the surface upright in the transposed rect and let the
+        // scene rotation carry it. Exactly one turn happens on every
+        // path: host turns the window (upright above), scene turns the
+        // content (here), or neither (rotated layer below).
+        let ifaceLandscape = window?.windowScene?.interfaceOrientation.isLandscape ?? windowLandscape
+        if ifaceLandscape == surfaceLandscape {
+            let rect = CGRect(x: (bounds.width - bounds.height) / 2, y: (bounds.height - bounds.width) / 2,
+                              width: bounds.height, height: bounds.width)
+            return (surfaceLandscape ? long : short, surfaceLandscape ? short : long, .upright, rect)
+        }
         if surfaceLandscape {
             // Landscape surface, portrait window: rotated to fill. The
             // side is Android's: ROTATION_90 (the surface top on the
@@ -810,9 +856,21 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         guard bounds.width > 0, bounds.height > 0 else { return }
         let (w, h, mode, rect) = presentation()
         if mode != presentationMode || rect != presentationRect || presentationSurface.w != w || presentationSurface.h != h {
+            // Rotation re-registers input (1.0.32): a gesture that
+            // straddles the turn has coordinates in the old
+            // presentation; cancel it whole so neither side keeps a
+            // half-dead pointer (touch died after landscape ->
+            // portrait until reopen, Jonny 22:30 CST). The transform
+            // itself is recomputed from the new presentation state
+            // on every touch (surfacePoint reads it live).
+            if !pointers.isEmpty {
+                husk_unity_touch(3, pointers.values.first ?? 0, 0, 0)
+                pointers.removeAll()
+            }
             presentationMode = mode
             presentationRect = rect
             presentationSurface = (w, h)
+            applyInsets(force: true)
             let iface = window?.windowScene?.interfaceOrientation.rawValue ?? -1
             HuskLog.log("tl", "surface presentation mode=\(mode) viewport=\(Int(bounds.width))x\(Int(bounds.height)) surface=\(w)x\(h) rect=\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height)) class=\(orientationClass) manifest=\(husk_apk_orientation(apk)) side=\(husk_apk_orientation_side(apk)) iface=\(iface) device=\(UIDevice.current.orientation.rawValue)")
             if engine == .java {
@@ -1501,7 +1559,14 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             return ((cx - r.minX) / r.width * CGFloat(presentationSurface.w),
                     (cy - r.minY) / r.height * CGFloat(presentationSurface.h))
         case .upright:
-            return (p.x * k, p.y * k)
+            // Rect-proportional (1.0.32): the scene-rotated presentation
+            // draws upright into a transposed rect; touches and drawing
+            // share the view's local space, so the rect mapping is exact
+            // there too and reduces to p*k when the rect is the bounds.
+            let r = presentationRect
+            guard r.width > 0, r.height > 0 else { return (p.x * k, p.y * k) }
+            return ((p.x - r.minX) / r.width * CGFloat(presentationSurface.w),
+                    (p.y - r.minY) / r.height * CGFloat(presentationSurface.h))
         }
     }
 
@@ -1519,7 +1584,13 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?)     { send(touches, phase: 1) }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?)     { send(touches, phase: 2) }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        send(touches, phase: 2)
+        // A cancel is a cancel (1.0.32): sent as UP (phase 2) it left
+        // the other pointers of a multi-touch gesture down in the
+        // Java pointer table, so the next tap arrived as
+        // POINTER_DOWN with no DOWN before it and every tap after a
+        // rotation-cancel was dead until the app reopened. Phase 3
+        // clears the whole gesture on the Java side.
+        send(touches, phase: 3)
         pointers.removeAll()
     }
 }

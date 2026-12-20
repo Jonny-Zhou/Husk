@@ -21,6 +21,7 @@ public final class ViewRoot implements ViewParent {
     private static int[] sInsets = { 0, 0, 0, 0 };     /* left, top, right, bottom: the notch / status bar and home indicator areas */
     private static int sImeBottom;
     private static ViewRoot sTouchTarget;
+    private static boolean sGestureActive;
 
     final View mView;
     WindowManager.LayoutParams mLp;
@@ -274,6 +275,21 @@ public final class ViewRoot implements ViewParent {
             android.content.res.Resources.getSystem().updateConfiguration(cfg, dm);
             mLayoutRequested = true;
             requestApplyInsets();
+            /* Rotation re-registers input (1.0.32): the gesture in
+               flight was aimed through the old presentation; cancel
+               it at its target and forget the pointer table, so the
+               first tap after the turn starts a fresh gesture
+               through the new transform (touch died after
+               landscape -> portrait until reopen). */
+            if (sTouchTarget != null) {
+                long t = android.os.SystemClock.uptimeMillis();
+                MotionEvent c = MotionEvent.huskObtain(t, t, MotionEvent.ACTION_CANCEL, 1,
+                        new int[]{0}, new float[]{0}, new float[]{0});
+                sTouchTarget.mView.dispatchTouchEvent(c);
+                sTouchTarget = null;
+            }
+            sGestureActive = false;
+            AppRunner.resetTouchPointers();
             AppRunner.onConfigurationChanged(cfg, changed);
         }
         mLastScreenW = sw; mLastScreenH = sh; mLastNight = night;
@@ -291,6 +307,17 @@ public final class ViewRoot implements ViewParent {
             int ws, hs;
             int lw = mLp.width, lh = mLp.height;
             int maxW = sw, maxH = sh;
+            /* A window that does not fill the screen (a dialog, a popup)
+             * is measured against the usable area, not the full surface
+             * (1.0.32): measured against the full height, a tall dialog
+             * overflowed the area its gravity placed it in and its
+             * buttons slid under the navigation bar (Wandoujia). The
+             * area is the same one Gravity.apply uses below. */
+            boolean fillsScreen = lw == ViewGroup.LayoutParams.MATCH_PARENT && lh == ViewGroup.LayoutParams.MATCH_PARENT;
+            if (!fillsScreen && (mLp.type >= 1000 || (mLp.flags & WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) == 0 && mLp.type != WindowManager.LayoutParams.TYPE_BASE_APPLICATION)) {
+                maxW = sw - sInsets[0] - sInsets[2];
+                maxH = sh - sInsets[1] - Math.max(sInsets[3], sImeBottom);
+            }
             if (lw == ViewGroup.LayoutParams.MATCH_PARENT) ws = View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.EXACTLY);
             else if (lw == ViewGroup.LayoutParams.WRAP_CONTENT) ws = View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST);
             else ws = View.MeasureSpec.makeMeasureSpec(lw, View.MeasureSpec.EXACTLY);
@@ -309,6 +336,14 @@ public final class ViewRoot implements ViewParent {
                 if (mLp.type >= 1000 || (mLp.flags & WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) == 0 && mLp.type != WindowManager.LayoutParams.TYPE_BASE_APPLICATION)
                     area.set(sInsets[0], sInsets[1], sw - sInsets[2], sh - Math.max(sInsets[3], sImeBottom));
                 Gravity.apply(g, w, h, area, mLp.x, mLp.y, out);
+                /* Final guard (1.0.32): a window larger than its area
+                 * (an explicit size, a stale measure) stays inside the
+                 * usable area, so its controls remain reachable. */
+                if (out.left < area.left) { out.right -= area.left - out.left; out.left = area.left; }
+                if (out.top < area.top) { out.bottom -= area.top - out.top; out.top = area.top; }
+                if (out.right > area.right) { out.left -= out.right - area.right; out.right = area.right; if (out.left < area.left) out.left = area.left; }
+                if (out.bottom > area.bottom) { out.top -= out.bottom - area.bottom; out.bottom = area.bottom; if (out.top < area.top) out.top = area.top; }
+                w = out.width(); h = out.height();
             }
             mX = out.left; mY = out.top; mW = w; mH = h;
             mView.layout(0, 0, w, h);
@@ -369,9 +404,129 @@ public final class ViewRoot implements ViewParent {
     }
 
     // ---- input
+    /* Television touch mapping (1.0.32): a TV app navigates by focus and
+     * D-pad keys and ignores touches (MarcoTV showed its UI but never
+     * reacted). In television uiMode a touch gesture becomes remote
+     * input: a tap moves focus to the focusable view under the finger
+     * (a tap on the already-focused view, or where nothing focusable
+     * sits, is DPAD_CENTER); a swipe emits DPAD direction keys, one per
+     * travel segment, so lists scroll; a long press is BACK. A view
+     * that is clickable but not focusable still gets its touch (a plain
+     * button in a dialog keeps working). */
+    private static float sTvDownX, sTvDownY, sTvSegX, sTvSegY;
+    private static long sTvDownAt;
+    private static boolean sTvSwiped, sTvPassThrough;
+    private static View tvFocusableAt(View v, float x, float y) {
+        View best = null;
+        if (v.getVisibility() == View.VISIBLE && v.isFocusable() && v.isEnabled()
+                && x >= 0 && y >= 0 && x < v.getWidth() && y < v.getHeight()) best = v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = g.getChildCount() - 1; i >= 0; i--) {
+                View c = g.getChildAt(i);
+                if (c.getVisibility() != View.VISIBLE) continue;
+                float cx = x + g.getScrollX() - c.getLeft(), cy = y + g.getScrollY() - c.getTop();
+                if (cx >= 0 && cy >= 0 && cx < c.getWidth() && cy < c.getHeight()) {
+                    View hit = tvFocusableAt(c, cx, cy);
+                    if (hit != null) return hit;
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+    private static View tvClickableAt(View v, float x, float y) {
+        View best = null;
+        if (v.getVisibility() == View.VISIBLE && v.isClickable() && !v.isFocusable()
+                && x >= 0 && y >= 0 && x < v.getWidth() && y < v.getHeight()) best = v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = g.getChildCount() - 1; i >= 0; i--) {
+                View c = g.getChildAt(i);
+                if (c.getVisibility() != View.VISIBLE) continue;
+                float cx = x + g.getScrollX() - c.getLeft(), cy = y + g.getScrollY() - c.getTop();
+                if (cx >= 0 && cy >= 0 && cx < c.getWidth() && cy < c.getHeight()) {
+                    View hit = tvClickableAt(c, cx, cy);
+                    if (hit != null) return hit;
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+    private static void tvKey(int code) {
+        long t = android.os.SystemClock.uptimeMillis();
+        dispatchKey(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
+        dispatchKey(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
+    }
+    /** Returns true when the gesture was consumed as remote input. */
+    private static boolean tvTouch(MotionEvent e) {
+        int am = e.getActionMasked();
+        if (sTvPassThrough && am != MotionEvent.ACTION_DOWN) {
+            if (am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_CANCEL) sTvPassThrough = false;
+            return false;
+        }
+        float x = e.getRawX(), y = e.getRawY();
+        float density = Math.max(1f, husk.Native.density());
+        float tapSlop = 24f * density, seg = 100f * density;
+        switch (am) {
+            case MotionEvent.ACTION_DOWN: {
+                sTvDownX = sTvSegX = x; sTvDownY = sTvSegY = y;
+                sTvDownAt = android.os.SystemClock.uptimeMillis(); sTvSwiped = false;
+                /* A plain clickable (not focusable) view under the finger
+                 * keeps the whole gesture as a normal touch. */
+                ViewRoot r = keyTarget();
+                sTvPassThrough = r != null && tvClickableAt(r.mView, x - r.mX, y - r.mY) != null;
+                return !sTvPassThrough;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                float dx = x - sTvSegX, dy = y - sTvSegY;
+                if (Math.abs(dx) < seg && Math.abs(dy) < seg) return true;
+                sTvSwiped = true;
+                if (Math.abs(dx) >= Math.abs(dy)) { tvKey(dx > 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT); sTvSegX = x; sTvSegY = y; }
+                else { tvKey(dy > 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN); sTvSegX = x; sTvSegY = y; }
+                return true;
+            }
+            case MotionEvent.ACTION_UP: {
+                if (sTvSwiped) return true;
+                float dx = x - sTvDownX, dy = y - sTvDownY;
+                if (Math.abs(dx) > tapSlop || Math.abs(dy) > tapSlop) {
+                    if (Math.abs(dx) >= Math.abs(dy)) tvKey(dx > 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT);
+                    else tvKey(dy > 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN);
+                    return true;
+                }
+                if (android.os.SystemClock.uptimeMillis() - sTvDownAt > 600) { tvKey(KeyEvent.KEYCODE_BACK); return true; }
+                ViewRoot r = keyTarget();
+                if (r == null) return true;
+                float lx = x - r.mX, ly = y - r.mY;
+                View hit = tvFocusableAt(r.mView, lx, ly);
+                View focused = r.mView.findFocus();
+                if (hit != null && hit != focused) { hit.requestFocus(); return true; }
+                tvKey(KeyEvent.KEYCODE_DPAD_CENTER);
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL:
+                return true;
+            default:
+                return true;
+        }
+    }
     /** A touch in screen coordinates, to the window it is for. */
     public static boolean dispatchTouch(MotionEvent e) {
+        if (husk.Native.uiModeType() == 4 && tvTouch(e)) return true;
         int am = e.getActionMasked();
+        /* A POINTER_DOWN with no gesture in flight means its DOWN
+           was lost (rotation, queue pressure): deliver it as the
+           DOWN it is, or the view hierarchy ignores the whole
+           gesture and touch stays dead (1.0.32). */
+        if (am == MotionEvent.ACTION_POINTER_DOWN && !sGestureActive) {
+            int idx = e.getActionIndex();
+            e = MotionEvent.huskObtain(e.getDownTime(), e.getEventTime(), MotionEvent.ACTION_DOWN, 1,
+                    new int[]{e.getPointerId(idx)}, new float[]{e.getX(idx)}, new float[]{e.getY(idx)});
+            am = MotionEvent.ACTION_DOWN;
+        }
+        if (am == MotionEvent.ACTION_DOWN) sGestureActive = true;
+        if (am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_CANCEL) sGestureActive = false;
         if (am == MotionEvent.ACTION_DOWN || sTouchTarget == null || sTouchTarget.mRemoved) {
             sTouchTarget = null;
             float x = e.getRawX(), y = e.getRawY();

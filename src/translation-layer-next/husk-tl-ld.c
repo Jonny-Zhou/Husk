@@ -233,11 +233,14 @@ bool tl_ld_add_apk(const char *path)
     return true;
 }
 
+static int g_app_has64 = -1;   /* the app carries arm64 libraries (see the ELF32 gate in map_library) */
+
 void tl_ld_reset_session(void)
 {
     pthread_mutex_lock(&g_big);
     for (int i = 0; i < G.napks; i++) tl_zip_close(&G.apks[i]);
     G.napks = 0;
+    g_app_has64 = -1;
     g_nsplits = 0;
     memset(g_apk_paths, 0, sizeof(g_apk_paths));
     memset(g_splits, 0, sizeof(g_splits));
@@ -2518,6 +2521,23 @@ static tl_lib *map_library(const char *name, uint8_t *file, size_t flen)
     if (G.nlibs >= MAX_LIBS) { tl_log_line("ld: too many libraries"); return NULL; }
     const elf_ehdr *eh = (const elf_ehdr *)file;
     if (tl_a32_is_elf(file, flen)) {
+        /* A 64-bit app's process cannot load a 32-bit library on
+           Android: bionic refuses and the app falls back to its
+           64-bit copy (1.0.32). WeChat extracted a 32-bit
+           libmmkv.so into data/lib and System.load'ed it; running
+           it through the a32 interpreter crashed the process,
+           where bionic's refusal would have sent WeChat to its
+           arm64 libmmkv. 32-bit-only apps (no arm64 libraries)
+           still translate. */
+        if (g_app_has64 < 0) {
+            g_app_has64 = 0;
+            for (int i = 0; i < G.napks && !g_app_has64; i++)
+                for (size_t k = 0; k < G.apks[i].count; k++) {
+                    const char *nm = G.apks[i].entries[k].name;
+                    if (!strncmp(nm, "lib/arm64-v8a/", 14) && strstr(nm, ".so")) { g_app_has64 = 1; break; }
+                }
+        }
+        if (g_app_has64) { tl_log_line("ld: %s is 32-bit in a 64-bit app; refusing as bionic does", name); return NULL; }
         tl_lib *A = calloc(1, sizeof(*A));
         if (!A) return NULL;
         if (!tl_a32_map(A, name, file, flen)) { free(A); return NULL; }

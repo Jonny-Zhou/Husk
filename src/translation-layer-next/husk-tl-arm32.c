@@ -16,9 +16,11 @@
 #include <string.h>
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -129,6 +131,8 @@ void tl_a32_set_reg(int i, uint32_t v) { if (i >= 0 && i < 16) CPU.r[i] = v; }
 uint32_t tl_a32_ret_hi(void) { return Gret_hi; }
 static uint32_t stack_word(int i);
 uint32_t tl_a32_stack_word(int i) { return stack_word(i); }
+static uint32_t lookup_export(const char *nm);   /* defined with the mapper, below */
+void *tl_a32_sym(tl_lib *L, const char *name);
 static void store32(uint32_t a, uint32_t v);
 static void store8(uint32_t a, uint32_t v);
 static uint32_t load32(uint32_t a);
@@ -146,8 +150,12 @@ void tl_a32_cpu_restore(uint32_t bufva, uint32_t val)
 {
     uint32_t *b = (uint32_t *)host(bufva); if (!b) return;
     for (int i = 0; i < 16; i++) Gjump_regs[i] = b[i];
-    Gjump_cpsr = b[16];
-    Gjump_regs[R_PC] = b[17]; Gjump_regs[R_SP] = b[18]; Gjump_regs[R_LR] = b[19];
+    /* The snapshot's cpsr was taken at the PLT (T=0) while b[17]
+       carries the Thumb return address (1.0.32): restore the T bit
+       from the address, as a return does, or longjmp lands on an
+       odd PC in ARM mode. */
+    Gjump_cpsr = (b[16] & ~0x20u) | ((b[17] & 1u) << 5);
+    Gjump_regs[R_PC] = b[17] & ~1u; Gjump_regs[R_SP] = b[18]; Gjump_regs[R_LR] = b[19];
     Gjump_regs[0] = val ? val : 1;
     Gjump = 1;
 }
@@ -189,23 +197,43 @@ static int intern_imp(const char *name, void *fn, int kind)
     return i;
 }
 
+/* A guest bulk copy whose range runs off the guest memory must fail
+   closed, not take the whole core down with it: WeChat's 32-bit
+   MMKV constructor memcpy'd past the arena end and the host
+   SIGSEGV killed the process (1.0.32). Clamp to the bytes that
+   exist and say so once. */
+static uint32_t range_clamp(uint32_t va, uint32_t n)
+{
+    if (!Gmem || va >= Gcap) return 0;
+    uint32_t room = (uint32_t)(Gcap - va);
+    if (n > room) {
+        static bool said;
+        if (!said) { said = true; tl_log_line("a32: bulk copy at 0x%x+%u clamped to guest memory (%u)", va, n, room); }
+        return room;
+    }
+    return n;
+}
 static void *wrap_memcpy(uint32_t d, uint32_t s, uint32_t n)
 {
     uint8_t *D = host(d), *S = host(s);
-    if (D && S) memcpy(D, S, n);
+    if (D && S) { uint32_t m = range_clamp(d, n); uint32_t m2 = range_clamp(s, n); memcpy(D, S, m < m2 ? m : m2); }
     return (void *)(uintptr_t)d;
 }
 static void *wrap_memmove(uint32_t d, uint32_t s, uint32_t n)
 {
     uint8_t *D = host(d), *S = host(s);
-    if (D && S) memmove(D, S, n);
+    if (D && S) { uint32_t m = range_clamp(d, n); uint32_t m2 = range_clamp(s, n); memmove(D, S, m < m2 ? m : m2); }
     return (void *)(uintptr_t)d;
 }
 static void *wrap_memset(uint32_t d, uint32_t c, uint32_t n)
 {
-    uint8_t *D = host(d); if (D) memset(D, (int)c, n); return (void *)(uintptr_t)d;
+    uint8_t *D = host(d); if (D) memset(D, (int)c, range_clamp(d, n)); return (void *)(uintptr_t)d;
 }
-static uint32_t wrap_strlen(uint32_t s) { const char *p = (const char *)host(s); return p ? (uint32_t)strlen(p) : 0; }
+static uint32_t wrap_strlen(uint32_t s)
+{
+    const char *p = (const char *)host(s);
+    return p ? (uint32_t)strnlen(p, (size_t)(Gcap - s)) : 0;
+}
 static int wrap_strcmp(uint32_t a, uint32_t b)
 {
     const char *A = (const char *)host(a), *B = (const char *)host(b);
@@ -228,7 +256,9 @@ static uint32_t wrap_calloc(uint32_t n, uint32_t sz)
 static int wrap_memcmp(uint32_t a, uint32_t b, uint32_t n)
 {
     const uint8_t *A = host(a), *B = host(b);
-    return (A && B) ? memcmp(A, B, n) : 0;
+    if (!A || !B) return 0;
+    uint32_t m = range_clamp(a, n), m2 = range_clamp(b, n);
+    return memcmp(A, B, m < m2 ? m : m2);
 }
 static void wrap_abort(void) { tl_log_line("a32: abort()"); CPU.r[R_PC] = SENTINEL; }
 static int wrap_log(int prio, uint32_t tag, uint32_t msg)
@@ -384,7 +414,18 @@ static uint32_t wrap_mutex_lock(uint32_t mu, uint32_t a, uint32_t b, uint32_t c)
 {
     (void)a; (void)b; (void)c;
     pthread_mutex_t *m = guest_mutex(mu);
-    return m ? (uint32_t)pthread_mutex_lock(m) : 0;
+    if (!m) return 0;
+    /* Release the interpreter lock while blocking (1.0.32), as
+       cond_wait does: a guest mutex held by another host thread
+       otherwise deadlocks against Glk. */
+    if (pthread_mutex_trylock(m) == 0) return 0;
+    int depth = Gdepth;
+    Gdepth = 0;
+    pthread_mutex_unlock(&Glk);
+    int r = pthread_mutex_lock(m);
+    pthread_mutex_lock(&Glk);
+    Gdepth = depth;
+    return (uint32_t)r;
 }
 static uint32_t wrap_mutex_unlock(uint32_t mu, uint32_t a, uint32_t b, uint32_t c)
 {
@@ -945,6 +986,80 @@ static uint32_t w_sprintf(uint32_t buf, uint32_t fmt, uint32_t a, uint32_t b)
     if (p) memcpy(p, tmp, strlen(tmp) + 1);
     return (uint32_t)n;
 }
+/* fortify *_chk: same work, the destination-size argument only
+   bounds it (1.0.32; MMKV imports the whole family). */
+static uint32_t w_memcpy_chk(uint32_t d, uint32_t s, uint32_t n, uint32_t dstlen)
+{ if (n > dstlen) n = dstlen; return (uint32_t)(uintptr_t)wrap_memcpy(d, s, n); }
+static uint32_t w_memmove_chk(uint32_t d, uint32_t s, uint32_t n, uint32_t dstlen)
+{ if (n > dstlen) n = dstlen; return (uint32_t)(uintptr_t)wrap_memmove(d, s, n); }
+static uint32_t w_memset_chk(uint32_t d, uint32_t c, uint32_t n, uint32_t dstlen)
+{ if (n > dstlen) n = dstlen; return (uint32_t)(uintptr_t)wrap_memset(d, c, n); }
+static uint32_t w_strcpy_chk(uint32_t d, uint32_t s, uint32_t dstlen, uint32_t a)
+{
+    (void)a;
+    char *D = (char *)host(d);
+    if (D && dstlen) { size_t room = (size_t)(Gcap - d); size_t c = dstlen < room ? dstlen : room; snprintf(D, c, "%s", gstr(s)); }
+    return d;
+}
+static uint32_t w_strcat_chk(uint32_t d, uint32_t s, uint32_t dstlen, uint32_t a)
+{
+    (void)a;
+    char *D = (char *)host(d);
+    if (D && dstlen) {
+        size_t room = (size_t)(Gcap - d);
+        size_t cur = strnlen(D, room), cap = dstlen < room ? dstlen : room;
+        if (cur < cap) snprintf(D + cur, cap - cur, "%s", gstr(s));
+    }
+    return d;
+}
+static uint32_t w_strlen_chk(uint32_t s, uint32_t slen, uint32_t a, uint32_t b)
+{ (void)slen; (void)a; (void)b; return wrap_strlen(s); }
+static uint32_t w_vsnprintf_chk(uint32_t buf, uint32_t maxlen, uint32_t flag, uint32_t slen)
+{
+    (void)flag; (void)slen;
+    return w_vsnprintf(buf, maxlen, stack_word(0), stack_word(1));
+}
+static uint32_t w_snprintf_chk(uint32_t buf, uint32_t maxlen, uint32_t flag, uint32_t slen)
+{
+    (void)flag; (void)slen;
+    char tmp[8192];
+    vargs v = { 0, 0, 16 };   /* fmt is stack word 0; varargs follow it */
+    int n = guest_vformat(tmp, sizeof(tmp), gstr(stack_word(0)), &v);
+    char *p = (char *)host(buf);
+    if (p && maxlen) { size_t c = strlen(tmp); if (c >= maxlen) c = maxlen - 1; memcpy(p, tmp, c); p[c] = 0; }
+    return (uint32_t)n;
+}
+static uint32_t w_vasprintf(uint32_t out, uint32_t fmt, uint32_t ap, uint32_t a)
+{
+    (void)a;
+    char tmp[8192];
+    vargs v = { 1, ap, 0 };
+    int n = guest_vformat(tmp, sizeof(tmp), gstr(fmt), &v);
+    uint32_t va = gstrdup(tmp);
+    store32(out, va);
+    return (uint32_t)n;
+}
+static uint32_t w_strdup(uint32_t s, uint32_t a, uint32_t b, uint32_t c)
+{ (void)a; (void)b; (void)c; return gstrdup(gstr(s)); }
+static uint32_t w_strndup(uint32_t s, uint32_t n, uint32_t a, uint32_t b)
+{
+    (void)a; (void)b;
+    const char *p = gstr(s);
+    size_t len = strnlen(p, n);
+    uint32_t va = halloc((uint32_t)len + 1);
+    if (va) { memcpy(host(va), p, len); host(va)[len] = 0; }
+    return va;
+}
+static uint32_t w_wmemchr(uint32_t s, uint32_t c, uint32_t n, uint32_t a)
+{
+    (void)a;
+    uint32_t *p = (uint32_t *)host(s);
+    if (!p) return 0;
+    uint32_t room = (uint32_t)((Gcap - s) / 4);
+    if (n > room) n = room;
+    for (uint32_t i = 0; i < n; i++) if (p[i] == c) return s + i * 4;
+    return 0;
+}
 static uint32_t w_snprintf(uint32_t buf, uint32_t sz, uint32_t fmt, uint32_t a)
 {
     (void)a;
@@ -1278,6 +1393,247 @@ static uint32_t w_getcwd(uint32_t buf, uint32_t sz, uint32_t a, uint32_t b)
 }
 static uint32_t w_chdir(uint32_t path, uint32_t a, uint32_t b, uint32_t c)
 { (void)path; (void)a; (void)b; (void)c; return 0; }
+
+/* mmap over the guest arena (1.0.32): MMKV maps its file and writes
+   through the mapping, so a stubbed mmap (returns 0) left it
+   copying into the void. A mapping is arena bytes; a file-backed
+   MAP_SHARED mapping reads in at map time and writes back on
+   msync/munmap. MAP_FAILED is (void*)-1. */
+#define A32_MAX_MAPS 64
+static struct { uint32_t va, len; int fd; int64_t off; bool shared; } Gmaps[A32_MAX_MAPS];
+static uint32_t a32_mmap(uint32_t len, uint32_t flags, int fd, int64_t off)
+{
+    if (!len) { set_gerrno(EINVAL); return 0xFFFFFFFFu; }
+    uint32_t va = halloc((len + 4095u) & ~4095u);
+    if (!va) { set_gerrno(ENOMEM); return 0xFFFFFFFFu; }
+    memset(host(va), 0, len);
+    bool shared = (flags & 1) != 0;   /* MAP_SHARED */
+    if (fd >= 0) {
+        ssize_t r = pread(fd, host(va), len, (off_t)off);
+        if (r < 0) set_gerrno(errno);
+    }
+    for (int i = 0; i < A32_MAX_MAPS; i++) if (!Gmaps[i].va) {
+        Gmaps[i].va = va; Gmaps[i].len = len; Gmaps[i].fd = fd; Gmaps[i].off = off; Gmaps[i].shared = shared;
+        break;
+    }
+    return va;
+}
+static void a32_map_writeback(int i)
+{
+    if (Gmaps[i].shared && Gmaps[i].fd >= 0 && host(Gmaps[i].va)) {
+        ssize_t r = pwrite(Gmaps[i].fd, host(Gmaps[i].va), Gmaps[i].len, (off_t)Gmaps[i].off);
+        if (r < 0) set_gerrno(errno);
+    }
+}
+static uint32_t w_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags)
+{
+    (void)addr; (void)prot;
+    int fd = (int)stack_word(0);
+    int64_t off = (int64_t)stack_word(1);   /* bionic off_t is 64-bit: lo word; hi word is 0 for files MMKV maps */
+    return a32_mmap(len, flags, fd, off);
+}
+static uint32_t w_munmap(uint32_t va, uint32_t len, uint32_t a, uint32_t b)
+{
+    (void)len; (void)a; (void)b;
+    for (int i = 0; i < A32_MAX_MAPS; i++) if (Gmaps[i].va && va >= Gmaps[i].va && va < Gmaps[i].va + Gmaps[i].len) {
+        a32_map_writeback(i);
+        Gmaps[i].va = 0;
+        return 0;
+    }
+    return 0;
+}
+static uint32_t w_msync(uint32_t va, uint32_t len, uint32_t flags, uint32_t a)
+{
+    (void)len; (void)flags; (void)a;
+    for (int i = 0; i < A32_MAX_MAPS; i++) if (Gmaps[i].va && va >= Gmaps[i].va && va < Gmaps[i].va + Gmaps[i].len) a32_map_writeback(i);
+    return 0;
+}
+static uint32_t w_mprotect(uint32_t va, uint32_t len, uint32_t prot, uint32_t a)
+{ (void)va; (void)len; (void)prot; (void)a; return 0; }
+static uint32_t w_flock(uint32_t fd, uint32_t op, uint32_t a, uint32_t b)
+{
+    (void)a; (void)b;
+    int r = flock((int)fd, (int)op);
+    if (r) set_gerrno(errno);
+    return (uint32_t)r;
+}
+static uint32_t w_ftruncate(uint32_t fd, uint32_t lo, uint32_t hi, uint32_t a)
+{
+    (void)a;
+    int64_t len = (int64_t)(((uint64_t)hi << 32) | lo);
+    int r = ftruncate((int)fd, (off_t)len);
+    if (r) set_gerrno(errno);
+    return (uint32_t)r;
+}
+static uint32_t w_mkstemp(uint32_t tpl, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)a; (void)b; (void)c;
+    char buf[1200]; const char *hp = gpath(tpl, buf, sizeof(buf));
+    char tmp[1200]; snprintf(tmp, sizeof(tmp), "%s", hp);
+    int fd = mkstemp(tmp);
+    if (fd < 0) { set_gerrno(errno); return (uint32_t)fd; }
+    /* the guest template ends in XXXXXX: write the chosen suffix back */
+    char *g = (char *)host(tpl);
+    if (g) { size_t gl = strlen(g), tl = strlen(tmp); if (tl >= 6 && gl >= 6) memcpy(g + gl - 6, tmp + tl - 6, 6); }
+    return (uint32_t)fd;
+}
+static uint32_t w_open2(uint32_t path, uint32_t flags, uint32_t a, uint32_t b) { return w_open(path, flags, 0666, a); (void)b; }
+static uint32_t w_sendfile(uint32_t out, uint32_t in, uint32_t offp, uint32_t count)
+{
+    off_t off = 0; off_t *op = NULL;
+    if (offp) { uint32_t *g = (uint32_t *)host(offp); if (g) { off = (off_t)(((uint64_t)g[1] << 32) | g[0]); op = &off; } }
+    uint8_t buf[8192]; uint32_t done = 0;
+    while (done < count) {
+        size_t want = count - done < sizeof(buf) ? count - done : sizeof(buf);
+        ssize_t r = op ? pread((int)in, buf, want, off) : read((int)in, buf, want);
+        if (r <= 0) { if (r < 0) set_gerrno(errno); break; }
+        ssize_t w = write((int)out, buf, (size_t)r);
+        if (w <= 0) { set_gerrno(errno); break; }
+        done += (uint32_t)w; if (op) off += w;
+        if (w < r) break;
+    }
+    if (op) { uint32_t *g = (uint32_t *)host(offp); if (g) { g[0] = (uint32_t)off; g[1] = (uint32_t)((uint64_t)off >> 32); } }
+    return done ? done : (uint32_t)-1;
+}
+static uint32_t w_posix_memalign(uint32_t out, uint32_t align, uint32_t size, uint32_t a)
+{
+    (void)a;
+    if (!align || (align & (align - 1))) return EINVAL;
+    uint32_t p = halloc(size + align + 16);
+    if (!p) return ENOMEM;
+    uint32_t q = (p + 16 + align - 1) & ~(align - 1);
+    store32(q - 4, size);
+    store32(out, q);
+    return 0;
+}
+static uint32_t w_strnlen(uint32_t s, uint32_t maxlen, uint32_t a, uint32_t b)
+{
+    (void)a; (void)b;
+    const char *p = (const char *)host(s);
+    if (!p) return 0;
+    size_t room = (size_t)(Gcap - s);
+    return (uint32_t)strnlen(p, maxlen < room ? maxlen : room);
+}
+static uint32_t w_ioctl(uint32_t fd, uint32_t req, uint32_t arg, uint32_t a)
+{
+    (void)fd; (void)a;
+    if (req == 0x541B /* FIONREAD */ && arg) { store32(arg, 0); return 0; }
+    set_gerrno(ENOTTY);
+    return (uint32_t)-1;
+}
+/* DIR over a host DIR*: guest block word0 = hostptr, dirent at +8
+   (bionic 64-bit dirent: ino u64, off u64, reclen u16, type u8,
+   name at +19). */
+static uint32_t w_opendir(uint32_t path, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)a; (void)b; (void)c;
+    char buf[1200]; const char *hp = gpath(path, buf, sizeof(buf));
+    DIR *d = opendir(hp);
+    if (!d) { set_gerrno(errno); return 0; }
+    uint32_t p = halloc(288);
+    if (!p) { closedir(d); return 0; }
+    memset(host(p), 0, 288);
+    store32(p, tl_a32_intern_host(d));
+    return p;
+}
+static uint32_t w_readdir(uint32_t dp, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)a; (void)b; (void)c;
+    if (!dp) return 0;
+    DIR *d = (DIR *)tl_a32_hostptr(load32(dp));
+    if (!d) return 0;
+    struct dirent *e = readdir(d);
+    if (!e) return 0;
+    uint32_t va = dp + 8;
+    uint8_t *g = host(va);
+    if (!g) return 0;
+    memset(g, 0, 280);
+    uint64_t ino = (uint64_t)e->d_ino;
+    memcpy(g, &ino, 8);
+    uint16_t reclen = 280;
+    memcpy(g + 16, &reclen, 2);
+    g[18] = (uint8_t)e->d_type;
+    snprintf((char *)g + 19, 256, "%s", e->d_name);
+    return va;
+}
+static uint32_t w_closedir(uint32_t dp, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)a; (void)b; (void)c;
+    if (!dp) return (uint32_t)-1;
+    DIR *d = (DIR *)tl_a32_hostptr(load32(dp));
+    return d ? (uint32_t)closedir(d) : (uint32_t)-1;
+}
+/* dlopen/dlsym over the a32 libraries: handles are small ids into
+   a table (a host pointer does not fit the guest's 32 bits). */
+static tl_lib *Gdl[64];
+static uint32_t dl_handle(tl_lib *L)
+{
+    for (int i = 0; i < 64; i++) if (!Gdl[i]) { Gdl[i] = L; return (uint32_t)(i + 2); }
+    return 0;
+}
+static uint32_t w_dlopen(uint32_t name, uint32_t flags, uint32_t a, uint32_t b)
+{
+    (void)flags; (void)a; (void)b;
+    if (!name) return 1;   /* RTLD_DEFAULT: dlsym searches every mapped library */
+    const char *n = gstr(name);
+    const char *base = strrchr(n, '/'); base = base ? base + 1 : n;
+    tl_lib *L = tl_ld_find_lib(base);
+    if (!L) {
+        L = tl_ld_load(base);
+        if (L) tl_ld_init(L);
+    }
+    return L && tl_ld_is_arm32(L) ? dl_handle(L) : 0;
+}
+static uint32_t w_dlsym(uint32_t h, uint32_t name, uint32_t a, uint32_t b)
+{
+    (void)a; (void)b;
+    const char *n = gstr(name);
+    if (h == 1) return lookup_export(n);
+    if (h >= 2 && h < 66 && Gdl[h - 2]) {
+        void *t = tl_a32_sym(Gdl[h - 2], n);
+        return t ? (uint32_t)(uintptr_t)t : lookup_export(n);
+    }
+    return 0;
+}
+static uint32_t w_dlclose(uint32_t h, uint32_t a, uint32_t b, uint32_t c) { (void)h; (void)a; (void)b; (void)c; return 0; }
+static uint32_t w_dlerror(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a; (void)b; (void)c; (void)d; return 0; }
+/* syscall(): the arm32 numbers guest code reaches for directly. */
+static uint32_t w_syscall(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3)
+{
+    uint32_t a4 = stack_word(0), a5 = stack_word(1), a6 = stack_word(2);
+    switch (nr) {
+    case 224: return (uint32_t)getpid();                       /* gettid (main-thread guest) */
+    case 20: return (uint32_t)getpid();                        /* getpid */
+    case 192: return a32_mmap(a2, a4, (int)a5, (int64_t)a6 << 12);   /* mmap2: offset in pages */
+    case 91: return w_munmap(a1, a2, 0, 0);                    /* munmap */
+    case 125: return 0;                                        /* mprotect */
+    case 45: return 0;                                         /* brk: arena is fixed */
+    case 240: set_gerrno(EAGAIN); return (uint32_t)-1;         /* futex: never block the interpreter */
+    case 263: {                                                /* clock_gettime */
+        struct timespec ts; clock_gettime((clockid_t)a1, &ts);
+        uint32_t *o = (uint32_t *)host(a2);
+        if (o) { o[0] = (uint32_t)ts.tv_sec; o[1] = 0; o[2] = (uint32_t)ts.tv_nsec; o[3] = 0; }
+        return 0;
+    }
+    case 384: {                                                /* getrandom */
+        uint8_t *p = host(a1);
+        if (!p) { set_gerrno(EFAULT); return (uint32_t)-1; }
+        uint32_t n = range_clamp(a1, a2);
+        arc4random_buf(p, n);
+        return n;
+    }
+    case 54: return w_ioctl(a1, a2, a3, 0);                    /* ioctl */
+    case 221: return (uint32_t)fcntl((int)a1, (int)a2, (int)a3);   /* fcntl64 */
+    case 118: {                                                /* fsync */
+        int r = fsync((int)a1); if (r) set_gerrno(errno); return (uint32_t)r;
+    }
+    case 268: return 0;                                        /* tgkill: no signal delivery in the interpreter */
+    case 172: return 0;                                        /* prctl */
+    default:
+        set_gerrno(ENOSYS);
+        return (uint32_t)-1;
+    }
+}
 
 /* time */
 static uint32_t w_gettimeofday(uint32_t tv, uint32_t tz, uint32_t a, uint32_t b)
@@ -1703,7 +2059,16 @@ static void seed_libc(void)
     SEED("gzopen", w_gzopen); SEED("gzread", w_gzread); SEED("gzwrite", w_gzwrite);
     SEED("gzclose", w_gzclose); SEED("gzeof", w_gzeof); SEED("gzseek", w_gzseek); SEED("gztell", w_gztell);
     SEED("open", w_open); SEED("lseek", w_lseek); SEED("lseek64", w_lseek64);
+    SEED("__open_2", w_open2); SEED("open64", w_open);
     SEED("stat", w_stat); SEED("fstat", w_fstat); SEED("access", w_access);
+    SEED("lstat", w_stat); SEED("stat64", w_stat); SEED("fstat64", w_fstat); SEED("lstat64", w_stat);
+    SEED("mmap", w_mmap); SEED("mmap64", w_mmap); SEED("munmap", w_munmap); SEED("msync", w_msync);
+    SEED("mprotect", w_mprotect); SEED("flock", w_flock); SEED("ftruncate", w_ftruncate);
+    SEED("ftruncate64", w_ftruncate); SEED("mkstemp", w_mkstemp); SEED("sendfile", w_sendfile);
+    SEED("posix_memalign", w_posix_memalign); SEED("strnlen", w_strnlen); SEED("ioctl", w_ioctl);
+    SEED("opendir", w_opendir); SEED("readdir", w_readdir); SEED("closedir", w_closedir);
+    SEED("dlopen", w_dlopen); SEED("dlsym", w_dlsym); SEED("dlclose", w_dlclose); SEED("dlerror", w_dlerror);
+    SEED("syscall", w_syscall);
     SEED("mkdir", w_mkdir); SEED("unlink", w_unlink); SEED("getcwd", w_getcwd); SEED("chdir", w_chdir);
     SEED("gettimeofday", w_gettimeofday); SEED("time", w_time); SEED("clock", w_clock);
     SEED("localtime", w_localtime); SEED("gmtime", w_gmtime); SEED("mktime", w_mktime);
@@ -1720,6 +2085,11 @@ static void seed_libc(void)
     SEED("fmod", w_fmod); SEED("sinh", w_sinh); SEED("cosh", w_cosh); SEED("tanh", w_tanh);
     SEED("modf", w_modf); SEED("frexp", w_frexp); SEED("ldexp", w_ldexp);
     SEED("strcat", w_strcat); SEED("strncat", w_strncat); SEED("strchr", w_strchr);
+    SEED("__memcpy_chk", w_memcpy_chk); SEED("__memmove_chk", w_memmove_chk); SEED("__memset_chk", w_memset_chk);
+    SEED("__strcpy_chk", w_strcpy_chk); SEED("__strcat_chk", w_strcat_chk); SEED("__strlen_chk", w_strlen_chk);
+    SEED("__strchr_chk", w_strchr); SEED("__vsnprintf_chk", w_vsnprintf_chk); SEED("__snprintf_chk", w_snprintf_chk);
+    SEED("vasprintf", w_vasprintf); SEED("strdup", w_strdup); SEED("strndup", w_strndup); SEED("wmemchr", w_wmemchr);
+    SEED("dl_unwind_find_exidx", wrap_ok); SEED("__gnu_Unwind_Find_exidx", wrap_ok);
     SEED("strrchr", w_strrchr); SEED("strstr", w_strstr); SEED("strspn", w_strspn);
     SEED("strcspn", w_strcspn); SEED("strpbrk", w_strpbrk); SEED("memchr", w_memchr);
     SEED("atoi", w_atoi); SEED("atol", w_atol); SEED("atof", w_atof);
@@ -1886,11 +2256,24 @@ static void *gl_resolve(const char *name)
 }
 static uint32_t wrap_gl(const char *name)
 {
+    /* Resolved once per import name (1.0.32): eglGetProcAddress
+       per call per frame was pure overhead, and a missing entry
+       logged every frame. Import names are interned, so the name
+       pointer is the cache key. */
+    static struct { const char *name; const glsig *g; void *fn; bool said; } cache[256];
+    static int ncache;
     const glsig *g = NULL;
-    for (int i = 0; Ggl_table[i].name; i++) if (!strcmp(Ggl_table[i].name, name)) { g = &Ggl_table[i]; break; }
-    void *fn = gl_resolve(name);
-    if (!fn) { tl_log_line("a32: gl %s missing", name); return 0; }
-    if (!g) { tl_log_line("a32: gl %s has no signature", name); return 0; }
+    void *fn = NULL;
+    int ci = -1;
+    for (int i = 0; i < ncache; i++) if (cache[i].name == name) { ci = i; break; }
+    if (ci >= 0) { g = cache[ci].g; fn = cache[ci].fn; }
+    else {
+        for (int i = 0; Ggl_table[i].name; i++) if (!strcmp(Ggl_table[i].name, name)) { g = &Ggl_table[i]; break; }
+        fn = gl_resolve(name);
+        if (ncache < 256) { ci = ncache++; cache[ci].name = name; cache[ci].g = g; cache[ci].fn = fn; cache[ci].said = false; }
+    }
+    if (!fn) { if (ci < 0 || !cache[ci].said) { if (ci >= 0) cache[ci].said = true; tl_log_line("a32: gl %s missing", name); } return 0; }
+    if (!g) { if (ci < 0 || !cache[ci].said) { if (ci >= 0) cache[ci].said = true; tl_log_line("a32: gl %s has no signature", name); } return 0; }
     uint32_t args[10];
     int na = 0;
     for (const char *q = g->sig; *q; q++) if (*q != ' ') na++;
@@ -2588,14 +2971,31 @@ static uint32_t load32(uint32_t a) { uint32_t v = 0; uint8_t *p = host(a); if (p
 static uint32_t stack_word(int i) { return load32(CPU.r[R_SP] + (uint32_t)i * 4); }
 static uint32_t load16(uint32_t a) { uint16_t v = 0; uint8_t *p = host(a); if (p) memcpy(&v, p, 2); return v; }
 static uint32_t load8(uint32_t a) { uint8_t *p = host(a); return p ? *p : 0; }
-static void store32(uint32_t a, uint32_t v) { uint8_t *p = host(a); if (p) memcpy(p, &v, 4); }
-static void store16(uint32_t a, uint32_t v) { uint8_t *p = host(a); uint16_t x = (uint16_t)v; if (p) memcpy(p, &x, 2); }
-static void store8(uint32_t a, uint32_t v) { uint8_t *p = host(a); if (p) *p = (uint8_t)v; }
+/* Exclusive monitor for LDREX/STREX (1.0.32): one monitored address;
+   any store overlapping it clears the monitor, so a STREX after an
+   intervening write fails as hardware would. */
+static uint32_t Gmon_addr, Gmon_size;
+static void mon_clear(uint32_t a, uint32_t n) { if (Gmon_size && a < Gmon_addr + Gmon_size && Gmon_addr < a + n) Gmon_size = 0; }
+static void store32(uint32_t a, uint32_t v) { uint8_t *p = host(a); if (p) memcpy(p, &v, 4); mon_clear(a, 4); }
+static void store16(uint32_t a, uint32_t v) { uint8_t *p = host(a); uint16_t x = (uint16_t)v; if (p) memcpy(p, &x, 2); mon_clear(a, 2); }
+static void store8(uint32_t a, uint32_t v) { uint8_t *p = host(a); if (p) *p = (uint8_t)v; mon_clear(a, 1); }
 
 static uint32_t pc_val(void)
 {
     /* After the decoder has already advanced PC to the next instruction. */
     return CPU.r[R_PC] + ((CPU.cpsr & 0x20) ? 2 : 4);
+}
+
+/* Return through LR the way BX LR does: LR's bit 0 selects the
+ * instruction set and is not part of the address. Assigning LR to PC
+ * raw left PC odd after every Thumb BL into an import stub, so the
+ * next fetch read a misaligned halfword and the caller never resumed
+ * (1.0.32: Cows Vs Aliens constructors burned their whole budget in
+ * loadLibrary). */
+static void return_to_lr(void)
+{
+    CPU.cpsr = (CPU.cpsr & ~0x20u) | ((CPU.r[R_LR] & 1u) << 5);
+    CPU.r[R_PC] = CPU.r[R_LR] & ~1u;
 }
 
 static void do_import(int idx)
@@ -2607,17 +3007,17 @@ static void do_import(int idx)
             if (out) *out = JNI_ENV;
         }
         CPU.r[0] = 0;
-        CPU.r[R_PC] = CPU.r[R_LR];
+        return_to_lr();
         return;
     }
     if (idx >= JNI_SLOT_BASE) {
         /* JNI: r0 = env, r1.. args. id = idx - JNI_SLOT_BASE */
         uint32_t args[8] = { CPU.r[0], CPU.r[1], CPU.r[2], CPU.r[3], load32(CPU.r[R_SP]), load32(CPU.r[R_SP]+4), load32(CPU.r[R_SP]+8), load32(CPU.r[R_SP]+12) };
         CPU.r[0] = jcall(idx - JNI_SLOT_BASE, args);
-        CPU.r[R_PC] = CPU.r[R_LR];
+        return_to_lr();
         return;
     }
-    if (idx < 0 || idx >= Gnimp) { CPU.r[R_PC] = CPU.r[R_LR]; return; }
+    if (idx < 0 || idx >= Gnimp) { return_to_lr(); return; }
     const char *nm = Gimp_name[idx];
     uint32_t r0 = CPU.r[0], r1 = CPU.r[1], r2 = CPU.r[2], r3 = CPU.r[3];
     typedef uint32_t (*f3)(uint32_t, uint32_t, uint32_t);
@@ -2649,7 +3049,7 @@ static void do_import(int idx)
         CPU.r[R_PC] = Gjump_regs[R_PC];
         return;
     }
-    CPU.r[R_PC] = CPU.r[R_LR];
+    return_to_lr();
 }
 
 static int exec_arm(uint32_t insn);
@@ -2686,6 +3086,13 @@ static int exec_one(void)
 {
     uint32_t pc = CPU.r[R_PC];
     if (pc == SENTINEL || pc == 0) return 0;
+    /* Misaligned-PC detector (1.0.32): a derailed control flow shows
+       up here first; log once with the state that produced it. */
+    if ((pc & 1u) || (!(CPU.cpsr & 0x20) && (pc & 3u))) {
+        static bool said;
+        if (!said) { said = true; tl_log_line("a32: misaligned pc=%#x cpsr=%#x lr=%#x", pc, CPU.cpsr, CPU.r[R_LR]); }
+        pc &= ~1u; CPU.r[R_PC] = pc;
+    }
     if (pc >= IMP_BASE && pc < JNI_ENV) {
         int idx = (int)((pc - IMP_BASE) / IMP_SLOT);
         do_import(idx);
@@ -2760,6 +3167,46 @@ static int exec_arm(uint32_t insn)
         }
         if (!p) addr = u ? base + off : base - off;
         if ((!p || w) && rn != 15) CPU.r[rn] = addr;
+        return 1;
+    }
+    /* LDREX/STREX family and SWP (1.0.32): these share the 0x90 low
+       nibble with the extra load/store space but have op==0 there,
+       so they fell through and were misdecoded as data processing.
+       The interpreter is Glk-serialized; the monitor above gives
+       STREX its fail-on-intervening-write behaviour. */
+    if ((insn & 0x0FF00FFFu) == 0x01900F9Fu || (insn & 0x0FF00FFFu) == 0x01D00F9Fu ||
+        (insn & 0x0FF00FFFu) == 0x01F00F9Fu || (insn & 0x0FF000FFu) == 0x01B0009Fu) {
+        int rn = (insn >> 16) & 15, rt = (insn >> 12) & 15;
+        uint32_t addr = CPU.r[rn];
+        unsigned kind = (insn >> 20) & 0xFFu;
+        if (kind == 0x19) { CPU.r[rt] = load32(addr); Gmon_addr = addr; Gmon_size = 4; }
+        else if (kind == 0x1D) { CPU.r[rt] = load8(addr); Gmon_addr = addr; Gmon_size = 1; }
+        else if (kind == 0x1F) { CPU.r[rt] = load16(addr); Gmon_addr = addr; Gmon_size = 2; }
+        else { CPU.r[rt] = load32(addr); if (rt < 15) CPU.r[rt + 1] = load32(addr + 4); Gmon_addr = addr; Gmon_size = 8; }
+        return 1;
+    }
+    if ((insn & 0x0FF000F0u) == 0x01800090u || (insn & 0x0FF000F0u) == 0x01C00090u ||
+        (insn & 0x0FF000F0u) == 0x01E00090u || (insn & 0x0FF000F0u) == 0x01A00090u) {
+        int rn = (insn >> 16) & 15, rd = (insn >> 12) & 15, rt = (insn >> 8) & 15, rm = insn & 15;
+        uint32_t addr = CPU.r[rn];
+        unsigned kind = (insn >> 20) & 0xFFu;
+        uint32_t size = kind == 0x1C ? 1 : kind == 0x1E ? 2 : kind == 0x1A ? 8 : 4;
+        if (Gmon_size == size && Gmon_addr == addr) {
+            Gmon_size = 0;
+            if (size == 1) store8(addr, CPU.r[rm]);
+            else if (size == 2) store16(addr, CPU.r[rm]);
+            else if (size == 8) { store32(addr, CPU.r[rm]); if (rm < 15) store32(addr + 4, CPU.r[rm + 1]); }
+            else store32(addr, CPU.r[rm]);
+            CPU.r[rd] = 0;
+        } else CPU.r[rd] = 1;
+        (void)rt;
+        return 1;
+    }
+    if ((insn & 0x0FF00FF0u) == 0x01000090u || (insn & 0x0FF00FF0u) == 0x01400090u) {
+        int rn = (insn >> 16) & 15, rd = (insn >> 12) & 15, rm = insn & 15;
+        uint32_t addr = CPU.r[rn];
+        if ((insn & 0x0FF00FF0u) == 0x01400090u) { uint32_t old = load8(addr); store8(addr, CPU.r[rm]); CPU.r[rd] = old; }
+        else { uint32_t old = load32(addr); store32(addr, CPU.r[rm]); CPU.r[rd] = old; }
         return 1;
     }
     /* extra ld/st half */
@@ -3167,10 +3614,17 @@ static int exec_thumb(void)
     if ((h & 0xFC00) == 0x4400) {
         int rd = (h & 7) | ((h >> 4) & 8), rm = (h >> 3) & 15, op = (h >> 8) & 3;
         uint32_t a = (rd == 15) ? pc_val() : CPU.r[rd], b = (rm == 15) ? pc_val() : CPU.r[rm];
-        if (op == 0) CPU.r[rd] = a + b;
+        if (op == 0) { if (rd == 15) CPU.r[15] = (a + b) & ~1u; else CPU.r[rd] = a + b; }
         else if (op == 1) { uint32_t r = a - b; set_nzcv_sub(a, b, r); }
         else if (op == 2) { if (rd == 15) { CPU.cpsr = (CPU.cpsr & ~0x20u) | ((b & 1) << 5); CPU.r[15] = b & ~1u; } else CPU.r[rd] = b; }
-        else { CPU.cpsr = (CPU.cpsr & ~0x20u) | ((b & 1) << 5); CPU.r[R_PC] = b & ~1u; }
+        else {
+            /* BX/BLX Rm (1.0.32): bit 7 is the link bit. BLX must set
+             * LR to the next instruction (Thumb bit set) or the callee's
+             * BX LR returns to a stale address -- every register
+             * indirect call (virtual calls, JNI vtable calls) was lost. */
+            if (h & 0x80) CPU.r[R_LR] = (pc + 2) | 1u;
+            CPU.cpsr = (CPU.cpsr & ~0x20u) | ((b & 1) << 5); CPU.r[R_PC] = b & ~1u;
+        }
         return 1;
     }
     if ((h & 0xF800) == 0x4800) { CPU.r[(h >> 8) & 7] = load32(((pc + 4) & ~3u) + (uint32_t)(h & 0xFF) * 4); return 1; }
@@ -3265,6 +3719,8 @@ static int exec_thumb(void)
     return 1;
 }
 
+static long Gbudget_ms, Gbudget_insns;   /* set by the JNI entry; 0 = constructor budget */
+
 static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
     uint32_t save[16]; uint32_t cpsr = CPU.cpsr;
@@ -3280,26 +3736,36 @@ static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2
     Gret_hi = 0;
     {
         /* A preload (PNG decode, Lua scripts, plist parses) runs far past the
-         * old 2M-instruction cap; budget by wall clock instead and say so. */
+         * old 2M-instruction cap; budget by wall clock instead and say so.
+         * JNI entry calls get the long budget (1.0.32): a game's
+         * nativeInit preload legitimately blocks its GL thread for
+         * tens of seconds, and truncating it leaves the game half
+         * initialised forever. Constructors keep the short one. */
         struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
-        long n = 0;
+        long budget_ms = Gbudget_ms > 0 ? Gbudget_ms : 25000;
+        long budget_insns = Gbudget_insns > 0 ? Gbudget_insns : 400000000L;
+        long n = 0, last_progress_ms = 0;
         for (;;) {
             if (!exec_one()) break;
             if (CPU.r[R_PC] == SENTINEL) break;
             if ((++n & 0xFFFFF) == 0) {
                 struct timespec tn; clock_gettime(CLOCK_MONOTONIC, &tn);
                 long ms = (tn.tv_sec - t0.tv_sec) * 1000 + (tn.tv_nsec - t0.tv_nsec) / 1000000;
-                if (ms > 25000) {
+                if (ms - last_progress_ms >= 5000) {
+                    last_progress_ms = ms;
+                    tl_log_line("a32: call pc=%#x progress %ld insns at pc=%#x (%ld ms)", pc, n, CPU.r[R_PC], ms);
+                }
+                if (ms > budget_ms) {
                     tl_log_line("a32: call truncated at pc=%#x after %ld insns (%ld ms)", CPU.r[R_PC], n, ms);
                     break;
                 }
-                if (n >= 400000000L) {
+                if (n >= budget_insns) {
                     tl_log_line("a32: call budget exhausted at pc=%#x after %ld insns", CPU.r[R_PC], n);
                     break;
                 }
             }
         }
-        if (n > 50000000L) {
+        if (n > 10000000L) {
             struct timespec tn; clock_gettime(CLOCK_MONOTONIC, &tn);
             long ms = (tn.tv_sec - t0.tv_sec) * 1000 + (tn.tv_nsec - t0.tv_nsec) / 1000000;
             tl_log_line("a32: call pc=%#x ran %ld insns in %ld ms", pc, n, ms);
@@ -3351,7 +3817,11 @@ bool tl_a32_init(tl_lib *L)
         for (uint32_t i = 0; i < n; i++) {
             uint32_t fn = load32(m->init_array + i * 4);
             if (!fn || fn == 0xFFFFFFFFu) continue;
+            struct timespec ct0; clock_gettime(CLOCK_MONOTONIC, &ct0);
             tl_a32_call(fn, 0, 0, 0, 0);
+            struct timespec ct1; clock_gettime(CLOCK_MONOTONIC, &ct1);
+            long cms = (ct1.tv_sec - ct0.tv_sec) * 1000 + (ct1.tv_nsec - ct0.tv_nsec) / 1000000;
+            if (cms > 100) tl_log_line("a32: ctor %#x took %ld ms", fn, cms);
             ran++;
         }
     }
@@ -3384,7 +3854,20 @@ bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params
     for (int i = 0; i < ne; i++) store32(sp + (uint32_t)i * 4, extra[i]);
     uint32_t save_sp = CPU.r[R_SP];
     CPU.r[R_SP] = sp;
+    /* JNI entries get the long budget and a named log line (1.0.32) */
+    {
+        static char seen[64][160]; static int nseen;
+        char key[160]; snprintf(key, sizeof(key), "%s.%s", m->cls ? m->cls->name : "?", m->name);
+        bool fresh = true;
+        for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], key)) { fresh = false; break; }
+        if (fresh && nseen < 64) { snprintf(seen[nseen++], sizeof(seen[0]), "%s", key); tl_log_line("a32: jni-native %s", key); }
+        if (!strcmp(m->name, "nativeInit") && m->nparams >= 2)
+            tl_log_line("a32: nativeInit w=%d h=%d", params[0].i, params[1].i);
+    }
+    long save_bms = Gbudget_ms, save_bins = Gbudget_insns;
+    Gbudget_ms = 180000; Gbudget_insns = 2000000000L;
     int32_t r = tl_a32_call(pc, rs[0], rs[1], rs[2], rs[3]);
+    Gbudget_ms = save_bms; Gbudget_insns = save_bins;
     CPU.r[R_SP] = save_sp;
     char rk = m->shorty[0];
     if (rk == 'L' || rk == '[') ret->l = from_h((uint32_t)r);
