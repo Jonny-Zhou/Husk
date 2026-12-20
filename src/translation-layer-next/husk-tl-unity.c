@@ -33,6 +33,7 @@ static struct {
     jobj *player;            /* the UnityPlayer object natives are called on */
     atomic_ulong frames;
     atomic_bool stop;
+    atomic_bool done;
     atomic_bool paused;
     atomic_ullong perf_ns, perf_max_ns;     /* time inside nativeRender since the last snapshot, and the worst call */
     atomic_ulong perf_frames;
@@ -312,6 +313,7 @@ static void *unity_main(void *arg)
         usleep(2000);
     }
     g_unity_jmp_armed = 0;
+    atomic_store(&U.done, true);
     return NULL;
 }
 
@@ -623,9 +625,20 @@ void tl_unity_set_paused(bool paused) { atomic_store(&U.paused, paused); }
 unsigned long tl_unity_frames(void) { return atomic_load(&U.frames); }
 void tl_unity_poke(int signo) { if (U.thread_started) pthread_kill(U.thread, signo); }
 
-void tl_unity_stop(void)
+/* Bounded stop (1.0.28): a guest thread wedged in a swap or in guest code
+ * must not wedge teardown with it. False means the session cannot be reused
+ * and the caller exits the process for a fresh core. */
+bool tl_unity_stop(void)
 {
     atomic_store(&U.stop, true);
-    if (U.thread_started) { pthread_join(U.thread, NULL); U.thread_started = false; }
+    bool ok = true;
+    if (U.thread_started) {
+        for (int i = 0; i < 300 && !atomic_load(&U.done); i++) usleep(10000);
+        if (atomic_load(&U.done)) pthread_join(U.thread, NULL);
+        else { tl_log_line("unity: render thread did not stop in 3s (stuck guest code or a blocked swap); the session cannot be reused"); ok = false; }
+        U.thread_started = false;
+    }
     atomic_store(&U.stop, false);
+    atomic_store(&U.done, false);
+    return ok;
 }

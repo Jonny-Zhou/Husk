@@ -26,6 +26,10 @@ public final class Os {
         FileOutputStream out;
         File file;
         boolean append;
+        int flags;          /* the open flags (access mode, O_APPEND, O_NONBLOCK), as F_GETFL reports them */
+        int fdFlags;        /* FD_CLOEXEC, as F_GETFD reports it */
+        int refs = 1;       /* descriptors sharing this open file (dup): the streams close with the last one */
+        boolean memfd;      /* an unlinked temporary file: fstat falls back to the stream's length */
     }
 
     private static final IdentityHashMap<FileDescriptor, Entry> OPEN = new IdentityHashMap<>();
@@ -44,34 +48,56 @@ public final class Os {
         return new StructTimespec(millis / 1000, (millis % 1000) * 1000000L);
     }
 
+    /** The host's real stat (mode bits, inode, link count, times) through the runtime: java.io cannot see symlinks or
+        permission bits, and a file manager acting on invented ones corrupts what it touches (a permissions dialog
+        writing back a mode it read as 0444/0222/0111). Falls back to java.io only when the runtime has no answer. */
+    private static StructStat statNative(String fn, String path, boolean follow) throws ErrnoException {
+        long[] s = husk.Native.fileStat(path, follow);
+        if (s != null && s.length >= 17) {
+            if (s[0] != 0) throw err(fn, (int) s[0]);
+            return new StructStat(s[1], s[2], (int) s[3], (int) s[4], (int) s[5], (int) s[6], s[7], s[8],
+                new StructTimespec(s[9], s[10]), new StructTimespec(s[11], s[12]), new StructTimespec(s[13], s[14]), s[15], s[16]);
+        }
+        File f = new File(path);
+        if (!f.exists()) throw err(fn, OsConstants.ENOENT);
+        return statOf(f);
+    }
+
     private static StructStat statOf(File f) {
         long mtime = f.lastModified();
         int mode = (f.isDirectory() ? OsConstants.S_IFDIR : OsConstants.S_IFREG)
             | (f.canRead() ? 0444 : 0) | (f.canWrite() ? 0222 : 0) | (f.canExecute() ? 0111 : 0);
         long size = f.isDirectory() ? 4096 : f.length();
-        return new StructStat(1, Math.abs(f.getAbsolutePath().hashCode()) + 1L, mode, 1, 10100, 10100,
+        int uid = android.os.Process.myUid();
+        return new StructStat(1, Math.abs(f.getAbsolutePath().hashCode()) + 1L, mode, 1, uid, uid,
             0, size, ts(mtime), ts(mtime), ts(mtime), 4096, (size + 511) / 512);
     }
 
-    public static StructStat stat(String path) throws ErrnoException {
-        File f = new File(path);
-        if (!f.exists()) throw err("stat", OsConstants.ENOENT);
-        return statOf(f);
-    }
+    public static StructStat stat(String path) throws ErrnoException { return statNative("stat", path, true); }
 
-    public static StructStat lstat(String path) throws ErrnoException { return stat(path); }
+    public static StructStat lstat(String path) throws ErrnoException { return statNative("lstat", path, false); }
 
     public static StructStat fstat(FileDescriptor fd) throws ErrnoException {
         Entry e = entry("fstat", fd);
-        return statOf(e.file);
+        if (e.memfd && e.raf != null) {
+            try {
+                long size = e.raf.length();
+                long mtime = System.currentTimeMillis();
+                int uid = android.os.Process.myUid();
+                return new StructStat(1, 1, OsConstants.S_IFREG | 0600, 0, uid, uid, 0, size, ts(mtime), ts(mtime), ts(mtime), 4096, (size + 511) / 512);
+            } catch (IOException ex) { throw err("fstat", OsConstants.EIO); }
+        }
+        return statNative("fstat", e.file.getPath(), true);
     }
 
     public static void access(String path, int mode) throws ErrnoException {
-        File f = new File(path);
-        if (!f.exists()) throw err("access", OsConstants.ENOENT);
-        if ((mode & OsConstants.R_OK) != 0 && !f.canRead()) throw err("access", OsConstants.EACCES);
-        if ((mode & OsConstants.W_OK) != 0 && !f.canWrite()) throw err("access", OsConstants.EACCES);
-        if ((mode & OsConstants.X_OK) != 0 && !f.canExecute()) throw err("access", OsConstants.EACCES);
+        StructStat st = statNative("access", path, true);
+        if (mode == OsConstants.F_OK) return;
+        /* the owner bits when the file is ours, the other bits when it is not (the group is never ours to claim) */
+        int bits = st.st_uid == android.os.Process.myUid() ? (st.st_mode >> 6) & 7 : st.st_mode & 7;
+        if ((mode & OsConstants.R_OK) != 0 && (bits & 4) == 0) throw err("access", OsConstants.EACCES);
+        if ((mode & OsConstants.W_OK) != 0 && (bits & 2) == 0) throw err("access", OsConstants.EACCES);
+        if ((mode & OsConstants.X_OK) != 0 && (bits & 1) == 0) throw err("access", OsConstants.EACCES);
     }
 
     public static FileDescriptor open(String path, int flags, int mode) throws ErrnoException {
@@ -90,10 +116,12 @@ public final class Os {
                 File parent = f.getParentFile();
                 if (parent != null && !parent.exists()) throw err("open", OsConstants.ENOENT);
                 if (!f.createNewFile()) throw err("open", OsConstants.EIO);
+                husk.Native.fileChmod(path, mode & ~0022);   /* a created file carries the requested mode under the umask */
             }
             Entry e = new Entry();
             e.file = f;
             e.append = append;
+            e.flags = flags;
             if (f.isDirectory()) {
                 // directory descriptor: fstat/statvfs work, reads fail with EISDIR
             } else if (write) {
@@ -117,8 +145,13 @@ public final class Os {
 
     public static void close(FileDescriptor fd) throws ErrnoException {
         Entry e;
-        synchronized (OPEN) { e = OPEN.remove(fd); }
+        boolean last;
+        synchronized (OPEN) {
+            e = OPEN.remove(fd);
+            last = e != null && --e.refs <= 0;   /* a dup still holds the file open until the last descriptor closes */
+        }
         if (e == null) throw err("close", OsConstants.EBADF);
+        if (!last) return;
         try {
             if (e.raf != null) e.raf.close();
             if (e.in != null) e.in.close();
@@ -243,14 +276,93 @@ public final class Os {
     public static void connect(java.io.FileDescriptor fd, java.net.SocketAddress address) throws ErrnoException, java.net.SocketException { throw new ErrnoException("connect", OsConstants.ENOTSUP); }
     public static long mmap(long address, long byteCount, int prot, int flags, java.io.FileDescriptor fd, long offset) throws ErrnoException { throw new ErrnoException("mmap", OsConstants.ENOTSUP); }
     public static void munmap(long address, long byteCount) throws ErrnoException {}
-    public static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException { return 0; }
-    public static int pread(java.io.FileDescriptor fd, java.nio.ByteBuffer buffer, long offset) throws ErrnoException, java.io.InterruptedIOException { return -1; }
-    public static java.io.FileDescriptor memfd_create(String name, int flags) throws ErrnoException { throw new ErrnoException("memfd_create", OsConstants.ENOTSUP); }
+    public static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException {
+        int ready = pollOnce(fds);
+        if (ready == 0 && timeoutMs > 0) {
+            try { Thread.sleep(Math.min(timeoutMs, 1000)); } catch (InterruptedException e) { throw err("poll", OsConstants.EINTR); }
+            ready = pollOnce(fds);
+        }
+        return ready;
+    }
+
+    private static int pollOnce(StructPollfd[] fds) {
+        int ready = 0;
+        for (StructPollfd p : fds) {
+            p.revents = 0;
+            Entry e;
+            synchronized (OPEN) { e = p.fd == null ? null : OPEN.get(p.fd); }
+            if (e == null) { p.revents = (short) OsConstants.POLLNVAL; ready++; continue; }
+            try {
+                if ((p.events & OsConstants.POLLOUT) != 0 && e.raf != null) p.revents |= (short) OsConstants.POLLOUT;
+                if ((p.events & OsConstants.POLLIN) != 0) {
+                    boolean readable = e.raf != null ? e.raf.getFilePointer() < e.raf.length()
+                        : e.in != null && e.in.available() > 0;
+                    if (readable) p.revents |= (short) OsConstants.POLLIN;
+                }
+            } catch (IOException ex) { p.revents |= (short) OsConstants.POLLERR; }
+            if (p.revents != 0) ready++;
+        }
+        return ready;
+    }
+
+    public static int pread(java.io.FileDescriptor fd, java.nio.ByteBuffer buffer, long offset) throws ErrnoException, java.io.InterruptedIOException {
+        byte[] tmp = new byte[buffer.remaining()];
+        int n = pread(fd, tmp, 0, tmp.length, offset);
+        if (n > 0) buffer.put(tmp, 0, n);
+        return n;
+    }
+
+    public static int pwrite(java.io.FileDescriptor fd, java.nio.ByteBuffer buffer, long offset) throws ErrnoException, java.io.InterruptedIOException {
+        byte[] tmp = new byte[buffer.remaining()];
+        buffer.get(tmp);
+        return pwrite(fd, tmp, 0, tmp.length, offset);
+    }
+
+    /** memfd_create over an unlinked temporary file in the cache directory: the stream keeps it alive, fstat reports its length. */
+    public static java.io.FileDescriptor memfd_create(String name, int flags) throws ErrnoException {
+        try {
+            File dir = new File(husk.Native.dataDir(), "cache");
+            dir.mkdirs();
+            File f = File.createTempFile("memfd-", "-" + (name == null ? "anon" : name.replaceAll("[^A-Za-z0-9_.-]", "_")), dir);
+            Entry e = new Entry();
+            e.file = f;
+            e.memfd = true;
+            e.flags = OsConstants.O_RDWR;
+            e.fdFlags = (flags & 1 /* MFD_CLOEXEC */) != 0 ? OsConstants.FD_CLOEXEC : 0;
+            e.raf = new RandomAccessFile(f, "rw");
+            f.delete();   /* unlinked at once, as a memfd is: only the descriptor names it */
+            FileDescriptor fd = new FileDescriptor();
+            synchronized (OPEN) { OPEN.put(fd, e); }
+            return fd;
+        } catch (IOException ex) {
+            throw err("memfd_create", OsConstants.EIO);
+        }
+    }
+
     public static int recvfrom(java.io.FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount, int flags, java.net.InetSocketAddress srcAddress) throws ErrnoException, java.net.SocketException { return -1; }
     public static int sendto(java.io.FileDescriptor fd, java.nio.ByteBuffer buffer, int flags, java.net.InetAddress inetAddress, int port) throws ErrnoException, java.net.SocketException { return -1; }
     public static int sendto(java.io.FileDescriptor fd, byte[] bytes, int byteOffset, int byteCount, int flags, java.net.InetAddress inetAddress, int port) throws ErrnoException, java.net.SocketException { return -1; }
     public static void setsockoptInt(java.io.FileDescriptor fd, int level, int option, int value) throws ErrnoException {}
-    public static java.net.InetAddress inet_pton(int family, String address) { return null; }
+    public static java.net.InetAddress inet_pton(int family, String address) {
+        if (address == null) return null;
+        /* numeric forms only: inet_pton never resolves names, and a name must fail rather than reach DNS */
+        boolean v6 = address.indexOf(':') >= 0;
+        if (!v6) {
+            String[] parts = address.split("\\.", -1);
+            if (parts.length != 4) return null;
+            for (String p : parts) {
+                if (p.isEmpty() || p.length() > 3) return null;
+                for (int i = 0; i < p.length(); i++) if (!Character.isDigit(p.charAt(i))) return null;
+                if (Integer.parseInt(p) > 255) return null;
+            }
+        } else {
+            for (int i = 0; i < address.length(); i++) {
+                char c = address.charAt(i);
+                if (!(Character.isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.' || c == '%')) return null;
+            }
+        }
+        try { return java.net.InetAddress.getByName(address); } catch (java.net.UnknownHostException e) { return null; }
+    }
     public static void posix_fallocate(FileDescriptor fd, long offset, long len) throws ErrnoException {
         Entry e = entry("posix_fallocate", fd);
         try {
@@ -276,52 +388,68 @@ public final class Os {
         File f = new File(path);
         if (f.exists()) throw err("mkdir", OsConstants.EEXIST);
         if (!f.mkdir()) throw err("mkdir", OsConstants.EIO);
+        husk.Native.fileChmod(path, mode & ~0022);
+    }
+
+    /** Existence by lstat, so a dangling symlink is still there to unlink/rename (File.exists follows the link and reports it gone). */
+    private static boolean lexists(String path) {
+        long[] s = husk.Native.fileStat(path, false);
+        return s != null && s.length >= 1 && s[0] == 0;
     }
 
     public static void unlink(String path) throws ErrnoException {
+        if (!lexists(path)) throw err("unlink", OsConstants.ENOENT);
         File f = new File(path);
-        if (!f.exists()) throw err("unlink", OsConstants.ENOENT);
         if (f.isDirectory()) throw err("unlink", OsConstants.EISDIR);
         if (!f.delete()) throw err("unlink", OsConstants.EIO);
     }
 
     public static void remove(String path) throws ErrnoException {
-        File f = new File(path);
-        if (!f.exists()) throw err("remove", OsConstants.ENOENT);
-        if (!f.delete()) throw err("remove", OsConstants.EIO);
+        if (!lexists(path)) throw err("remove", OsConstants.ENOENT);
+        if (!new File(path).delete()) throw err("remove", OsConstants.EIO);
     }
 
     public static void rename(String oldPath, String newPath) throws ErrnoException {
+        if (!lexists(oldPath)) throw err("rename", OsConstants.ENOENT);
         File o = new File(oldPath), n = new File(newPath);
-        if (!o.exists()) throw err("rename", OsConstants.ENOENT);
-        if (!o.renameTo(n)) throw err("rename", OsConstants.EIO);
-    }
-
-    public static String readlink(String path) throws ErrnoException {
-        File f = new File(path);
+        if (o.renameTo(n)) return;
+        /* across filesystems (the shared storage and the app's own are different mounts): copy, keep the mode, then unlink */
         try {
-            String canon = f.getCanonicalPath();
-            if (canon.equals(f.getAbsolutePath())) throw err("readlink", OsConstants.EINVAL);
-            return canon;
+            if (o.isDirectory()) throw err("rename", OsConstants.EXDEV);
+            long[] st = husk.Native.fileStat(oldPath, true);
+            try (FileInputStream in = new FileInputStream(o); FileOutputStream out = new FileOutputStream(n)) {
+                byte[] buf = new byte[65536];
+                int r;
+                while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            }
+            if (st != null && st.length >= 4 && st[0] == 0) husk.Native.fileChmod(newPath, (int) st[3] & 07777);
+            if (!o.delete()) throw err("rename", OsConstants.EIO);
         } catch (IOException ex) {
-            throw err("readlink", OsConstants.EIO);
+            throw err("rename", OsConstants.EIO);
         }
     }
 
+    public static String readlink(String path) throws ErrnoException {
+        String target = husk.Native.fileReadlink(path);
+        if (target != null) return target;
+        StructStat st = statNative("readlink", path, false);   /* ENOENT and friends come from lstat */
+        if ((st.st_mode & OsConstants.S_IFMT) != OsConstants.S_IFLNK) throw err("readlink", OsConstants.EINVAL);
+        throw err("readlink", OsConstants.EIO);
+    }
+
     public static void symlink(String oldPath, String newPath) throws ErrnoException {
-        throw err("symlink", OsConstants.EPERM);
+        int e = husk.Native.fileSymlink(oldPath, newPath);
+        if (e != 0) throw err("symlink", e);
     }
 
     public static void link(String oldPath, String newPath) throws ErrnoException {
-        throw err("link", OsConstants.EPERM);
+        int e = husk.Native.fileLink(oldPath, newPath);
+        if (e != 0) throw err("link", e);
     }
 
     public static void chmod(String path, int mode) throws ErrnoException {
-        File f = new File(path);
-        if (!f.exists()) throw err("chmod", OsConstants.ENOENT);
-        f.setReadable((mode & 0444) != 0, false);
-        f.setWritable((mode & 0222) != 0, false);
-        f.setExecutable((mode & 0111) != 0, false);
+        int e = husk.Native.fileChmod(path, mode);
+        if (e != 0) throw err("chmod", e);
     }
 
     public static void fchmod(FileDescriptor fd, int mode) throws ErrnoException {
@@ -329,10 +457,16 @@ public final class Os {
     }
 
     public static void chown(String path, int uid, int gid) throws ErrnoException {
-        if (!new File(path).exists()) throw err("chown", OsConstants.ENOENT);
+        if (!lexists(path)) throw err("chown", OsConstants.ENOENT);
+        int mine = android.os.Process.myUid();
+        if ((uid != -1 && uid != mine) || (gid != -1 && gid != mine)) throw err("chown", OsConstants.EPERM);
     }
 
-    public static void fchown(FileDescriptor fd, int uid, int gid) throws ErrnoException { entry("fchown", fd); }
+    public static void fchown(FileDescriptor fd, int uid, int gid) throws ErrnoException {
+        entry("fchown", fd);
+        int mine = android.os.Process.myUid();
+        if ((uid != -1 && uid != mine) || (gid != -1 && gid != mine)) throw err("fchown", OsConstants.EPERM);
+    }
 
     public static void lchown(String path, int uid, int gid) throws ErrnoException { chown(path, uid, gid); }
 
@@ -348,30 +482,71 @@ public final class Os {
         return statvfs(entry("fstatvfs", fd).file.getPath());
     }
 
+    /** The working directory as the guest names it: the runtime keeps user.dir as a host path, which no guest path test accepts. */
     public static String getcwd() throws ErrnoException {
-        return System.getProperty("user.dir", "/");
+        String dir = System.getProperty("user.dir", "/");
+        String data = husk.Native.dataDir(), ext = husk.Native.externalDir();
+        if (data != null && (dir.equals(data) || dir.startsWith(data + "/"))) {
+            String rest = dir.substring(data.length());
+            if (ext != null && (rest.equals("/sdcard") || rest.startsWith("/sdcard/"))) return "/storage/emulated/0" + rest.substring(7);
+            return "/data/data/" + husk.Native.packageName() + rest;
+        }
+        if (ext != null && (dir.equals(ext) || dir.startsWith(ext + "/"))) return "/storage/emulated/0" + dir.substring(ext.length());
+        return dir.startsWith("/data/") || dir.startsWith("/storage/") || dir.startsWith("/sdcard") ? dir : "/";
     }
 
     public static void chdir(String path) throws ErrnoException {
         File f = new File(path);
-        if (!f.isDirectory()) throw err("chdir", OsConstants.ENOENT);
+        if (!f.isDirectory()) throw err("chdir", f.exists() ? OsConstants.ENOTDIR : OsConstants.ENOENT);
         System.setProperty("user.dir", f.getAbsolutePath());
     }
 
-    public static int getuid() { return 10100; }
-    public static int geteuid() { return 10100; }
-    public static int getgid() { return 10100; }
-    public static int getegid() { return 10100; }
+    public static int getuid() { return android.os.Process.myUid(); }
+    public static int geteuid() { return android.os.Process.myUid(); }
+    public static int getgid() { return android.os.Process.myUid(); }
+    public static int getegid() { return android.os.Process.myUid(); }
     public static int getpid() { return android.os.Process.myPid(); }
     public static int getppid() { return 1; }
 
-    public static String getenv(String name) { return System.getenv(name); }
+    /* setenv/unsetenv land in an overlay over the process environment (the runtime's own map is read-only from here):
+       getenv and environ see the overlay first, so a value an app sets is the value it reads back */
+    private static final java.util.HashMap<String, String> ENV_OVERLAY = new java.util.HashMap<>();
+    private static final java.util.HashSet<String> ENV_UNSET = new java.util.HashSet<>();
 
-    public static void setenv(String name, String value, boolean overwrite) throws ErrnoException {}
+    public static String getenv(String name) {
+        synchronized (ENV_OVERLAY) {
+            if (ENV_UNSET.contains(name)) return null;
+            String v = ENV_OVERLAY.get(name);
+            return v != null ? v : System.getenv(name);
+        }
+    }
 
-    public static void unsetenv(String name) throws ErrnoException {}
+    public static void setenv(String name, String value, boolean overwrite) throws ErrnoException {
+        synchronized (ENV_OVERLAY) {
+            if (!overwrite && getenv(name) != null) return;
+            ENV_OVERLAY.put(name, value);
+            ENV_UNSET.remove(name);
+        }
+    }
 
-    public static String[] environ() { return new String[0]; }
+    public static void unsetenv(String name) throws ErrnoException {
+        synchronized (ENV_OVERLAY) {
+            ENV_OVERLAY.remove(name);
+            ENV_UNSET.add(name);
+        }
+    }
+
+    public static String[] environ() {
+        synchronized (ENV_OVERLAY) {
+            java.util.TreeMap<String, String> all = new java.util.TreeMap<>(System.getenv());
+            for (String k : ENV_UNSET) all.remove(k);
+            all.putAll(ENV_OVERLAY);
+            String[] out = new String[all.size()];
+            int i = 0;
+            for (java.util.Map.Entry<String, String> e : all.entrySet()) out[i++] = e.getKey() + "=" + e.getValue();
+            return out;
+        }
+    }
 
     public static int umask(int mask) { return 0022; }
 
@@ -381,8 +556,8 @@ public final class Os {
             case OsConstants._SC_NPROCESSORS_ONLN:
             case OsConstants._SC_NPROCESSORS_CONF:
                 return Runtime.getRuntime().availableProcessors();
-            case OsConstants._SC_PHYS_PAGES: return 500000;
-            case OsConstants._SC_AVPHYS_PAGES: return 250000;
+            case OsConstants._SC_PHYS_PAGES: return 482480;   /* the profile's MemTotal (7719688 KB) in 16K pages, as the native side reports */
+            case OsConstants._SC_AVPHYS_PAGES: return 241240;
             case OsConstants._SC_OPEN_MAX: return 1024;
             case OsConstants._SC_CLK_TCK: return 100;
             case OsConstants._SC_ARG_MAX: return 2097152;
@@ -390,7 +565,7 @@ public final class Os {
         }
     }
 
-    public static StructUtsname uname() { return new StructUtsname("Linux", "localhost", "5.10.0", "#1", "aarch64"); }
+    public static StructUtsname uname() { return new StructUtsname("Linux", "localhost", "5.15.119-android14-11-g1", "#1 SMP PREEMPT Fri Nov 03 00:00:00 UTC 2023", "aarch64"); }
 
     public static int ioctlInt(FileDescriptor fd, int request, int arg) throws ErrnoException {
         throw err("ioctl", OsConstants.ENOTTY);
@@ -403,11 +578,13 @@ public final class Os {
     public static FileDescriptor dup(FileDescriptor oldFd) throws ErrnoException {
         Entry e = entry("dup", oldFd);
         FileDescriptor fd = new FileDescriptor();
-        synchronized (OPEN) { OPEN.put(fd, e); }
+        synchronized (OPEN) { e.refs++; OPEN.put(fd, e); }
         return fd;
     }
 
     public static FileDescriptor dup2(FileDescriptor oldFd, int newFd) throws ErrnoException {
+        /* the guest's descriptor numbers are the runtime's to assign here (a FileDescriptor carries no number a guest can
+           name), so dup2 is dup: the returned descriptor is the one to use, as with dup */
         return dup(oldFd);
     }
 
@@ -420,9 +597,20 @@ public final class Os {
     }
 
     public static int fcntlInt(FileDescriptor fd, int cmd, int arg) throws ErrnoException {
-        entry("fcntl", fd);
-        if (cmd == OsConstants.F_GETFL) return OsConstants.O_RDWR;
-        if (cmd == OsConstants.F_GETFD) return 0;
+        Entry e = entry("fcntl", fd);
+        if (cmd == OsConstants.F_GETFL) return e.flags;
+        if (cmd == OsConstants.F_SETFL) {
+            e.flags = (e.flags & ~(OsConstants.O_APPEND | OsConstants.O_NONBLOCK)) | (arg & (OsConstants.O_APPEND | OsConstants.O_NONBLOCK));
+            e.append = (e.flags & OsConstants.O_APPEND) != 0;
+            return 0;
+        }
+        if (cmd == OsConstants.F_GETFD) return e.fdFlags;
+        if (cmd == OsConstants.F_SETFD) { e.fdFlags = arg & OsConstants.FD_CLOEXEC; return 0; }
+        if (cmd == OsConstants.F_DUPFD || cmd == 1030 /* F_DUPFD_CLOEXEC */) {
+            FileDescriptor nfd = new FileDescriptor();
+            synchronized (OPEN) { e.refs++; OPEN.put(nfd, e); }
+            return 0;   /* the new descriptor is registered; its number is not the guest's to name here */
+        }
         return 0;
     }
 

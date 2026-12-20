@@ -45,6 +45,7 @@ bool tl_ld_covers(const void *addr, size_t bytes);
 #include <sys/mount.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <mach/mach.h>
@@ -354,8 +355,9 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
         snprintf(buf, n, "%s%s", tl_data_dir(), rest ? rest : "");
         return buf;
     }
-    if (!strncmp(path, "/sdcard", 7) || !strncmp(path, "/storage/emulated/0", 19)) {
-        const char *rest = !strncmp(path, "/sdcard", 7) ? path + 7 : path + 19;
+    if (!strncmp(path, "/sdcard", 7) || !strncmp(path, "/storage/emulated/0", 19) ||
+        (!strncmp(path, "/storage/self/primary", 21) && (path[21] == 0 || path[21] == '/'))) {
+        const char *rest = !strncmp(path, "/sdcard", 7) ? path + 7 : !strncmp(path, "/storage/emulated/0", 19) ? path + 19 : path + 21;
         /* Shared storage (anything but an app's own Android/data and Android/obb) is one folder for every game when the app gave one,
          * which the player can fill from Files: a game whose data lives in a folder of its own on /sdcard finds it there. What a game
          * already keeps in its private copy stays found. */
@@ -381,8 +383,104 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
         }
         return buf;
     }
+    /* /data/app: where installed packages live, each in a folder of its own (the Apps
+       folder the data dir sits in). A package folder may carry the install hash after a
+       dash (com.example-1a2b3c), which names the same folder. */
+    if (!strncmp(path, "/data/app", 9) && (path[9] == 0 || path[9] == '/')) {
+        const char *dd = tl_data_dir();
+        const char *apps = strstr(dd, "/Apps/");
+        if (apps) {
+            size_t al = (size_t)(apps - dd) + 5;   /* through "/Apps" */
+            const char *rest = path + 9;
+            if (!rest[0] || !rest[1]) { snprintf(buf, n, "%.*s", (int)al, dd); return buf; }
+            const char *pkg = rest + 1;
+            const char *slash = strchr(pkg, '/');
+            size_t plen = slash ? (size_t)(slash - pkg) : strlen(pkg);
+            const char *dash = memchr(pkg, '-', plen);
+            if (dash) plen = (size_t)(dash - pkg);
+            snprintf(buf, n, "%.*s/%.*s%s", (int)al, dd, (int)plen, pkg, slash ? slash : "");
+            /* the running app's own base.apk, when the folder's copy is not there: the APK this process runs from */
+            if (slash && !strcmp(slash, "/base.apk") && g_proc_name[0] && plen == strlen(g_proc_name) && !strncmp(pkg, g_proc_name, plen)) {
+                struct stat st;
+                if (stat(buf, &st) != 0) { const char *apk = tl_ld_main_apk(); if (apk) return apk; }
+            }
+            return buf;
+        }
+    }
     return path;
 }
+
+/* The reverse of tl_path_resolve: a host path the guest is shown (realpath, getcwd, a
+ * symlink's target, /proc/self/fd) in guest terms, so the two directions agree and a
+ * file manager never sees the container's own layout. A path under none of the mapped
+ * roots passes through unchanged (and reports unmatched, for getcwd). */
+static const char *guest_path_impl(const char *host, char *buf, size_t n, bool *matched)
+{
+    if (matched) *matched = false;
+    if (!host) return host;
+    char norm[1024], ddn[1024];
+    if (!strncmp(host, "/private/var/", 13)) { snprintf(norm, sizeof(norm), "%s", host + 8); host = norm; }
+    const char *dd = tl_data_dir();
+    if (!strncmp(dd, "/private/var/", 13)) { snprintf(ddn, sizeof(ddn), "%s", dd + 8); dd = ddn; }
+    size_t dl = strlen(dd);
+    if (!strncmp(host, dd, dl) && (host[dl] == 0 || host[dl] == '/')) {
+        const char *rest = host + dl;
+        if (matched) *matched = true;
+        if (!strncmp(rest, "/cache/local-tmp", 16) && (rest[16] == 0 || rest[16] == '/')) { snprintf(buf, n, "/data/local/tmp%s", rest + 16); return buf; }
+        if (!strncmp(rest, "/sdcard", 7) && (rest[7] == 0 || rest[7] == '/')) { snprintf(buf, n, "/storage/emulated/0%s", rest + 7); return buf; }
+        snprintf(buf, n, "/data/data/%s%s", g_proc_name, rest);
+        return buf;
+    }
+    if (g_shared_storage[0]) {
+        size_t sl = strlen(g_shared_storage);
+        if (!strncmp(host, g_shared_storage, sl) && (host[sl] == 0 || host[sl] == '/')) {
+            if (matched) *matched = true;
+            snprintf(buf, n, "/storage/emulated/0%s", host + sl);
+            return buf;
+        }
+    }
+    {
+        const char *apps = strstr(dd, "/Apps/");
+        if (apps) {
+            size_t al = (size_t)(apps - dd) + 5;   /* through "/Apps" */
+            if (!strncmp(host, dd, al) && (host[al] == 0 || host[al] == '/')) {
+                if (matched) *matched = true;
+                snprintf(buf, n, "/data/app%s", host + al);
+                return buf;
+            }
+        }
+    }
+    if (g_cacerts[0]) {
+        size_t cl = strlen(g_cacerts);
+        if (!strncmp(host, g_cacerts, cl) && (host[cl] == 0 || host[cl] == '/')) {
+            if (matched) *matched = true;
+            snprintf(buf, n, "/system/etc/security/cacerts%s", host + cl);
+            return buf;
+        }
+    }
+    if (g_sysfonts[0]) {
+        size_t fl = strlen(g_sysfonts);
+        if (!strncmp(host, g_sysfonts, fl) && (host[fl] == 0 || host[fl] == '/')) {
+            const char *rest = host + fl;
+            if (matched) *matched = true;
+            if (!strncmp(rest, "/fonts", 6)) { snprintf(buf, n, "/system/fonts%s", rest + 6); return buf; }
+            if (!strncmp(rest, "/etc", 4)) { snprintf(buf, n, "/system/etc%s", rest + 4); return buf; }
+            snprintf(buf, n, "/system%s", rest);
+            return buf;
+        }
+    }
+    if (g_extrafonts[0]) {
+        size_t el = strlen(g_extrafonts);
+        if (!strncmp(host, g_extrafonts, el) && (host[el] == 0 || host[el] == '/')) {
+            if (matched) *matched = true;
+            snprintf(buf, n, "/system/fonts%s", host + el);
+            return buf;
+        }
+    }
+    snprintf(buf, n, "%s", host);
+    return buf;
+}
+const char *tl_guest_path(const char *host, char *buf, size_t n) { return guest_path_impl(host, buf, n, NULL); }
 
 
 /* ------------------------------------------------------------ virtual files */
@@ -730,7 +828,10 @@ static bool net_trace_fd(int fd);
 static int g_evfd_peer[1024];
 void tl_eventfd_register(int rd, int wr) { if (rd >= 0 && rd < 1024) g_evfd_peer[rd] = wr + 1; }
 static int evfd_peer(int fd) { return fd >= 0 && fd < 1024 ? g_evfd_peer[fd] - 1 : -1; }
+static void dents_release(int fd);
+static bool dents_seek(int fd, long off, int whence);
 static int b_close(int fd) {
+    dents_release(fd);
     if (husk_binder_is_fd(fd)) husk_binder_close(fd);
     if (evfd_peer(fd) >= 0) { close(evfd_peer(fd)); g_evfd_peer[fd] = 0; }
     vfd_release(fd);
@@ -825,6 +926,7 @@ static long b___pread64_chk(int fd, void *p, size_t n, long off, size_t bufsz)
 }
 static long b_lseek(int fd, long off, int whence)
 {
+    if (dents_seek(fd, off, whence)) return off;
     if (vfd_is(fd)) {
         vfd *v = g_vfd[fd];
         int64_t np = whence == 0 ? off : whence == 1 ? (int64_t)v->pos + off : (int64_t)v->size + off;
@@ -895,7 +997,7 @@ int tl_guest_access(const char *p, int m)
 static int b_chmod(const char *p, unsigned m) { char b[1024]; TL_ERRNO_BEGIN(); int r = chmod(tl_path_resolve(p, b, sizeof(b)), (mode_t)m); TL_ERRNO_END(); return r; }
 static int b_fchmod(int fd, unsigned m) { TL_ERRNO_BEGIN(); int r = fchmod(fd, (mode_t)m); TL_ERRNO_END(); return r; }
 static int b_link(const char *a, const char *b2) { char x[1024], y[1024]; TL_ERRNO_BEGIN(); int r = link(tl_path_resolve(a, x, sizeof(x)), tl_path_resolve(b2, y, sizeof(y))); TL_ERRNO_END(); return r; }
-static int b_symlink(const char *a, const char *b2) { char y[1024]; TL_ERRNO_BEGIN(); int r = symlink(a, tl_path_resolve(b2, y, sizeof(y))); TL_ERRNO_END(); return r; }
+static int b_symlink(const char *a, const char *b2) { char x[1024], y[1024]; const char *t = (a && a[0] == '/') ? tl_path_resolve(a, x, sizeof(x)) : a; TL_ERRNO_BEGIN(); int r = symlink(t, tl_path_resolve(b2, y, sizeof(y))); TL_ERRNO_END(); return r; }
 static bool is_proc_exe(const char *p) { return p && (!strcmp(p, "/proc/self/exe") || (!strncmp(p, "/proc/", 6) && strstr(p, "/exe") && strlen(strstr(p, "/exe")) == 4)); }
 static long b_readlink(const char *p, char *buf, size_t n)
 {
@@ -913,13 +1015,8 @@ static long b_readlink(const char *p, char *buf, size_t n)
         if (proc_dir_kind(p, &fd) && fd >= 0) {
             char target[1024];
             if (fcntl(fd, F_GETPATH, target) == 0) {
-                const char *dd = tl_data_dir();
-                size_t dl = strlen(dd);
                 char guest[1200];
-                if (g_proc_name[0] && !strncmp(target, dd, dl) && (target[dl] == '/' || !target[dl]))
-                    snprintf(guest, sizeof(guest), "/data/data/%s%s", g_proc_name, target + dl);
-                else
-                    snprintf(guest, sizeof(guest), "%s", target);
+                tl_guest_path(target, guest, sizeof(guest));
                 size_t l = strlen(guest) < n ? strlen(guest) : n;
                 memcpy(buf, guest, l);
                 return (long)l;
@@ -936,10 +1033,54 @@ static long b_readlink(const char *p, char *buf, size_t n)
             return -1;
         }
     }
-    char b[1024]; TL_ERRNO_BEGIN(); long r = readlink(tl_path_resolve(p, b, sizeof(b)), buf, n); TL_ERRNO_END(); return r;
+    char b[1024], tmp[1024];
+    TL_ERRNO_BEGIN(); long r = readlink(tl_path_resolve(p, b, sizeof(b)), tmp, sizeof(tmp) - 1); TL_ERRNO_END();
+    if (r < 0) return r;
+    tmp[r] = 0;
+    const char *shown = tmp;
+    char g[1024];
+    if (tmp[0] == '/') shown = tl_guest_path(tmp, g, sizeof(g));   /* a link's target is shown in guest terms, as realpath shows it */
+    size_t l = strlen(shown) < n ? strlen(shown) : n;
+    memcpy(buf, shown, l);
+    return (long)l;
 }
-static char *b_realpath(const char *p, char *out) { char b[1024]; TL_ERRNO_BEGIN(); char *r = realpath(tl_path_resolve(p, b, sizeof(b)), out); TL_ERRNO_END(); return r; }
-static char *b_getcwd(char *buf, size_t n) { TL_ERRNO_BEGIN(); char *r = getcwd(buf, n); TL_ERRNO_END(); return r; }
+static char *b_realpath(const char *p, char *out)
+{
+    if (is_proc_exe(p)) {
+        static const char exe[] = "/system/bin/app_process64";
+        if (out) { snprintf(out, 1024, "%s", exe); return out; }
+        return strdup(exe);
+    }
+    char b[1024];
+    TL_ERRNO_BEGIN(); char *r = realpath(tl_path_resolve(p, b, sizeof(b)), NULL); TL_ERRNO_END();
+    if (!r) {
+        /* a file Husk synthesizes (/proc, /sys) has no host path; its guest path is its real one */
+        char c[8192];
+        if (p && synth_content(p, c, sizeof(c))) {
+            if (out) { snprintf(out, 1024, "%s", p); return out; }
+            return strdup(p);
+        }
+        return NULL;
+    }
+    char g[1024];
+    tl_guest_path(r, g, sizeof(g));
+    free(r);
+    if (out) { snprintf(out, 1024, "%s", g); return out; }
+    return strdup(g);
+}
+static char *b_getcwd(char *buf, size_t n)
+{
+    char host[1024];
+    TL_ERRNO_BEGIN(); char *r = getcwd(host, sizeof(host)); TL_ERRNO_END();
+    if (!r) return NULL;
+    char g[1024]; bool matched = false;
+    guest_path_impl(host, g, sizeof(g), &matched);
+    if (!matched) snprintf(g, sizeof(g), "/");   /* the host's cwd is the container's own; the guest's is the root */
+    if (!buf) return strdup(g);
+    if (strlen(g) >= n) { tl_set_guest_errno(34); return NULL; }   /* ERANGE */
+    snprintf(buf, n, "%s", g);
+    return buf;
+}
 static char *b___getcwd_chk(char *buf, size_t n, size_t bl) { (void)bl; return b_getcwd(buf, n); }
 static int b_utimes(const char *p, const struct timeval tv[2]) { char b[1024]; TL_ERRNO_BEGIN(); int r = utimes(tl_path_resolve(p, b, sizeof(b)), tv); TL_ERRNO_END(); return r; }
 static int b_utime(const char *p, const struct utimbuf *t) { char b[1024]; TL_ERRNO_BEGIN(); int r = utime(tl_path_resolve(p, b, sizeof(b)), t); TL_ERRNO_END(); return r; }
@@ -2145,6 +2286,7 @@ static long futex_call(uint32_t *addr, int op, uint32_t val, const struct timesp
 }
 
 static long linux_syscall_impl(long a0, long a1, long a2, long a3, long a4, long a5, long nr);
+static int b_faccessat(int dirfd, const char *path, int mode, int flags);
 long tl_linux_syscall(long a0, long a1, long a2, long a3, long a4, long a5, long nr)
 {
     static int trace = -1;
@@ -2160,8 +2302,18 @@ static long linux_syscall_impl(long a0, long a1, long a2, long a3, long a4, long
     case 178: { uint64_t t = 0; pthread_threadid_np(NULL, &t); return (long)t; }       /* gettid */
     case 172: return getpid();
     case 173: return getppid();
-    case 174: case 175: return getuid();
-    case 176: case 177: return getgid();
+    case 174: case 175: return TL_APP_UID;   /* getuid/geteuid: the app's uid, as libc and /proc/self/status say */
+    case 176: case 177: return TL_APP_UID;   /* getgid/getegid */
+    case 147: case 150: {                    /* getresuid/getresgid: real, effective and saved are the app's */
+        int32_t *ids[3] = { (int32_t *)a0, (int32_t *)a1, (int32_t *)a2 };
+        for (int i = 0; i < 3; i++) if (ids[i]) *ids[i] = TL_APP_UID;
+        return 0;
+    }
+    case 149: case 151: {                    /* setresuid/setresgid: -1 keeps, the app's own id is accepted, another is refused */
+        long ids[3] = { a0, a1, a2 };
+        for (int i = 0; i < 3; i++) if (ids[i] != -1 && ids[i] != TL_APP_UID) return -1;   /* EPERM */
+        return 0;
+    }
     case 98:  return futex_call((uint32_t *)a0, (int)a1, (uint32_t)a2, (const struct timespec *)a3, (uint32_t *)a4, (uint32_t)a5);
     case 129: case 130: case 131: {                                                     /* kill, tkill, tgkill */
         int sig = nr == 131 ? (int)a2 : (int)a1;
@@ -2196,11 +2348,7 @@ static long linux_syscall_impl(long a0, long a1, long a2, long a3, long a4, long
         if (st.st_size >= a2 + a3) return 0;
         return ftruncate((int)a0, a2 + a3) ? -tl_errno_to_guest(errno) : 0;
     }
-    case 48: {                                                                          /* faccessat: only AT_FDCWD */
-        if ((int)a0 != -100) return -38;
-        char buf[1024]; const char *p = tl_path_resolve((const char *)a1, buf, sizeof(buf));
-        return access(p, (int)a2) ? -tl_errno_to_guest(errno) : 0;
-    }
+    case 48: { int r = b_faccessat((int)a0, (const char *)a1, (int)a2, (int)a3); return r < 0 ? -*tl_guest_errno_ptr() : 0; }   /* faccessat, flags and all */
     case 62: { off_t r = lseek((int)a0, (off_t)a1, (int)a2); return r < 0 ? -tl_errno_to_guest(errno) : (long)r; }
     case 101: { int r = nanosleep((const struct timespec *)a0, (struct timespec *)a1); return r < 0 ? -tl_errno_to_guest(errno) : 0; }
     case 124: sched_yield(); return 0;
@@ -2220,6 +2368,9 @@ static long linux_syscall_impl(long a0, long a1, long a2, long a3, long a4, long
        registers), -1 and errno turned into -errno as the kernel answers */
     {
         static const struct { short nr; const char *fn; } calls[] = {
+            { 5, "setxattr" }, { 6, "lsetxattr" }, { 7, "fsetxattr" }, { 8, "getxattr" }, { 9, "lgetxattr" }, { 10, "fgetxattr" },
+            { 11, "listxattr" }, { 12, "llistxattr" }, { 13, "flistxattr" }, { 14, "removexattr" }, { 15, "lremovexattr" }, { 16, "fremovexattr" },
+            { 17, "getcwd" },
             { 19, "eventfd" }, { 20, "epoll_create1" }, { 21, "epoll_ctl" }, { 22, "epoll_pwait" }, { 23, "dup" }, { 24, "dup3" },
             { 25, "fcntl" }, { 29, "ioctl" }, { 32, "flock" }, { 34, "mkdirat" }, { 35, "unlinkat" }, { 37, "linkat" }, { 38, "renameat" },
             { 43, "fstatfs" }, { 46, "ftruncate" }, { 49, "chdir" }, { 50, "fchdir" }, { 52, "fchmod" }, { 53, "fchmodat" }, { 55, "fchown" },
@@ -2298,7 +2449,165 @@ static int b___FD_ISSET_chk(int fd, const uint64_t *set, size_t size)
     if (fd < 0 || (size_t)fd >= size * 8) { tl_log_line("bionic: __FD_ISSET_chk: fd %d out of range", fd); abort(); }
     return (set[fd / 64] >> (fd % 64)) & 1;
 }
-static void *b___cmsg_nxthdr(void *msg, void *cmsg) { (void)msg; (void)cmsg; return NULL; }
+/* The guest's cmsghdr is 16 bytes (size_t len, int level, int type) and its messages
+ * align to 8, as bionic's CMSG macros lay them out. */
+typedef struct { size_t cmsg_len; int cmsg_level; int cmsg_type; } guest_cmsghdr;
+typedef struct { void *msg_name; int msg_namelen; void *msg_iov; size_t msg_iovlen; void *msg_control; size_t msg_controllen; int msg_flags; } guest_msghdr;
+static void *b___cmsg_nxthdr(void *msg, void *cmsg)
+{
+    guest_msghdr *m = (guest_msghdr *)msg;
+    guest_cmsghdr *c = (guest_cmsghdr *)cmsg;
+    if (!m || !c || !m->msg_control) return NULL;
+    if (c->cmsg_len < sizeof(guest_cmsghdr)) return NULL;   /* a zero-length header ends the walk, as glibc's does */
+    guest_cmsghdr *next = (guest_cmsghdr *)((char *)c + ((c->cmsg_len + 7) & ~(size_t)7));
+    char *end = (char *)m->msg_control + m->msg_controllen;
+    if ((char *)next + sizeof(guest_cmsghdr) > end) return NULL;
+    if ((char *)next + ((next->cmsg_len + 7) & ~(size_t)7) > end) return NULL;
+    return next;
+}
+
+/* getdents64: Linux's raw directory read (a file manager's native engine lists folders
+ * this way). Entries are linux_dirent64 records -- inode, offset to the next entry,
+ * record length, type, name -- filled from the host's readdir of a dup of the guest's
+ * descriptor. The stream is kept per descriptor (its position is the fd's position, as
+ * lseek rewinds it) and the descriptor's identity is checked, so a reused fd number
+ * never inherits a stale stream. */
+typedef struct { DIR *dir; dev_t dev; ino_t ino; } dents_stream;
+static dents_stream g_dents[4096];
+static void dents_release(int fd)
+{
+    if (fd < 0 || fd >= 4096 || !g_dents[fd].dir) return;
+    closedir(g_dents[fd].dir);
+    g_dents[fd].dir = NULL;
+}
+static bool dents_seek(int fd, long off, int whence)
+{
+    if (fd < 0 || fd >= 4096 || !g_dents[fd].dir) return false;
+    if (whence == 0) { if (off == 0) rewinddir(g_dents[fd].dir); else seekdir(g_dents[fd].dir, off); return true; }
+    return false;
+}
+static int b_getdents64(int fd, void *buf, unsigned count)
+{
+    if (fd < 0 || fd >= 4096 || !buf) { tl_set_guest_errno(9); return -1; }   /* EBADF */
+    struct stat st;
+    TL_ERRNO_BEGIN(); int sr = fstat(fd, &st); TL_ERRNO_END();
+    if (sr != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) { tl_set_guest_errno(20); return -1; }   /* ENOTDIR */
+    dents_stream *ds = &g_dents[fd];
+    if (ds->dir && (ds->dev != st.st_dev || ds->ino != st.st_ino)) dents_release(fd);
+    if (!ds->dir) {
+        TL_ERRNO_BEGIN(); int dupfd = dup(fd); TL_ERRNO_END();
+        if (dupfd < 0) return -1;
+        ds->dir = fdopendir(dupfd);
+        if (!ds->dir) { close(dupfd); tl_set_guest_errno(20); return -1; }
+        ds->dev = st.st_dev; ds->ino = st.st_ino;
+    }
+    char *out = (char *)buf;
+    unsigned used = 0;
+    for (;;) {
+        long pos = telldir(ds->dir);
+        errno = 0;
+        struct dirent *de = readdir(ds->dir);
+        if (!de) {
+            if (errno) { tl_set_guest_errno(tl_errno_to_guest(errno)); return used ? (int)used : -1; }
+            break;
+        }
+        size_t nl = strlen(de->d_name);
+        unsigned reclen = (unsigned)((19 + nl + 1 + 7) & ~(size_t)7);
+        if (reclen > count) { tl_set_guest_errno(22); return -1; }   /* EINVAL: the buffer cannot hold one entry */
+        if (used + reclen > count) { seekdir(ds->dir, pos); break; }
+        char *rec = out + used;
+        uint64_t ino = de->d_ino;
+        int64_t off = (int64_t)telldir(ds->dir);
+        memcpy(rec, &ino, 8);
+        memcpy(rec + 8, &off, 8);
+        uint16_t rl = (uint16_t)reclen;
+        memcpy(rec + 16, &rl, 2);
+        rec[18] = (char)de->d_type;   /* the DT_* values agree between Linux and Darwin */
+        memcpy(rec + 19, de->d_name, nl + 1);
+        used += reclen;
+    }
+    return (int)used;
+}
+
+/* Extended attributes: the host's, by the same names (Linux's XATTR_CREATE 1 /
+ * XATTR_REPLACE 2 map onto Darwin's; the l* forms do not follow links). The one name
+ * the host cannot answer is the SELinux label: every file here carries the app's own,
+ * as an unprivileged app's files do, and setting one is refused. */
+static const char k_selinux_label[] = "u:r:untrusted_app:s0:c512,c768";
+static bool xattr_is_selinux(const char *name) { return name && !strcmp(name, "security.selinux"); }
+typedef struct { const char *path; int fd; int opts; } xattr_ctx;
+static long xattr_get_host(xattr_ctx *c, const char *name, void *value, size_t size)
+{
+    if (c->fd >= 0) return fgetxattr(c->fd, name, value, size, 0, c->opts);
+    char b[1024];
+    return getxattr(tl_path_resolve(c->path, b, sizeof(b)), name, value, size, 0, c->opts);
+}
+static long xattr_get(xattr_ctx *c, const char *name, void *value, size_t size)
+{
+    if (xattr_is_selinux(name)) {
+        size_t need = sizeof(k_selinux_label);   /* with the NUL, as the kernel returns it */
+        if (size == 0) return (long)need;
+        if (size < need) { tl_set_guest_errno(34); return -1; }   /* ERANGE */
+        memcpy(value, k_selinux_label, need);
+        return (long)need;
+    }
+    TL_ERRNO_BEGIN(); long r = xattr_get_host(c, name, value, size); TL_ERRNO_END();
+    return r;
+}
+static long b_getxattr(const char *p, const char *n, void *v, size_t s) { xattr_ctx c = { p, -1, 0 }; return xattr_get(&c, n, v, s); }
+static long b_lgetxattr(const char *p, const char *n, void *v, size_t s) { xattr_ctx c = { p, -1, XATTR_NOFOLLOW }; return xattr_get(&c, n, v, s); }
+static long b_fgetxattr(int fd, const char *n, void *v, size_t s) { xattr_ctx c = { NULL, fd, 0 }; return xattr_get(&c, n, v, s); }
+static int xattr_set(xattr_ctx *c, const char *name, const void *value, size_t size, int flags)
+{
+    if (xattr_is_selinux(name)) { tl_set_guest_errno(1); return -1; }   /* EPERM, as for an unprivileged app */
+    int hf = c->opts;
+    if (flags & 1) hf |= XATTR_CREATE;
+    if (flags & 2) hf |= XATTR_REPLACE;
+    TL_ERRNO_BEGIN();
+    int r;
+    if (c->fd >= 0) r = fsetxattr(c->fd, name, value, size, 0, hf);
+    else { char b[1024]; r = setxattr(tl_path_resolve(c->path, b, sizeof(b)), name, value, size, 0, hf); }
+    TL_ERRNO_END();
+    return r;
+}
+static int b_setxattr(const char *p, const char *n, const void *v, size_t s, int f) { xattr_ctx c = { p, -1, 0 }; return xattr_set(&c, n, v, s, f); }
+static int b_lsetxattr(const char *p, const char *n, const void *v, size_t s, int f) { xattr_ctx c = { p, -1, XATTR_NOFOLLOW }; return xattr_set(&c, n, v, s, f); }
+static int b_fsetxattr(int fd, const char *n, const void *v, size_t s, int f) { xattr_ctx c = { NULL, fd, 0 }; return xattr_set(&c, n, v, s, f); }
+static long xattr_list_host(xattr_ctx *c, char *list, size_t size)
+{
+    if (c->fd >= 0) return flistxattr(c->fd, list, size, c->opts);
+    char b[1024];
+    return listxattr(tl_path_resolve(c->path, b, sizeof(b)), list, size, c->opts);
+}
+static long xattr_list(xattr_ctx *c, char *list, size_t size)
+{
+    TL_ERRNO_BEGIN(); long r = xattr_list_host(c, NULL, 0); TL_ERRNO_END();
+    if (r < 0) return r;
+    size_t extra = sizeof("security.selinux");   /* the label's name, with its NUL */
+    if (size == 0) return r + (long)extra;
+    if (size < (size_t)r + extra) { tl_set_guest_errno(34); return -1; }   /* ERANGE */
+    TL_ERRNO_BEGIN(); r = xattr_list_host(c, list, size - extra); TL_ERRNO_END();
+    if (r < 0) return r;
+    memcpy(list + r, "security.selinux", extra);
+    return r + (long)extra;
+}
+static long b_listxattr(const char *p, char *l, size_t s) { xattr_ctx c = { p, -1, 0 }; return xattr_list(&c, l, s); }
+static long b_llistxattr(const char *p, char *l, size_t s) { xattr_ctx c = { p, -1, XATTR_NOFOLLOW }; return xattr_list(&c, l, s); }
+static long b_flistxattr(int fd, char *l, size_t s) { xattr_ctx c = { NULL, fd, 0 }; return xattr_list(&c, l, s); }
+static int xattr_remove(xattr_ctx *c, const char *name)
+{
+    if (xattr_is_selinux(name)) { tl_set_guest_errno(1); return -1; }
+    TL_ERRNO_BEGIN();
+    int r;
+    if (c->fd >= 0) r = fremovexattr(c->fd, name, c->opts);
+    else { char b[1024]; r = removexattr(tl_path_resolve(c->path, b, sizeof(b)), name, c->opts); }
+    TL_ERRNO_END();
+    return r;
+}
+static int b_removexattr(const char *p, const char *n) { xattr_ctx c = { p, -1, 0 }; return xattr_remove(&c, n); }
+static int b_lremovexattr(const char *p, const char *n) { xattr_ctx c = { p, -1, XATTR_NOFOLLOW }; return xattr_remove(&c, n); }
+static int b_fremovexattr(int fd, const char *n) { xattr_ctx c = { NULL, fd, 0 }; return xattr_remove(&c, n); }
 
 /* Linux-only facilities. Failing cleanly is the honest answer until something needs more. */
 static int stub_enosys_i(const char *what)
@@ -2616,18 +2925,42 @@ static int b_unlinkat(int dirfd, const char *path, int flags)
 }
 static int b_fchmodat(int dirfd, const char *path, unsigned mode, int flags)
 {
-    (void)flags;
-    if (at_plain(dirfd, path)) return b_chmod(path, mode);
-    TL_ERRNO_BEGIN(); int r = fchmodat(dirfd, path, (mode_t)mode, 0); TL_ERRNO_END();
+    if (at_plain(dirfd, path)) {
+        if (flags & G_AT_SYMLINK_NOFOLLOW) {
+            char b[1024]; TL_ERRNO_BEGIN(); int r = lchmod(tl_path_resolve(path, b, sizeof(b)), (mode_t)(mode & 07777)); TL_ERRNO_END(); return r;
+        }
+        return b_chmod(path, mode);
+    }
+    TL_ERRNO_BEGIN(); int r = fchmodat(dirfd, path, (mode_t)(mode & 07777), (flags & G_AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0); TL_ERRNO_END();
     return r;
 }
 /* The other *at calls, the same way: a path relative to AT_FDCWD (or absolute) goes through the guest's path mapping, one relative to
  * a real directory descriptor goes to the host's call. AT_EACCESS / AT_SYMLINK_NOFOLLOW are dropped where Darwin's differ. */
+#define G_AT_EACCESS 0x200
 static int b_faccessat(int dirfd, const char *path, int mode, int flags)
 {
-    (void)flags;
-    if (at_plain(dirfd, path)) return b_access(path, mode);
-    TL_ERRNO_BEGIN(); int r = faccessat(dirfd, path, mode, 0); TL_ERRNO_END();
+    if (at_plain(dirfd, path)) {
+        if (flags & G_AT_SYMLINK_NOFOLLOW) {
+            /* the link itself: it exists, and links answer every access check */
+            char c[8192];
+            if (path && synth_content(path, c, sizeof(c))) return 0;
+            char b[1024]; struct stat st;
+            TL_ERRNO_BEGIN(); int r = lstat(tl_path_resolve(path, b, sizeof(b)), &st); TL_ERRNO_END();
+            if (r != 0) return r;
+            if (S_ISLNK(st.st_mode)) return 0;
+            int want = 0;
+            if (mode & 4) want |= 0444;
+            if (mode & 2) want |= 0222;
+            if (mode & 1) want |= 0111;
+            if ((st.st_mode & (mode_t)want) != (mode_t)want) { tl_set_guest_errno(13); return -1; }   /* EACCES */
+            return 0;
+        }
+        return b_access(path, mode);
+    }
+    int hf = 0;
+    if (flags & G_AT_EACCESS) hf |= AT_EACCESS;
+    if (flags & G_AT_SYMLINK_NOFOLLOW) hf |= AT_SYMLINK_NOFOLLOW;
+    TL_ERRNO_BEGIN(); int r = faccessat(dirfd, path, mode, hf); TL_ERRNO_END();
     return r;
 }
 static int b_mkdirat(int dirfd, const char *path, unsigned mode)
@@ -2663,7 +2996,9 @@ static int b_renameat(int ofd, const char *op, int nfd, const char *np)
 static int b_symlinkat(const char *target, int dirfd, const char *path)
 {
     if (at_plain(dirfd, path)) return b_symlink(target, path);
-    TL_ERRNO_BEGIN(); int r = symlinkat(target, dirfd, path); TL_ERRNO_END();
+    char x[1024];
+    const char *t = (target && target[0] == '/') ? tl_path_resolve(target, x, sizeof(x)) : target;
+    TL_ERRNO_BEGIN(); int r = symlinkat(t, dirfd, path); TL_ERRNO_END();
     return r;
 }
 static int b___poll_chk(struct pollfd *fds, unsigned long n, int timeout, size_t fds_size)
@@ -2712,6 +3047,11 @@ const tl_bionic_entry tl_tab_io2[] = {
     TL_WRAP("readlinkat", b_readlinkat), TL_WRAP("__readlinkat_chk", b___readlinkat_chk), TL_WRAP("__readlink_chk", b___readlink_chk), TL_WRAP("renameat", b_renameat), TL_WRAP("symlinkat", b_symlinkat),
     TL_WRAP("__poll_chk", b___poll_chk), TL_WRAP("unlinkat", b_unlinkat), TL_WRAP("fchmodat", b_fchmodat), TL_WRAP("fchown", b_fchown),
     TL_WRAP("chdir", b_chdir), TL_WRAP("utimensat", b_utimensat), TL_WRAP("stat64", b_stat), TL_WRAP("statvfs", b_statvfs),
+    TL_WRAP("getdents64", b_getdents64),
+    TL_WRAP("getxattr", b_getxattr), TL_WRAP("lgetxattr", b_lgetxattr), TL_WRAP("fgetxattr", b_fgetxattr),
+    TL_WRAP("setxattr", b_setxattr), TL_WRAP("lsetxattr", b_lsetxattr), TL_WRAP("fsetxattr", b_fsetxattr),
+    TL_WRAP("listxattr", b_listxattr), TL_WRAP("llistxattr", b_llistxattr), TL_WRAP("flistxattr", b_flistxattr),
+    TL_WRAP("removexattr", b_removexattr), TL_WRAP("lremovexattr", b_lremovexattr), TL_WRAP("fremovexattr", b_fremovexattr),
     TL_WRAP("statvfs64", b_statvfs), TL_WRAP("pathconf", b_pathconf),
     TL_END
 };

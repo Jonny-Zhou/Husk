@@ -25,7 +25,27 @@ public class ContentResolver {
         synchronized (sProviders) { for (String a : authorities.split(";")) sProviders.put(a.trim(), p); }
     }
     private static ContentProvider provider(Uri u) { if (u == null || !SCHEME_CONTENT.equals(u.getScheme())) return null; return byAuthority(u.getAuthority()); }
-    private static ContentProvider byAuthority(String a) { ContentProvider p; synchronized (sProviders) { p = sProviders.get(a); } return p != null ? p : husk.GmsProviders.forAuthority(a); }
+    private static ContentProvider byAuthority(String a) {
+        ContentProvider p;
+        synchronized (sProviders) { p = sProviders.get(a); }
+        if (p != null) return p;
+        if ("com.android.externalstorage.documents".equals(a)) return externalDocs();
+        return husk.GmsProviders.forAuthority(a);
+    }
+    /* The platform's own external-storage documents provider, served by Husk itself: the
+       shared storage a file manager browses (MT管理器's main view) is real files here. */
+    private static husk.ExternalDocs sExternalDocs;
+    private static synchronized ContentProvider externalDocs() {
+        if (sExternalDocs == null) {
+            sExternalDocs = new husk.ExternalDocs();
+            android.content.pm.ProviderInfo info = new android.content.pm.ProviderInfo();
+            info.authority = "com.android.externalstorage.documents";
+            info.exported = true;
+            info.grantUriPermissions = true;
+            sExternalDocs.attachInfo(husk.ContextImpl.app(), info);
+        }
+        return sExternalDocs;
+    }
     public final ContentProviderClient acquireContentProviderClient(Uri u) { ContentProvider p = provider(u); return p == null ? null : new ContentProviderClient(p); }
     public final ContentProviderClient acquireContentProviderClient(String a) { ContentProvider p = byAuthority(a); return p == null ? null : new ContentProviderClient(p); }
     public final ContentProviderClient acquireUnstableContentProviderClient(Uri u) { return acquireContentProviderClient(u); }
@@ -119,7 +139,10 @@ public class ContentResolver {
     public final int delete(Uri u, String sel, String[] args) { ContentProvider p = provider(u); if (p != null) return p.delete(u, sel, args); return systemAuthority(u == null ? null : u.getAuthority()) ? 1 : 0; }
     public final int bulkInsert(Uri u, ContentValues[] v) { int n = 0; for (ContentValues c : v) if (insert(u, c) != null) n++; return n; }
     public final Bundle call(Uri u, String method, String arg, Bundle extras) { ContentProvider p = provider(u); return p == null ? null : p.call(method, arg, extras); }
-    public final Bundle call(String authority, String method, String arg, Bundle extras) { ContentProvider p; synchronized (sProviders) { p = sProviders.get(authority); } return p == null ? null : p.call(method, arg, extras); }
+    public final Bundle call(String authority, String method, String arg, Bundle extras) {
+        ContentProvider p = byAuthority(authority);
+        return p == null ? null : p.call(method, arg, extras);
+    }
     public final java.io.InputStream openInputStream(Uri u) throws java.io.FileNotFoundException {
         if (u == null) throw new java.io.FileNotFoundException("null uri");
         String s = u.getScheme();
@@ -166,7 +189,11 @@ public class ContentResolver {
         android.os.ParcelFileDescriptor pfd = openFileDescriptor(u, mode);
         return new android.content.res.AssetFileDescriptor(pfd, 0, -1);
     }
-    public final android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(Uri u, String mime, Bundle o) throws java.io.FileNotFoundException { return openAssetFileDescriptor(u, "r"); }
+    public final android.content.res.AssetFileDescriptor openTypedAssetFileDescriptor(Uri u, String mime, Bundle o) throws java.io.FileNotFoundException {
+        ContentProvider p = provider(u);
+        if (p != null) return p.openTypedAssetFile(u, mime, o);
+        return openAssetFileDescriptor(u, "r");
+    }
     public final void registerContentObserver(Uri u, boolean descendants, ContentObserver o) { synchronized (sObservers) { sObservers.add(new Object[] { u, descendants, o }); } }
     public final void unregisterContentObserver(ContentObserver o) { synchronized (sObservers) { for (int i = sObservers.size() - 1; i >= 0; i--) if (sObservers.get(i)[2] == o) sObservers.remove(i); } }
     public void notifyChange(Uri u, ContentObserver observer) { notifyChange(u, observer, true); }
@@ -179,10 +206,54 @@ public class ContentResolver {
         }
     }
     public void notifyChange(Uri u, ContentObserver observer, int flags) { notifyChange(u, observer, true); }
-    public void takePersistableUriPermission(Uri u, int flags) {}
-    public void releasePersistableUriPermission(Uri u, int flags) {}
-    public java.util.List<UriPermission> getPersistedUriPermissions() { return new ArrayList<>(); }
-    public static final class UriPermission {}
+    /* Persisted URI grants live in the app's own data, as the platform's grants do: taking
+       one remembers it across launches, and getPersistedUriPermissions reads it back. */
+    private static java.io.File uriPermFile() { return new java.io.File(husk.Native.dataDir(), ".husk-uri-permissions"); }
+    private static java.util.Properties uriPerms() {
+        java.util.Properties props = new java.util.Properties();
+        try (java.io.FileInputStream in = new java.io.FileInputStream(uriPermFile())) { props.load(in); } catch (Exception e) {}
+        return props;
+    }
+    private static void saveUriPerms(java.util.Properties props) {
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(uriPermFile())) { props.store(out, "husk uri permissions"); } catch (Exception e) {}
+    }
+    private static java.util.List<UriPermission> readUriPerms() {
+        java.util.ArrayList<UriPermission> out = new java.util.ArrayList<>();
+        java.util.Properties props = uriPerms();
+        for (java.lang.String uri : props.stringPropertyNames()) {
+            try {
+                java.lang.String v = props.getProperty(uri, "0");
+                int flags = 0; long time = 0;
+                int bar = v.indexOf('|');
+                if (bar >= 0) { flags = Integer.parseInt(v.substring(0, bar)); time = Long.parseLong(v.substring(bar + 1)); }
+                else flags = Integer.parseInt(v);
+                out.add(new UriPermission(Uri.parse(uri), flags, time));
+            } catch (Exception e) {}
+        }
+        return out;
+    }
+    public void takePersistableUriPermission(Uri u, int flags) {
+        if (u == null) return;
+        java.util.Properties props = uriPerms();
+        int have = 0;
+        try { java.lang.String v = props.getProperty(u.toString()); if (v != null) have = Integer.parseInt(v.substring(0, Math.max(0, v.indexOf('|')))); } catch (Exception e) {}
+        props.setProperty(u.toString(), (have | flags) + "|" + System.currentTimeMillis());
+        saveUriPerms(props);
+        android.util.Log.i("Husk", "mt128: uri permission persisted " + u + " flags " + (have | flags));
+    }
+    public void releasePersistableUriPermission(Uri u, int flags) {
+        if (u == null) return;
+        java.util.Properties props = uriPerms();
+        java.lang.String v = props.getProperty(u.toString());
+        if (v == null) return;
+        try {
+            int have = Integer.parseInt(v.substring(0, Math.max(0, v.indexOf('|'))));
+            int left = have & ~flags;
+            if (left == 0) props.remove(u.toString()); else props.setProperty(u.toString(), left + "|" + System.currentTimeMillis());
+        } catch (Exception e) { props.remove(u.toString()); }
+        saveUriPerms(props);
+    }
+    public java.util.List<UriPermission> getPersistedUriPermissions() { return readUriPerms(); }
     public static void requestSync(android.accounts.Account a, String authority, Bundle extras) {}
     public static void setSyncAutomatically(android.accounts.Account a, String authority, boolean sync) {}
     public static boolean getMasterSyncAutomatically() { return false; }
@@ -307,7 +378,7 @@ public class ContentResolver {
     public android.content.AttributionSource getAttributionSource() { return null; }
     public java.lang.String getAttributionTag() { return null; }
     public android.os.Bundle getCache(android.net.Uri p0) { return null; }
-    public java.util.List getOutgoingPersistedUriPermissions() { return new java.util.ArrayList(); }
+    public java.util.List getOutgoingPersistedUriPermissions() { return readUriPerms(); }
     public java.util.List getOutgoingUriPermissions() { return new java.util.ArrayList(); }
     public java.lang.String getPackageName() { return null; }
     public android.content.ContentResolver.OpenResourceIdResult getResourceId(android.net.Uri p0) { return null; }

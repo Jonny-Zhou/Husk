@@ -343,15 +343,16 @@ public final class ResTable {
             if (size >= 36) { c[WIDTH_DP] = b.getShort(o + 32) & 0xffff; c[HEIGHT_DP] = b.getShort(o + 34) & 0xffff; }
             if (size >= 52) { c[LAYOUT2] = b.get(o + 48) & 255; c[COLOR] = b.get(o + 49) & 255; }
         }
-        /** The device: its language (two letters, packed as in the table), screen in dp, density, orientation, night mode. */
-        public Config(String lang, String country, int widthDp, int heightDp, int densityDpi, boolean night, int sdk) {
+        /** The device: its language (two letters, packed as in the table), screen in dp, density, orientation, night mode.
+         *  The screenLayout (size bucket, long, layout direction) is the Configuration's own, so resource
+         *  selection and Configuration.screenLayout can never name different buckets for the same window. */
+        public Config(String lang, String country, int widthDp, int heightDp, int densityDpi, boolean night, int sdk, int screenLayout) {
             d[LANG] = pack(lang); d[COUNTRY] = pack(country);
             d[ORIENTATION] = widthDp > heightDp ? 2 : 1;
             d[TOUCH] = 3; d[DENSITY] = densityDpi; d[KEYBOARD] = 1; d[NAV] = 1;
             d[SDK] = sdk;
             int sw = Math.min(widthDp, heightDp);
-            int size = sw >= 720 ? 4 : sw >= 600 ? 3 : sw >= 320 ? 2 : 1;
-            d[LAYOUT] = size | 0x20 /* long */ | 0x40 /* ltr */;
+            d[LAYOUT] = screenLayout & 0xff;
             d[UIMODE] = 1 | (night ? 0x20 : 0x10);
             d[SMALLEST_W] = sw; d[WIDTH_DP] = widthDp; d[HEIGHT_DP] = heightDp;
             d[LAYOUT2] = 0x1;   /* not round */

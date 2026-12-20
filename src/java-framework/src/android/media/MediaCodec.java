@@ -67,7 +67,8 @@ public final class MediaCodec {
     private OnFrameRenderedListener mRendered; private Handler mRenderedHandler;
     private Bitmap mFrame;
     private final Paint mPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final long[] mInfo = new long[3];
+    private final long[] mInfo = new long[4];
+    private int mFailStreak; private boolean mProducedOutput;
 
     private MediaCodec(String name, String mime) throws IOException {
         mName = name; mMime = mime; mVideo = mime.startsWith("video/");
@@ -85,7 +86,7 @@ public final class MediaCodec {
     public static MediaCodec createDecoderByType(String type) throws IOException {
         if (type == null) throw new NullPointerException();
         for (MediaCodecInfo i : MediaCodecList.infos()) for (String t : i.getSupportedTypes()) if (t.equalsIgnoreCase(type)) return new MediaCodec(i.getName(), t);
-        throw new IOException("Failed to create a decoder for " + type + " (Husk decodes H.264, HEVC, AAC and MP3)");
+        throw new IOException("Failed to create a decoder for " + type + " (Husk decodes H.264, HEVC, AV1, MPEG-4, AAC, MP3, Opus, FLAC and AC-3)");
     }
     public static MediaCodec createEncoderByType(String type) throws IOException { throw new IOException("Husk has no " + type + " encoder"); }
     public static Surface createPersistentInputSurface() { throw new IllegalArgumentException("Husk has no encoders"); }
@@ -194,7 +195,15 @@ public final class MediaCodec {
     }
     public void queueSecureInputBuffers(int index, ArrayDeque infos, ArrayDeque cryptos) { throw new CryptoException(CryptoException.ERROR_UNSUPPORTED_OPERATION, "Husk cannot decrypt protected media"); }
     private void decode(byte[] data, int size, long pts, int flags) {
-        husk.MediaCodecNative.decode(mNative, data, size, pts, flags);
+        int rc = husk.MediaCodecNative.decode(mNative, data, size, pts, flags);
+        if (rc == 2) throw new CodecException(0x80001002, mName + ": the decoder died");
+        if (rc == 1 && (flags & BUFFER_FLAG_CODEC_CONFIG) == 0 && size > 0) {
+            /* a decoder that refuses everything and produces nothing hangs
+             * the player forever; a CodecException lets it fail (or fall
+             * back) where the viewer can see it */
+            if (++mFailStreak >= (mProducedOutput ? 120 : 30))
+                throw new CodecException(0x80001002, mName + ": " + mFailStreak + " access units refused in a row");
+        }
         collect();
         if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) { android.util.Log.d("MediaCodec", mName + ": end of stream"); Out e = new Out(); e.pts = pts; e.flags = BUFFER_FLAG_END_OF_STREAM; emit(e, false); }
     }
@@ -205,7 +214,7 @@ public final class MediaCodec {
             if (mVideo) {
                 long f = husk.MediaCodecNative.nextFrame(mNative, mInfo);
                 if (f == 0) return;
-                o.frame = f; o.pts = mInfo[0];
+                o.frame = f; o.pts = mInfo[0]; o.flags = (int) mInfo[3];
                 int w = (int) mInfo[1], h = (int) mInfo[2];
                 o.size = Math.max(1, w * h * 3 / 2);
                 if (mSurface == null) {
@@ -229,6 +238,7 @@ public final class MediaCodec {
                 if ((int) mInfo[1] != mRate || (int) mInfo[2] != mChannels || mFormatPendingFirst) { mRate = (int) mInfo[1]; mChannels = (int) mInfo[2]; mOutputFormat = audioFormat(mRate, mChannels); changed = true; }
             }
             mFormatPendingFirst = false;
+            mProducedOutput = true; mFailStreak = 0;
             emit(o, changed);
         }
     }
@@ -295,17 +305,40 @@ public final class MediaCodec {
             o = mSlots[index]; mSlots[index] = null;
         }
         if (o.frame == 0) return;
-        if (TRACE && !render) mSkipped++;
-        long t0 = TRACE ? System.nanoTime() : 0;
+        /* a decode-only frame exists to rebuild references after a seek;
+         * rendering it flashes a pre-seek picture the player never asked
+         * to see */
+        if ((o.flags & BUFFER_FLAG_DECODE_ONLY) != 0) { mSkipped++; husk.MediaCodecNative.freeFrame(o.frame); return; }
+        if (!render) mSkipped++;
+        /* the player releases with the time this frame should appear
+         * (its audio clock mapped to nanoTime); on Android the Surface
+         * queue holds the frame until then. Drawing at once instead
+         * presents every frame early by however far ahead the player
+         * released it -- the cadence judders and the picture runs ahead
+         * of the sound. Wait for the asked time, bounded so a stale
+         * timestamp after a seek cannot stall the pipeline. */
+        if (render && whenNs > 0) {
+            long waitNs = whenNs - System.nanoTime();
+            if (waitNs > 120000000L) mEarlyClamped++;
+            else if (waitNs > 1000000L) {
+                mWaitNs += waitNs;
+                try { Thread.sleep(waitNs / 1000000, (int) (waitNs % 1000000)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            } else if (waitNs < -20000000L) mLate++;
+        }
+        long t0 = System.nanoTime();
         try { if (render) draw(o); } finally { husk.MediaCodecNative.freeFrame(o.frame); }
-        if (TRACE && render) mDrawNs += System.nanoTime() - t0;
+        if (render) {
+            mDrawNs += System.nanoTime() - t0;
+            if (++mDrawn % 300 == 0)
+                android.util.Log.d("MediaCodec", mName + ": presented=" + mDrawn + " skipped=" + mSkipped + " late=" + mLate
+                    + " early_clamped=" + mEarlyClamped + " avg_wait=" + (mWaitNs / 1000000 / mDrawn) + "ms avg_draw=" + (mDrawNs / 1000000 / mDrawn) + "ms pts=" + o.pts);
+        }
     }
     private static final boolean TRACE = System.getenv("TL_MEDIA_TRACE") != null;
-    private int mDrawn, mSkipped;
-    private long mDrawNs;
+    private int mDrawn, mSkipped, mLate, mEarlyClamped;
+    private long mDrawNs, mWaitNs;
     private void draw(Out o) {
         Surface s = mSurface;
-        if (TRACE && mDrawn++ % 30 == 0) android.util.Log.d("MediaCodec", mName + ": frame " + mDrawn + " at " + o.pts + " (" + mSkipped + " skipped, " + (mDrawn > 1 ? mDrawNs / 1000000 / (mDrawn - 1) : 0) + " ms a draw) " + mOutW + "x" + mOutH + " to " + (s != null ? s.huskView : null));
         if (s == null || !s.isValid() || mOutW <= 0 || mOutH <= 0) return;
         if (mFrame == null || mFrame.getWidth() != mOutW || mFrame.getHeight() != mOutH) mFrame = Bitmap.createBitmap(mOutW, mOutH, Bitmap.Config.ARGB_8888);
         if (!husk.MediaCodecNative.renderFrame(o.frame, mFrame)) return;
@@ -361,6 +394,9 @@ public final class MediaCodec {
             mGeneration++;
         }
         husk.MediaCodecNative.flush(mNative);
+        /* after a seek the player re-reads the output format before the
+         * next frame (the rendition may have changed under it) */
+        mFormatPendingFirst = true; mFirstFrame = true; mFailStreak = 0;
         dropOutputs();
         synchronized (mLock) {
             mFreeInputs.clear(); for (int i = 0; i < INPUTS; i++) mFreeInputs.add(i);

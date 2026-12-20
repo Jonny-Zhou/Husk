@@ -50,6 +50,39 @@ unsigned long tl_egl_frames_presented(void);
 void tl_egl_set_bar_sample_insets(int top_px, int bottom_px);
 int tl_egl_bar_sample(unsigned *top_argb, unsigned *bottom_argb, unsigned long *seq);
 
+/*
+ * Present watchdog (1.0.28): ANGLE's Metal swap acquires the next drawable
+ * from the CAMetalLayer pool (maximumDrawableCount, 3). Presented drawables
+ * recycle only once CoreAnimation displays them; when the layer is not being
+ * displayed (guest window visibility/scene state in the container, a stale
+ * pool after a resize), the pool starves and the next swap blocks inside
+ * ANGLE with no error and no timeout -- the render thread wedges, frames
+ * stop, and the screen stays black (com.catgo / org.fossify.math, 2026-12-20:
+ * frames stuck at 3 and 2, exactly the pool depth).
+ *
+ * The swap wrapper therefore times every real swap, and a watchdog thread
+ * names a swap still in flight after 2 s (`egl: swap blocked ...`) and walks
+ * a recovery ladder through the host callback: step 1 at 2 s (dump layer
+ * state, flush the CA transaction, re-apply geometry), step 2 at 4 s (reset
+ * the drawable pool), step 3 at 8 s (recovery exhausted: present failure is
+ * declared, `tl_egl_present_failed()` turns true, and the host shows the
+ * failure and exits cleanly so the window can be reopened -- a retryable
+ * failure, never a black-screen wedge). A swap that completes after being
+ * flagged reports step 0 (recovered) and clears the failure.
+ *
+ * The host also publishes layer presentability: while the layer is not
+ * presentable (no window, app not active, view hidden) swaps are skipped
+ * (counted, logged) instead of entering ANGLE, so an occluded window cannot
+ * exhaust the pool in the first place.
+ */
+void tl_egl_set_layer_state(int attached, int visible, int w, int h);
+void tl_egl_set_present_recovery(void (*cb)(int step, unsigned long swap_no, double blocked_s));
+unsigned long tl_egl_swap_attempts(void);
+unsigned long tl_egl_swap_completed(void);
+unsigned long tl_egl_swap_skipped(void);
+unsigned long tl_egl_swap_inflight_ms(void);
+int tl_egl_present_failed(void);
+
 #ifdef __cplusplus
 }
 #endif

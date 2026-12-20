@@ -228,6 +228,43 @@ static int b_vfprintf(void *f, const char *fmt, tl_va_list *ap)
     free(s);
     return n;
 }
+/* dprintf: formatted output straight to a descriptor. The console descriptors go to
+ * the log, as printf's output does; any other descriptor is written to, whole. */
+static int b_vdprintf(int fd, const char *fmt, tl_va_list *ap)
+{
+    int n; char *s = format_alloc(fmt, ap, &n);
+    int r;
+    if (fd == 1 || fd == 2) {
+        console_write(fd == 1 ? stdout : stderr, s, (size_t)n);
+        r = n;
+    } else {
+        TL_ERRNO_BEGIN();
+        size_t done = 0;
+        r = n;
+        while (done < (size_t)n) {
+            ssize_t w = write(fd, s + done, (size_t)n - done);
+            if (w < 0) { if (errno == EINTR) continue; r = -1; break; }
+            done += (size_t)w;
+        }
+        TL_ERRNO_END();
+    }
+    free(s);
+    return r;
+}
+int tl_vai_dprintf(tl_va_frame *f)
+{
+    tl_va_list ap; tl_va_start(f, 2, 0, &ap);
+    return b_vdprintf((int)f->gp[0], (const char *)f->gp[1], &ap);
+}
+TL_VA_STUB(tl_va_dprintf, tl_vai_dprintf);
+extern void tl_va_dprintf(void);
+int tl_vai___dprintf_chk(tl_va_frame *f)
+{
+    tl_va_list ap; tl_va_start(f, 3, 0, &ap);
+    return b_vdprintf((int)f->gp[0], (const char *)f->gp[2], &ap);
+}
+TL_VA_STUB(tl_va___dprintf_chk, tl_vai___dprintf_chk);
+extern void tl_va___dprintf_chk(void);
 static int b_vasprintf(char **out, const char *fmt, tl_va_list *ap)
 {
     int n; *out = format_alloc(fmt, ap, &n);
@@ -807,6 +844,7 @@ const tl_bionic_entry tl_tab_str[] = {
     TL_WRAP("sched_getcpu", b_sched_getcpu), TL_DIRECT(wcslcpy), TL_DIRECT(wcslcat), TL_DIRECT(wcscasecmp), TL_DIRECT(wcsncasecmp),
     TL_WRAP("vsnprintf", b_vsnprintf), TL_WRAP("__vsnprintf_chk", b___vsnprintf_chk), TL_WRAP("__vsprintf_chk", b___vsprintf_chk),
     TL_WRAP("vprintf", b_vprintf), TL_WRAP("vfprintf", b_vfprintf), TL_WRAP("vasprintf", b_vasprintf), TL_WRAP("vsscanf", b_vsscanf),
+    TL_WRAP("dprintf", tl_va_dprintf), TL_WRAP("vdprintf", b_vdprintf), TL_WRAP("__dprintf_chk", tl_va___dprintf_chk),
     TL_END
 };
 

@@ -24,6 +24,21 @@ public final class Native {
     public static native void setAppClassLoader(ClassLoader loader);
     public static native String dataDir();
     public static native String externalDir();
+    /** Real host stat for a guest path (the path is resolved as the native side resolves it): {errno, dev, ino, mode, nlink, uid, gid, rdev,
+        size, atimeSec, atimeNsec, mtimeSec, mtimeNsec, ctimeSec, ctimeNsec, blksize, blocks}; errno is a Linux errno, 0 on success. */
+    public static native long[] fileStat(String path, boolean follow);
+    /** The raw target of a symlink (an absolute target is reported as the guest path it names), or null when the path is not a symlink. */
+    public static native String fileReadlink(String path);
+    /** symlink(2): 0 on success, else a Linux errno. An absolute guest target is stored as the host path it names. */
+    public static native int fileSymlink(String target, String linkPath);
+    /** link(2): 0 on success, else a Linux errno. */
+    public static native int fileLink(String oldPath, String newPath);
+    /** chmod(2) with the full mode (setuid/setgid/sticky kept): 0 on success, else a Linux errno. */
+    public static native int fileChmod(String path, int mode);
+    /** pipe(2): {readFd, writeFd} as host descriptors, or null on failure. */
+    public static native int[] pipePair();
+    /** socketpair(AF_UNIX, SOCK_STREAM): {fdA, fdB} as host descriptors, or null on failure. */
+    public static native int[] socketPair();
     public static native String packageName();
     public static native int screenWidth();
     public static native int screenHeight();

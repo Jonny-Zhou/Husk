@@ -359,7 +359,7 @@ static void *gl_main(void *arg)
     EGLContext ctx = createContext(dpy, cfg, NULL, ctx_attr);
     EGLSurface surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
     if (!ctx || !surf || !makeCurrent(dpy, surf, surf, ctx)) { tl_log_line("gamemaker: no GL context (%#x)", getError()); atomic_store(&G.ended, true); return NULL; }
-    if (swapInterval) swapInterval(dpy, 1);
+    if (swapInterval) swapInterval(dpy, 0);   /* the engine loop paces itself; ANGLE waiting on display timing inside the swap only holds a drawable out of the pool (1.0.28 present-stall fix) */
     tl_log_line("gamemaker: EGL context ready (EGL %d.%d)", major, minor);
 
     void *env = tl_jni_env(), *cls = tl_jni_class_object(LIB);

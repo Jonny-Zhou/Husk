@@ -113,6 +113,102 @@ bool tl_egl_init(const char *egl_path, const char *gles_path, const char *frame_
 
 unsigned long tl_egl_frames_presented(void) { return atomic_load(&E.presented); }
 
+/* ---------------------------------------------------------- present watchdog */
+/*
+ * See husk-tl-egl.h. The wrapper below records each real swap's start; this
+ * watchdog names one that stays in flight (ANGLE blocked acquiring a drawable
+ * from a starved CAMetalLayer pool) and walks the host recovery ladder.
+ * Thresholds: 2 s is far beyond any healthy present (a vsync is 16 ms; even a
+ * resize hitch is tens of ms), 8 s bounds the whole stall before the host
+ * declares present failure and exits cleanly.
+ */
+static atomic_ulong g_swap_completed, g_swap_skipped;
+static atomic_ullong g_swap_start_ns;
+static atomic_ulong g_swap_no;
+static atomic_uintptr_t g_swap_surface;
+static atomic_int g_swap_step;              /* recovery step reached for the in-flight swap */
+static atomic_int g_present_failed;
+static atomic_int g_layer_attached = 1, g_layer_visible = 1, g_layer_w, g_layer_h;
+static char g_swap_thread[32];
+static pthread_mutex_t g_swap_thread_lock = PTHREAD_MUTEX_INITIALIZER;
+static void (*g_present_recovery)(int step, unsigned long swap_no, double blocked_s);
+
+static uint64_t swap_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void tl_egl_set_layer_state(int attached, int visible, int w, int h)
+{
+    int was_a = atomic_exchange(&g_layer_attached, attached ? 1 : 0);
+    int was_v = atomic_exchange(&g_layer_visible, visible ? 1 : 0);
+    atomic_store(&g_layer_w, w);
+    atomic_store(&g_layer_h, h);
+    if (was_a != (attached ? 1 : 0) || was_v != (visible ? 1 : 0))
+        tl_log_line("egl: layer state attached=%d visible=%d %dx%d%s", attached ? 1 : 0, visible ? 1 : 0, w, h,
+                    visible ? "" : " (swaps will be skipped until the layer is presentable again)");
+}
+
+void tl_egl_set_present_recovery(void (*cb)(int step, unsigned long swap_no, double blocked_s)) { g_present_recovery = cb; }
+unsigned long tl_egl_swap_attempts(void) { return atomic_load(&E.presented); }
+unsigned long tl_egl_swap_completed(void) { return atomic_load(&g_swap_completed); }
+unsigned long tl_egl_swap_skipped(void) { return atomic_load(&g_swap_skipped); }
+int tl_egl_present_failed(void) { return atomic_load(&g_present_failed); }
+unsigned long tl_egl_swap_inflight_ms(void)
+{
+    uint64_t start = atomic_load(&g_swap_start_ns);
+    return start ? (unsigned long)((swap_now_ns() - start) / 1000000ull) : 0;
+}
+
+static void *swap_watchdog(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("husk-swap-watchdog");
+    for (;;) {
+        struct timespec ts = { 0, 250000000 };
+        nanosleep(&ts, NULL);
+        uint64_t start = atomic_load(&g_swap_start_ns);
+        if (!start) continue;
+        double blocked = (double)(swap_now_ns() - start) / 1e9;
+        int step = atomic_load(&g_swap_step);
+        int want = blocked >= 8.0 ? 3 : blocked >= 4.0 ? 2 : blocked >= 2.0 ? 1 : 0;
+        if (!want || want <= step) continue;
+        atomic_store(&g_swap_step, want);
+        unsigned long no = atomic_load(&g_swap_no);
+        char who[32];
+        pthread_mutex_lock(&g_swap_thread_lock);
+        snprintf(who, sizeof(who), "%s", g_swap_thread);
+        pthread_mutex_unlock(&g_swap_thread_lock);
+        if (want == 1)
+            tl_log_line("egl: swap blocked #%lu for %.1fs (surface %p thread '%s' attempts=%lu completed=%lu skipped=%lu layer attached=%d visible=%d %dx%d) -- drawable pool starved: presented drawables are not being recycled",
+                        no, blocked, (void *)(uintptr_t)atomic_load(&g_swap_surface), who,
+                        atomic_load(&E.presented), atomic_load(&g_swap_completed), atomic_load(&g_swap_skipped),
+                        atomic_load(&g_layer_attached), atomic_load(&g_layer_visible), atomic_load(&g_layer_w), atomic_load(&g_layer_h));
+        else if (want == 2)
+            tl_log_line("egl: swap blocked #%lu for %.1fs; recovery step 1 did not free a drawable -- resetting the drawable pool", no, blocked);
+        else {
+            tl_log_line("egl: swap blocked #%lu for %.1fs; recovery exhausted -- declaring present failure (the host exits cleanly for a fresh core process; this is retryable, not an app crash)", no, blocked);
+            atomic_store(&g_present_failed, 1);
+        }
+        if (g_present_recovery) g_present_recovery(want, no, blocked);
+    }
+}
+
+static void swap_watchdog_start(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    /* a named function for pthread_once's void (*)(void) */
+    extern void swap_watchdog_spawn(void);
+    pthread_once(&once, swap_watchdog_spawn);
+}
+void swap_watchdog_spawn(void)
+{
+    pthread_t th;
+    if (pthread_create(&th, NULL, swap_watchdog, NULL) == 0) pthread_detach(th);
+}
+
 /* ------------------------------------------------------------ EGL wrappers */
 
 static EGLDisplay w_eglGetDisplay(void *native)
@@ -215,7 +311,15 @@ static EGLBoolean w_eglMakeCurrent(EGLDisplay d, EGLSurface dr, EGLSurface rd, E
     }
     return ok;
 }
-PASS_BOOL(eglSwapInterval, (EGLDisplay d, EGLint i), (d, i))
+/* Logged: with ANGLE over Metal an interval above 0 makes the present wait
+ * on display timing inside the swap, which is time a drawable spends out of
+ * the pool. Husk's own render loops pace themselves, so they ask for 0. */
+static EGLBoolean w_eglSwapInterval(EGLDisplay d, EGLint i)
+{
+    static atomic_int said;
+    if (atomic_fetch_add(&said, 1) < 4) tl_log_line("egl: swap interval %d", i);
+    return a_eglSwapInterval(d, i);
+}
 PASS_BOOL(eglBindAPI, (EGLenum api), (api))
 PASS_BOOL(eglWaitGL, (void), ())
 PASS_BOOL(eglWaitNative, (EGLint e), (e))
@@ -501,9 +605,25 @@ static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
         const uint8_t *px = read_back(d, s, &w, &h);
         if (px && tl_javaapp_app_pixels) tl_javaapp_app_pixels(px, w, h);
         if (n <= 3 || n % 600 == 0) tl_log_line("egl: swap #%lu (composited)", n);
+        atomic_fetch_add(&g_swap_completed, 1);
         return EGL_TRUE;
     }
-    if (n <= 3 || n % 600 == 0) {
+    /* The layer is not presentable (no window, app inactive, view hidden):
+     * entering ANGLE would present into a pool CoreAnimation is not draining
+     * and block once it starves. Skip the present instead -- the frame is
+     * dropped, the app keeps running, and swaps resume when the layer is
+     * presentable again. Off-screen test runs (frame_dir) always present. */
+    if (!E.frame_dir[0] && !atomic_load(&g_layer_visible)) {
+        unsigned long skipped = atomic_fetch_add(&g_swap_skipped, 1) + 1;
+        if (skipped == 1 || skipped % 600 == 0)
+            tl_log_line("egl: swap #%lu skipped (layer not presentable: attached=%d visible=%d; %lu skipped so far)", n,
+                        atomic_load(&g_layer_attached), atomic_load(&g_layer_visible), skipped);
+        return EGL_TRUE;
+    }
+    /* Entry and completion are both logged for the first swaps: a pool
+     * starvation shows as an entry with no completion (swap #4 in the
+     * 2026-12-20 logs was invisible because only entries up to #3 logged). */
+    if (n <= 8 || n % 600 == 0) {
         if (getenv("TL_GL_TRACE")) tl_log_line("egl: swap #%lu (%lu GL calls, %lu draws, %lu uploads so far)", n, (unsigned long)atomic_load(&g_glt_n), (unsigned long)atomic_load(&g_glt_draws), (unsigned long)atomic_load(&g_glt_uploads));
         else tl_log_line("egl: swap #%lu", n);
     }
@@ -517,7 +637,30 @@ static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
     }
     if (E.frame_dir[0] && (n % (unsigned long)E.frame_every == 0 || n <= 3)) save_frame(d, s, n);
     bar_sample_maybe(d, s);
-    return E.frame_dir[0] ? EGL_TRUE : a_eglSwapBuffers(d, s);
+    if (E.frame_dir[0]) { atomic_fetch_add(&g_swap_completed, 1); return EGL_TRUE; }
+    swap_watchdog_start();
+    pthread_mutex_lock(&g_swap_thread_lock);
+    pthread_getname_np(pthread_self(), g_swap_thread, sizeof(g_swap_thread));
+    pthread_mutex_unlock(&g_swap_thread_lock);
+    atomic_store(&g_swap_no, n);
+    atomic_store(&g_swap_surface, (uintptr_t)s);
+    atomic_store(&g_swap_step, 0);
+    uint64_t t0 = swap_now_ns();
+    atomic_store(&g_swap_start_ns, t0);
+    EGLBoolean ok = a_eglSwapBuffers(d, s);
+    atomic_store(&g_swap_start_ns, 0);
+    double took = (double)(swap_now_ns() - t0) / 1e9;
+    int step = atomic_exchange(&g_swap_step, 0);
+    atomic_fetch_add(&g_swap_completed, 1);
+    if (n <= 8 || n % 600 == 0) tl_log_line("egl: swap #%lu done (%.1fms)%s", n, took * 1000.0, ok ? "" : " FAILED");
+    if (step > 0) {
+        tl_log_line("egl: swap #%lu recovered after %.1fs blocked (recovery step %d freed a drawable)", n, took, step);
+        atomic_store(&g_present_failed, 0);
+        if (g_present_recovery) g_present_recovery(0, n, took);
+    } else if (took > 0.5) {
+        tl_log_line("egl: swap #%lu took %.1fs (slow present; drawable pool under pressure)", n, took);
+    }
+    return ok;
 }
 
 /* The damage-region swaps (Flutter's engine, HWUI): the same as a whole swap here -- through the wrapper, so a frame reaches the

@@ -150,16 +150,62 @@ static _Thread_local bool g_expecting_jit_trap;
 static struct sigaction g_prev_sigtrap;
 static struct sigaction g_prev_sigbus;
 
+/* Async-signal-safe one-liner to stderr (the app's native log): no stdio,
+ * no allocation -- a stack buffer and write(2) only. */
+static void husk_trap_log(const char *what, uint64_t pc, uint64_t lr)
+{
+    char buf[160];
+    size_t k = 0;
+    const char *p = "jit: ";
+    while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+    p = what;
+    while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+    p = " pc=0x";
+    while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+    for (int i = 60; i >= 0 && k < sizeof(buf) - 1; i -= 4) buf[k++] = "0123456789abcdef"[(pc >> i) & 0xf];
+    p = " lr=0x";
+    while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+    for (int i = 60; i >= 0 && k < sizeof(buf) - 1; i -= 4) buf[k++] = "0123456789abcdef"[(lr >> i) & 0xf];
+    if (k < sizeof(buf) - 1) buf[k++] = '\n';
+    (void)write(STDERR_FILENO, buf, k);
+}
+
+/* Same-PC trap spin guard: a serviced-but-looping trap (a debugger that
+ * resumes us at the same brk forever, or guest code spinning on a trap)
+ * must fail closed, not spin. Legitimate claim traffic is a handful of
+ * traps per attempt and a few hundred across a whole 40 s wait, so 5000
+ * consecutive traps at one PC is unreachable in healthy operation. */
+static _Thread_local uint64_t g_trap_last_pc;
+static _Thread_local unsigned g_trap_same_pc;
+
 static void husk_trap_handler(int sig, siginfo_t *info, void *ctx)
 {
     (void)info;
     if (g_expecting_jit_trap && ctx != NULL) {
         ucontext_t *uc = (ucontext_t *)ctx;
+        uint64_t pc = uc->uc_mcontext->__ss.__pc;
+        if (pc == g_trap_last_pc) {
+            if (++g_trap_same_pc > 5000) {
+                husk_trap_log("trap loop (5000 unserviced traps at one PC); failing closed", pc, uc->uc_mcontext->__ss.__lr);
+                _exit(70);
+            }
+        } else {
+            g_trap_last_pc = pc;
+            g_trap_same_pc = 1;
+        }
         /* Step over the brk and report failure in x0, exactly as the
          * StikDebug-serviced path would have written a result there. */
         uc->uc_mcontext->__ss.__pc += 4;
         uc->uc_mcontext->__ss.__x[0] = 0;
         return;
+    }
+
+    /* Not a JIT request: say so before dying, so the log distinguishes a
+     * guest brk (assertion, __builtin_trap) from a silent SIGKILL. The
+     * re-raise below keeps the death explicit -- never stepped over. */
+    if (sig == SIGTRAP && ctx != NULL) {
+        ucontext_t *uc = (ucontext_t *)ctx;
+        husk_trap_log("unserviced brk (not a JIT request); failing closed", uc->uc_mcontext->__ss.__pc, uc->uc_mcontext->__ss.__lr);
     }
 
     /* Not ours: restore and re-raise so a genuine breakpoint or bus error is

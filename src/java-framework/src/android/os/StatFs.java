@@ -4,7 +4,14 @@ package android.os;
 public class StatFs {
     private java.io.File mFile;
     public StatFs(String path) { restat(path); }
-    public void restat(String path) { mFile = new java.io.File(path); }
+    public void restat(String path) {
+        /* as the platform: a path that does not exist is an error, not a filesystem of size zero (a caller reading
+           zeros concludes the storage is full or gone) */
+        if (path == null) throw new IllegalArgumentException("Invalid path: null");
+        java.io.File f = new java.io.File(path);
+        if (!f.exists()) throw new IllegalArgumentException("Invalid path: " + path);
+        mFile = f;
+    }
     @Deprecated public int getBlockSize() { return 4096; }
     public long getBlockSizeLong() { return 4096; }
     @Deprecated public int getBlockCount() { return (int) Math.min(Integer.MAX_VALUE, getBlockCountLong()); }

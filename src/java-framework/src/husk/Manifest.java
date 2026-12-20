@@ -18,6 +18,24 @@ public final class Manifest {
     public static final class Filter {
         public final ArrayList<String> actions = new ArrayList<>(), categories = new ArrayList<>(), schemes = new ArrayList<>(), mimeTypes = new ArrayList<>(), hosts = new ArrayList<>();
     }
+    /** A <permission> the manifest declares: its name and protection level, as PackageManager.getPermissionInfo reports them. */
+    public static final class DeclaredPermission {
+        public String name, label;
+        public int protectionLevel, labelRes;
+    }
+    /** Another APK's manifest, read from its file: what getPackageArchiveInfo and a foreign package's PackageInfo are built from. */
+    public static final class Archive {
+        public String packageName, versionName, applicationClass, appLabelText;
+        public int versionCode, minSdk = 21, targetSdk = 34, appLabelRes, appIconRes, appTheme;
+        public final ArrayList<Component> activities = new ArrayList<>(), services = new ArrayList<>(), receivers = new ArrayList<>(), providers = new ArrayList<>();
+        public final ArrayList<String> permissions = new ArrayList<>();
+        public final ArrayList<DeclaredPermission> declaredPermissions = new ArrayList<>();
+        public Component launcher() {
+            for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LAUNCHER") && f.actions.contains("android.intent.action.MAIN")) return c;
+            for (Component c : activities) for (Filter f : c.filters) if (f.categories.contains("android.intent.category.LAUNCHER")) return c;
+            return activities.isEmpty() ? null : activities.get(0);
+        }
+    }
     public static String packageName, applicationClass, versionName, appComponentFactory;
     /** android:installLocation (-1 when the manifest does not say; some apps check theirs, #167). */
     public static int installLocation = -1;
@@ -26,6 +44,7 @@ public final class Manifest {
     public static Bundle appMetaData = new Bundle();
     public static final ArrayList<Component> activities = new ArrayList<>(), services = new ArrayList<>(), receivers = new ArrayList<>(), providers = new ArrayList<>();
     public static final ArrayList<String> permissions = new ArrayList<>(), libraries = new ArrayList<>();
+    public static final ArrayList<DeclaredPermission> declaredPermissions = new ArrayList<>();
     private static boolean sRead;
 
     private static final String NS = "http://schemas.android.com/apk/res/android";
@@ -43,7 +62,7 @@ public final class Manifest {
         debuggable = largeHeap = false; hardwareAccelerated = extractNativeLibs = true;
         appMetaData = new Bundle();
         activities.clear(); services.clear(); receivers.clear(); providers.clear();
-        permissions.clear(); libraries.clear();
+        permissions.clear(); libraries.clear(); declaredPermissions.clear();
     }
     public static synchronized void read() {
         if (sRead) return;
@@ -78,6 +97,15 @@ public final class Manifest {
                     targetSdk = p.getAttributeIntValue(NS, "targetSdkVersion", minSdk);
                     break;
                 case "uses-permission": permissions.add(p.getAttributeValue(NS, "name")); break;
+                case "permission": {
+                    DeclaredPermission dp = new DeclaredPermission();
+                    dp.name = p.getAttributeValue(NS, "name");
+                    dp.protectionLevel = p.getAttributeIntValue(NS, "protectionLevel", 0);
+                    dp.labelRes = p.getAttributeResourceValue(NS, "label", 0);
+                    dp.label = dp.labelRes == 0 ? p.getAttributeValue(NS, "label") : null;
+                    if (dp.name != null) declaredPermissions.add(dp);
+                    break;
+                }
                 case "uses-library": libraries.add(p.getAttributeValue(NS, "name")); break;
                 case "application":
                     inApp = true;
@@ -207,6 +235,114 @@ public final class Manifest {
         }
         return true;
     }
+    /** Another APK's manifest, from its file: null when the file is not a readable APK. Component names are made
+        fully qualified against that APK's own package. */
+    public static Archive parseArchive(String apkPath) {
+        try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(apkPath)) {
+            java.util.zip.ZipEntry e = z.getEntry("AndroidManifest.xml");
+            if (e == null) return null;
+            byte[] d;
+            try (java.io.InputStream in = z.getInputStream(e)) { d = in.readAllBytes(); }
+            Archive a = new Archive();
+            XmlBlock.Parser p = new XmlBlock(d, "AndroidManifest.xml").newParser();
+            Component cur = null; Filter filter = null;
+            boolean inApp = false;
+            int t;
+            while ((t = p.next()) != XmlPullParser.END_DOCUMENT) {
+                if (t == XmlPullParser.END_TAG) {
+                    String n = p.getName();
+                    if ("intent-filter".equals(n)) filter = null;
+                    else if ("application".equals(n)) inApp = false;
+                    else if ("activity".equals(n) || "activity-alias".equals(n) || "service".equals(n) || "receiver".equals(n) || "provider".equals(n)) cur = null;
+                    continue;
+                }
+                if (t != XmlPullParser.START_TAG) continue;
+                String tag = p.getName();
+                switch (tag) {
+                case "manifest":
+                    a.packageName = p.getAttributeValue(null, "package");
+                    a.versionCode = p.getAttributeIntValue(NS, "versionCode", 1);
+                    a.versionName = p.getAttributeValue(NS, "versionName");
+                    break;
+                case "uses-sdk":
+                    a.minSdk = p.getAttributeIntValue(NS, "minSdkVersion", 21);
+                    a.targetSdk = p.getAttributeIntValue(NS, "targetSdkVersion", a.minSdk);
+                    break;
+                case "uses-permission": { String n = p.getAttributeValue(NS, "name"); if (n != null) a.permissions.add(n); break; }
+                case "permission": {
+                    DeclaredPermission dp = new DeclaredPermission();
+                    dp.name = p.getAttributeValue(NS, "name");
+                    dp.protectionLevel = p.getAttributeIntValue(NS, "protectionLevel", 0);
+                    dp.labelRes = p.getAttributeResourceValue(NS, "label", 0);
+                    dp.label = dp.labelRes == 0 ? p.getAttributeValue(NS, "label") : null;
+                    if (dp.name != null) a.declaredPermissions.add(dp);
+                    break;
+                }
+                case "application":
+                    inApp = true;
+                    a.applicationClass = fullFor(a.packageName, p.getAttributeValue(NS, "name"));
+                    a.appTheme = p.getAttributeResourceValue(NS, "theme", 0);
+                    a.appLabelRes = p.getAttributeResourceValue(NS, "label", 0);
+                    a.appLabelText = a.appLabelRes == 0 ? p.getAttributeValue(NS, "label") : null;
+                    a.appIconRes = p.getAttributeResourceValue(NS, "icon", 0);
+                    if (a.appIconRes == 0) a.appIconRes = p.getAttributeResourceValue(NS, "roundIcon", 0);
+                    break;
+                case "activity": case "activity-alias": case "service": case "receiver": case "provider": {
+                    if (!inApp) break;
+                    cur = new Component();
+                    cur.kind = tag;
+                    cur.name = fullFor(a.packageName, p.getAttributeValue(NS, "name"));
+                    if ("activity-alias".equals(tag)) {
+                        String target = fullFor(a.packageName, p.getAttributeValue(NS, "targetActivity"));
+                        for (Component ac : a.activities) if (ac.name.equals(target)) { cur.theme = ac.theme; cur.screenOrientation = ac.screenOrientation; cur.configChanges = ac.configChanges; }
+                        cur.parentActivity = target;
+                    }
+                    cur.theme = p.getAttributeResourceValue(NS, "theme", cur.theme);
+                    cur.label = p.getAttributeResourceValue(NS, "label", 0);
+                    cur.icon = p.getAttributeResourceValue(NS, "icon", 0);
+                    cur.screenOrientation = p.getAttributeIntValue(NS, "screenOrientation", cur.screenOrientation);
+                    cur.configChanges = p.getAttributeIntValue(NS, "configChanges", cur.configChanges);
+                    cur.launchMode = p.getAttributeIntValue(NS, "launchMode", 0);
+                    cur.initOrder = p.getAttributeIntValue(NS, "initOrder", 0);
+                    cur.windowSoftInputMode = p.getAttributeIntValue(NS, "windowSoftInputMode", 0);
+                    cur.exported = p.getAttributeBooleanValue(NS, "exported", false);
+                    cur.enabled = p.getAttributeBooleanValue(NS, "enabled", true);
+                    cur.authorities = p.getAttributeValue(NS, "authorities");
+                    cur.grantUriPermissions = p.getAttributeBooleanValue(NS, "grantUriPermissions", false);
+                    cur.process = p.getAttributeValue(NS, "process");
+                    cur.permission = p.getAttributeValue(NS, "permission");
+                    if (cur.parentActivity == null) cur.parentActivity = fullFor(a.packageName, p.getAttributeValue(NS, "parentActivityName"));
+                    if ("service".equals(tag)) a.services.add(cur);
+                    else if ("receiver".equals(tag)) a.receivers.add(cur);
+                    else if ("provider".equals(tag)) a.providers.add(cur);
+                    else a.activities.add(cur);
+                    break;
+                }
+                case "intent-filter": if (cur != null) { filter = new Filter(); cur.filters.add(filter); } break;
+                case "action": if (filter != null) filter.actions.add(p.getAttributeValue(NS, "name")); break;
+                case "category": if (filter != null) filter.categories.add(p.getAttributeValue(NS, "name")); break;
+                case "data":
+                    if (filter != null) {
+                        String s = attrOrRef(p, "scheme"), h = attrOrRef(p, "host"), m = attrOrRef(p, "mimeType");
+                        if (s != null) filter.schemes.add(s); if (h != null) filter.hosts.add(h); if (m != null) filter.mimeTypes.add(m);
+                    }
+                    break;
+                }
+            }
+            return a.packageName != null ? a : null;
+        } catch (Exception e) {
+            android.util.Log.w("Husk", "archive manifest unreadable: " + apkPath + ": " + e);
+            return null;
+        }
+    }
+
+    private static String fullFor(String pkg, String n) {
+        if (n == null || pkg == null) return n;
+        if (n.startsWith(".")) return pkg + n;
+        if (n.indexOf('.') < 0) return pkg + "." + n;
+        return n;
+    }
+
     /** The activity an explicit or implicit intent would open in this app, or null. */
     public static Component resolve(android.content.Intent i) {
         read();

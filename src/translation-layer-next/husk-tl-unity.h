@@ -69,7 +69,7 @@ void tl_unity_finish_text(bool done);
 void tl_unity_text_copy(char *out, unsigned long cap);
 
 /* Ask the engine to stop and wait for UnityMain to finish. */
-void tl_unity_stop(void);
+bool tl_unity_stop(void);   /* bounded: false = thread stuck, session unusable */
 
 #ifdef __cplusplus
 }

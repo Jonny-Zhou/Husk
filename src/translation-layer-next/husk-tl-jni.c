@@ -1116,9 +1116,11 @@ static void jni_ReleaseStringCritical(void *env, jo s, const uint16_t *c) { jni_
 typedef struct { const char *name, *sig; void *fn; } native_method;
 static unsigned g_natives_generation;
 
+static void jni_note_regnatives_hook(void);
 static int32_t jni_RegisterNatives(void *env, jo cls, const native_method *m, int32_t n)
 {
     (void)env;
+    jni_note_regnatives_hook();
     if (!cls || cls->kind != TL_K_CLASS) {
         tl_log_line("jni: RegisterNatives failed: %s (%d methods)", cls ? "not a class object" : "null class", (int)n);
         return -1;
@@ -1254,15 +1256,46 @@ typedef struct { const void *functions; void *self; void *locals; char reserved[
 static env_t g_env, g_vm;
 static const void *g_env_fns[233];
 
+typedef struct tl_lib tl_lib;
+tl_lib *tl_ld_lib_of(const void *addr);
+const char *tl_ld_lib_name(const tl_lib *lib);
+static const char *jni_lib_of(const void *p)
+{
+    tl_lib *l = p ? tl_ld_lib_of(p) : NULL;
+    return l ? tl_ld_lib_name(l) : "host";
+}
+/* A hook framework (Matrix JniHook) replaces RegisterNatives in the shared
+   table so it can re-apply its hooks to later registrations: say so once,
+   with the library that owns the replacement, so a startup stall after a
+   hook library loads is attributable from the log. */
+static void jni_note_regnatives_hook(void)
+{
+    static _Atomic int seen;
+    if (atomic_load(&seen)) return;
+    if (!g_env_fns[215] || g_env_fns[215] == (const void *)jni_RegisterNatives) return;   /* table not built yet, or unhooked */
+    if (atomic_exchange(&seen, 1)) return;
+    tl_log_line("jni: RegisterNatives table slot replaced by guest hook %p (lib %s); registrations arrive through it",
+                g_env_fns[215], jni_lib_of(g_env_fns[215]));
+}
+
 static env_t *thread_env(void)
 {
     static _Thread_local env_t t_env;
+    static _Thread_local int t_table_noted;
     tl_jni_init();
     if (!t_env.functions) {
         t_env.functions = g_env_fns;
         t_env.self = tl_art_thread();
         t_env.locals = calloc(1, 256);
         tl_art_thread_set_env(&t_env);
+    } else if (t_env.functions != (const void *)g_env_fns && !t_table_noted) {
+        /* the guest swapped this thread's whole functions table (the copy
+           style of JNI hooking): other threads still see the shared table */
+        t_table_noted = 1;
+        char tn[32] = "?";
+        pthread_getname_np(pthread_self(), tn, sizeof(tn));
+        tl_log_line("jni: guest replaced the JNIEnv functions table on thread %s: %p (lib %s)", tn,
+                    t_env.functions, jni_lib_of(t_env.functions));
     }
     return &t_env;
 }

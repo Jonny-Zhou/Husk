@@ -354,8 +354,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public void recomputeViewAttributes(View child) {}
     public boolean getChildVisibleRect(View child, Rect r, Point offset) { return true; }
     public void focusableViewAvailable(View v) {}
-    public boolean showContextMenuForChild(View original) { return false; }
-    public boolean showContextMenuForChild(View original, float x, float y) { return false; }
+    public boolean showContextMenuForChild(View original) { return mParent != null && mParent.showContextMenuForChild(original); }
+    public boolean showContextMenuForChild(View original, float x, float y) { return mParent != null && mParent.showContextMenuForChild(original, x, y); }
     public ActionMode startActionModeForChild(View original, ActionMode.Callback cb) { return null; }
     public void requestDisallowInterceptTouchEvent(boolean d) { mDisallowIntercept = d; if (mParent != null) mParent.requestDisallowInterceptTouchEvent(d); }
     public boolean requestChildRectangleOnScreen(View child, Rect r, boolean immediate) { return false; }
@@ -375,7 +375,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public boolean onNestedPrePerformAccessibilityAction(View target, int action, Bundle args) { return false; }
     public int getNestedScrollAxes() { return 0; }
     public void requestFitSystemWindows() {}
-    public void createContextMenu(ContextMenu m) {}
+    public void createContextMenu(ContextMenu m) { super.createContextMenu(m); }
     public boolean onRequestSendAccessibilityEvent(View child, android.view.accessibility.AccessibilityEvent e) { return true; }
     public CharSequence getAccessibilityClassName() { return ViewGroup.class.getName(); }
     public void setClipChildren(boolean c) { mClipChildren = c; invalidate(); }

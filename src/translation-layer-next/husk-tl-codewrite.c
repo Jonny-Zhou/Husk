@@ -224,4 +224,6 @@ void tl_codewrite_enable(void)
     sigaction(SIGSEGV, &sa, &g_prev_segv);
     g_on = true;
     tl_log_line("codewrite: stores into code go through the writable view from now on");
+    if (!tl_xmem_is_open())
+        tl_log_line("codewrite: enabled without a JIT mapping (jit: FAILED class); stores into code will fail closed, not spin");
 }

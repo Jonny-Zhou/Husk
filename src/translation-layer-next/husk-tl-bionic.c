@@ -43,7 +43,7 @@ static const struct { int darwin, guest; } k_errno[] = {
     { ECONNRESET, 104 }, { ENOBUFS, 105 }, { EISCONN, 106 }, { ENOTCONN, 107 }, { ESHUTDOWN, 108 },
     { ETOOMANYREFS, 109 }, { ETIMEDOUT, 110 }, { ECONNREFUSED, 111 }, { EHOSTDOWN, 112 },
     { EHOSTUNREACH, 113 }, { EALREADY, 114 }, { EINPROGRESS, 115 }, { ESTALE, 116 }, { EDQUOT, 122 },
-    { ECANCELED, 125 }, { EOPNOTSUPP, 95 },
+    { ECANCELED, 125 }, { EOPNOTSUPP, 95 }, { ENOATTR, 61 },   /* the host's "no such attribute" is Linux's ENODATA */
 };
 
 int tl_errno_to_guest(int e)

@@ -34,7 +34,7 @@ bool tl_godot_start(const tl_godot_config *cfg);
 bool tl_godot_run(void);
 unsigned long tl_godot_frames(void);
 bool tl_godot_ended(void);
-void tl_godot_stop(void);
+bool tl_godot_stop(void);   /* bounded: false = thread stuck, session unusable */
 void tl_godot_set_paused(bool paused);
 void tl_godot_quit(void);
 

@@ -807,6 +807,9 @@ const char *tl_dvm_describe_pending(char *buf, size_t n)
 
 /* ================================================================== monitors */
 
+void tl_stall_wait_begin(const char *label);
+void tl_stall_wait_end(void);
+
 /* A Java monitor: a plain mutex with its owner and how many times the owner holds it. wait() lets go of every level (as Java's
  * does: a thread that waits inside two synchronized blocks on the same object must not keep it locked) and takes them back. */
 typedef struct mon { pthread_mutex_t mu; pthread_cond_t cv; _Atomic(pthread_t) owner; int count; } mon;
@@ -826,11 +829,23 @@ static mon *monitor_of(jobj *o)
 static bool mon_mine(mon *m) { pthread_t w = atomic_load(&m->owner); return w && pthread_equal(w, pthread_self()); }
 /* Thread.holdsLock: whether this thread is inside a synchronized block on o (Facebook's loader asserts it is not before taking a file lock) */
 bool dvm_holds_lock(jobj *o) { mon *m = o ? o->monitor : NULL; return m && mon_mine(m); }
+static const char *monitor_class_name(jobj *o)
+{
+    tl_jclass *c = o ? dvm_object_class(o) : NULL;
+    return c && c->name ? c->name : "?";
+}
 void dvm_monitor_enter(jobj *o)
 {
     mon *m = monitor_of(o);
     if (mon_mine(m)) { m->count++; return; }
-    pthread_mutex_lock(&m->mu);
+    if (pthread_mutex_trylock(&m->mu) != 0) {
+        /* contended: name the wait for the stall watchdog, then block */
+        char label[256];
+        snprintf(label, sizeof(label), "monitor enter %s", monitor_class_name(o));
+        tl_stall_wait_begin(label);
+        pthread_mutex_lock(&m->mu);
+        tl_stall_wait_end();
+    }
     atomic_store(&m->owner, pthread_self());
     m->count = 1;
 }
@@ -849,6 +864,9 @@ void dvm_monitor_wait(jobj *o, int64_t ms, int32_t ns)
     int held = m->count;
     m->count = 0;
     atomic_store(&m->owner, (pthread_t)0);
+    char label[256];
+    snprintf(label, sizeof(label), "Object.wait %s", monitor_class_name(o));
+    tl_stall_wait_begin(label);
     if (ms <= 0 && ns <= 0) pthread_cond_wait(&m->cv, &m->mu);
     else {
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -856,6 +874,7 @@ void dvm_monitor_wait(jobj *o, int64_t ms, int32_t ns)
         if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
         pthread_cond_timedwait(&m->cv, &m->mu, &ts);
     }
+    tl_stall_wait_end();
     atomic_store(&m->owner, pthread_self());
     m->count = held;
 }
@@ -875,7 +894,14 @@ bool dvm_ensure_init(dvm_class *c)
         bool mine = pthread_equal(c->init_thread, pthread_self());
         pthread_mutex_unlock(&c->init_lock);
         if (mine) return true;
+        /* another thread holds the initialisation: name the wait (a circular
+           pair of these is a permanent stall, and the watchdog dump shows
+           both sides) */
+        char label[256];
+        snprintf(label, sizeof(label), "class-init wait %s", c->name);
+        tl_stall_wait_begin(label);
         while (c->state == CS_INITIALIZING) usleep(200);
+        tl_stall_wait_end();
         return c->state == CS_INITIALIZED;
     }
     c->state = CS_INITIALIZING;
@@ -952,9 +978,13 @@ _Thread_local int t_depth;
 typedef struct {
     _Atomic uint64_t start_ns;                  /* 0 = idle */
     _Atomic uint64_t last_report_ns;
+    _Atomic uint64_t fn_addr;                   /* the native/trampoline address running, for library naming */
+    _Atomic uint64_t wait_start_ns;             /* 0 = not waiting */
+    _Atomic uint64_t wait_report_ns;
     char thread[32];
     char label[512];
     char frames[1024];
+    char wait[256];                             /* what the thread is blocked on (monitor, class init) */
 } stall_slot;
 static stall_slot g_stall[STALL_SLOTS];
 static _Atomic int g_stall_next;
@@ -971,7 +1001,7 @@ static void stall_publish(void)
 {
     if (t_stall_slot < 0) t_stall_slot = atomic_fetch_add(&g_stall_next, 1) % STALL_SLOTS;
     stall_slot *sl = &g_stall[t_stall_slot];
-    if (t_stall_depth <= 0) { atomic_store(&sl->start_ns, 0); return; }
+    if (t_stall_depth <= 0) { atomic_store(&sl->start_ns, 0); atomic_store(&sl->fn_addr, 0); return; }
     pthread_getname_np(pthread_self(), sl->thread, sizeof(sl->thread));
     snprintf(sl->label, sizeof(sl->label), "%s", t_stall[t_stall_depth - 1].label);
     size_t k = 0; sl->frames[0] = 0;
@@ -986,6 +1016,31 @@ static void stall_publish(void)
     atomic_store(&sl->last_report_ns, 0);
     atomic_store(&sl->start_ns, t_stall[t_stall_depth - 1].start);
 }
+/* Every thread's state at a stall: who runs what, in which library, and who
+   waits on what -- one dump answers "main thread stuck" with the full
+   picture (a main thread waiting on a latch whose owner is itself stuck in
+   a native reads directly off these lines). */
+static void stall_dump_all(uint64_t now)
+{
+    int idle = 0;
+    for (int i = 0; i < STALL_SLOTS; i++) {
+        uint64_t st = atomic_load(&g_stall[i].start_ns);
+        uint64_t ws = atomic_load(&g_stall[i].wait_start_ns);
+        if (!st && !ws) { idle++; continue; }
+        uint64_t fn = atomic_load(&g_stall[i].fn_addr);
+        const char *lib = "-";
+        if (fn) { tl_lib *l = tl_ld_lib_of((void *)(uintptr_t)fn); lib = l ? tl_ld_lib_name(l) : "host"; }
+        tl_log_line("stall-dump: thread %s %s (%.1fs) lib=%s fn=%p wait=%s (%.1fs) java: %s",
+                    g_stall[i].thread[0] ? g_stall[i].thread : "?",
+                    st ? g_stall[i].label : "(not in a marked call)",
+                    st ? (double)(now - st) / 1e9 : 0.0,
+                    lib, (void *)(uintptr_t)fn,
+                    ws ? g_stall[i].wait : "-",
+                    ws ? (double)(now - ws) / 1e9 : 0.0,
+                    g_stall[i].frames);
+    }
+    tl_log_line("stall-dump: %d idle slots", idle);
+}
 static void *stall_watchdog(void *arg)
 {
     (void)arg;
@@ -993,6 +1048,17 @@ static void *stall_watchdog(void *arg)
         struct timespec ts = { 1, 0 }; nanosleep(&ts, NULL);
         uint64_t now = stall_mono_ns();
         for (int i = 0; i < STALL_SLOTS; i++) {
+            uint64_t ws = atomic_load(&g_stall[i].wait_start_ns);
+            if (ws && now - ws >= 2000000000ull) {
+                uint64_t wr = atomic_load(&g_stall[i].wait_report_ns);
+                if (!wr || now - wr >= 5000000000ull) {
+                    atomic_store(&g_stall[i].wait_report_ns, now);
+                    tl_log_line("stall: thread %s waiting %s for %.1fs; java: %s",
+                                g_stall[i].thread[0] ? g_stall[i].thread : "?",
+                                g_stall[i].wait, (double)(now - ws) / 1e9, g_stall[i].frames);
+                    stall_dump_all(now);
+                }
+            }
             uint64_t st = atomic_load(&g_stall[i].start_ns);
             if (!st || now - st < 2000000000ull) continue;
             uint64_t lr = atomic_load(&g_stall[i].last_report_ns);
@@ -1005,6 +1071,7 @@ static void *stall_watchdog(void *arg)
                         g_stall[i].thread[0] ? g_stall[i].thread : "?",
                         java ? "last seen in" : "in", g_stall[i].label,
                         (double)(now - st) / 1e9, g_stall[i].frames);
+            stall_dump_all(now);
             /* the first stall of a run is when the gap list matters most */
             static _Atomic int gap_dumped;
             if (!atomic_exchange(&gap_dumped, 1)) tl_gap_dump("stall");
@@ -1038,6 +1105,41 @@ void tl_stall_pop(void)
     if (dur > 200000000ull)
         tl_log_line("slow: %s took %.0fms", t_stall[t_stall_depth].label, (double)dur / 1e6);
     stall_publish();
+}
+/* The address actually running inside the marked call (a guest native or a
+   hook trampoline): the watchdog names its library in the dump. */
+void tl_stall_set_fn(void *fn)
+{
+    if (t_stall_slot < 0) return;
+    atomic_store(&g_stall[t_stall_slot].fn_addr, (uint64_t)(uintptr_t)fn);
+}
+/* Blocked outside a marked call (a contended monitor, Object.wait, another
+   thread's class initialisation): name the wait so the watchdog can report
+   who waits on what instead of a stale "last seen in" frame. Unlike a
+   marked call this logs nothing on completion -- waits are legitimate. */
+void tl_stall_wait_begin(const char *label)
+{
+    stall_watchdog_start();
+    if (t_stall_slot < 0) t_stall_slot = atomic_fetch_add(&g_stall_next, 1) % STALL_SLOTS;
+    stall_slot *sl = &g_stall[t_stall_slot];
+    pthread_getname_np(pthread_self(), sl->thread, sizeof(sl->thread));
+    snprintf(sl->wait, sizeof(sl->wait), "%s", label);
+    size_t k = 0; sl->frames[0] = 0;
+    int d = t_depth < 8192 ? t_depth : 8192;
+    for (int i = d - 1, n = 0; i >= 0 && n < 6; i--, n++) {
+        dvm_method *fm = t_frames[i];
+        if (!fm) continue;
+        int w = snprintf(sl->frames + k, sizeof(sl->frames) - k, "%s%s.%s", n ? " <- " : "", fm->cls->name, fm->name);
+        if (w < 0 || (size_t)w >= sizeof(sl->frames) - k) break;
+        k += (size_t)w;
+    }
+    atomic_store(&sl->wait_report_ns, 0);
+    atomic_store(&sl->wait_start_ns, stall_mono_ns());
+}
+void tl_stall_wait_end(void)
+{
+    if (t_stall_slot < 0) return;
+    atomic_store(&g_stall[t_stall_slot].wait_start_ns, 0);
 }
 /* The interpreter republishes its position every million instructions: a thread that stops republishing is
  * blocked outside the interpreter (a monitor, a wait, an unmarked native), and the watchdog names where it
@@ -1473,6 +1575,7 @@ static bool call_native_fn(dvm_method *m, void *fn, jobj *self, const jvalue *pa
     char stall_label[512];
     snprintf(stall_label, sizeof(stall_label), "native %s.%s%s", m->cls->name, m->name, m->sig);
     tl_stall_push(stall_label);
+    tl_stall_set_fn(fn);
     if (tl_a32_is_fn(fn)) { bool ok = tl_a32_jni_native(fn, m, self, params, ret); tl_stall_pop(); return ok; }
     int64_t gp[8]; double fp[8]; int64_t stk[256];
     int ng = 0, nf = 0, ns = 0;
@@ -2477,6 +2580,12 @@ bool tl_dvm_start(const char *const *boot, int nboot)
     dvm_natives_init();
     tl_dvm = &k_hooks;
     g_running = true;
+    /* The JIT mapping state at engine start, in one line: guest native code
+     * (libart stubs, app libraries, codewrite) all execute from the dual
+     * mapping, so a start without it must be visible here, not inferred
+     * from later load failures. The Swift gate refuses to start the engine
+     * without a held mapping; this line is the native side's witness. */
+    { bool tl_xmem_is_open(void); tl_log_line("dvm: start (jit xmem open=%d)", tl_xmem_is_open() ? 1 : 0); }
     /* libart.so and the headers it serves, before any app library can ask */
     tl_art_init();
     atexit(tl_gap_dump_at_exit);

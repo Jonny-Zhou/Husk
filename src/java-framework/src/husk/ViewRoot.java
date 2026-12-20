@@ -482,8 +482,89 @@ public final class ViewRoot implements ViewParent {
     }
     public void bringChildToFront(View child) {}
     public void focusableViewAvailable(View v) {}
-    public boolean showContextMenuForChild(View original) { return false; }
+    public boolean showContextMenuForChild(View original) { return showContextMenuForChild(original, 0, 0); }
+    public boolean showContextMenuForChild(View original, float x, float y) {
+        android.content.Context ctx = original.getContext();
+        MenuImpl menu = new MenuImpl(ctx);
+        original.createContextMenu(menu);
+        if (menu.size() == 0) return false;
+        showContextMenuPopup(ctx, original, menu);
+        return true;
+    }
     public void createContextMenu(ContextMenu menu) {}
+
+    /**
+     * The context menu itself: a popup list of the menu's visible items under its header, as the platform shows it.
+     * Choosing an item runs it through the menu (checkable state first), then the activity's onContextItemSelected
+     * when the item did not handle itself; a submenu replaces the list with its own items.
+     */
+    private void showContextMenuPopup(android.content.Context ctx, View original, MenuImpl root) {
+        float density = ctx.getResources().getDisplayMetrics().density;
+        int pad = (int) (16 * density), itemPad = (int) (12 * density);
+        android.widget.LinearLayout box = new android.widget.LinearLayout(ctx);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setBackgroundColor(0xFFFFFFFF);
+        android.widget.TextView header = new android.widget.TextView(ctx);
+        header.setPadding(pad, itemPad, pad, itemPad);
+        header.setTextSize(16);
+        android.widget.ListView list = new android.widget.ListView(ctx);
+        box.addView(header);
+        box.addView(list, new android.widget.LinearLayout.LayoutParams(-1, 0, 1f));
+        final PopupWindow popup = new PopupWindow(box, (int) (280 * density), (int) (mH * 0.6f), true);
+        popup.setOutsideTouchable(true);
+        final java.util.ArrayList<MenuImpl.Item> shown = new java.util.ArrayList<>();
+        final MenuImpl[] current = { root };
+        android.widget.BaseAdapter adapter = new android.widget.BaseAdapter() {
+            public int getCount() { return shown.size(); }
+            public Object getItem(int i) { return shown.get(i); }
+            public long getItemId(int i) { return i; }
+            public boolean isEnabled(int i) { return shown.get(i).isEnabled(); }
+            public View getView(int i, View convert, ViewGroup parent) {
+                android.widget.TextView tv = convert instanceof android.widget.TextView ? (android.widget.TextView) convert : new android.widget.TextView(ctx);
+                MenuImpl.Item item = shown.get(i);
+                CharSequence title = item.getTitle();
+                tv.setText((item.isCheckable() && item.isChecked() ? "✓ " : "") + (title == null ? "" : title));
+                tv.setPadding(pad, itemPad, pad, itemPad);
+                tv.setTextSize(15);
+                tv.setEnabled(item.isEnabled());
+                android.graphics.drawable.Drawable icon = item.getIcon();
+                if (icon != null) {
+                    int s = (int) (24 * density);
+                    icon.setBounds(0, 0, s, s);
+                    tv.setCompoundDrawables(icon, null, null, null);
+                    tv.setCompoundDrawablePadding(itemPad);
+                } else tv.setCompoundDrawables(null, null, null, null);
+                return tv;
+            }
+        };
+        Runnable refresh = () -> {
+            shown.clear();
+            for (int i = 0; i < current[0].size(); i++) {
+                MenuItem mi = current[0].getItem(i);
+                if (mi.isVisible()) shown.add((MenuImpl.Item) mi);
+            }
+            CharSequence h = current[0].huskHeaderTitle();
+            header.setText(h);
+            header.setVisibility(h != null || current[0].huskHeaderView() != null ? View.VISIBLE : View.GONE);
+            android.graphics.drawable.Drawable hi = current[0].huskHeaderIcon();
+            if (hi != null) { int s = (int) (24 * density); hi.setBounds(0, 0, s, s); header.setCompoundDrawables(hi, null, null, null); header.setCompoundDrawablePadding(itemPad); }
+            else header.setCompoundDrawables(null, null, null, null);
+            adapter.notifyDataSetChanged();
+        };
+        list.setAdapter(adapter);
+        list.setOnItemClickListener((parent, view, position, id) -> {
+            MenuImpl.Item item = shown.get(position);
+            if (item.hasSubMenu()) { current[0] = (MenuImpl) item.getSubMenu(); refresh.run(); return; }
+            boolean handled = current[0].performItemAction(item);
+            if (!handled) {
+                android.app.Activity act = activityOf(original.getContext());
+                if (act != null) act.onMenuItemSelected(Window.FEATURE_CONTEXT_MENU, item);
+            }
+            popup.dismiss();
+        });
+        refresh.run();
+        popup.showAtLocation(mView, Gravity.CENTER, 0, 0);
+    }
     public ActionMode startActionModeForChild(View original, ActionMode.Callback cb) { return null; }
     public void childDrawableStateChanged(View child) {}
     public void requestDisallowInterceptTouchEvent(boolean d) {}

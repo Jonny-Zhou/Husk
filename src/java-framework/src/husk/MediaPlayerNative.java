@@ -17,6 +17,12 @@ public class MediaPlayerNative {
     public static native int positionMs(long h);
     public static native int bufferedMs(long h);
     public static native void setVolume(long h, float v);
+    public static native void setRate(long h, float rate);
+    /** The video track's rotation in degrees (0/90/180/270); frames come out unrotated. */
+    public static native int rotation(long h);
+    /** A frame's natural (unrotated) pixel size. */
+    public static native int frameWidth(long frame);
+    public static native int frameHeight(long frame);
     /** 0 none, 1 ended, 2 error, 3 seek done, 4 buffering start, 5 buffering end, 6 size changed, 7 first frame */
     public static native int pollEvent(long h);
     public static native long nextFrame(long h);

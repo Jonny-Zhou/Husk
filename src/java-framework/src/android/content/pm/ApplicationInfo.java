@@ -195,11 +195,16 @@ public class ApplicationInfo extends PackageItemInfo implements android.os.Parce
     public void dump(android.util.Printer p0, java.lang.String p1) {}
     public void dump(android.util.Printer p0, java.lang.String p1, int p2) {}
     public void dumpDebug(android.util.proto.ProtoOutputStream p0, long p1, int p2) {}
-    public java.lang.String[] getAllApkPaths() { return null; }
+    public java.lang.String[] getAllApkPaths() {
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        if (sourceDir != null) out.add(sourceDir);
+        if (splitSourceDirs != null) for (String s : splitSourceDirs) if (s != null) out.add(s);
+        return out.toArray(new String[0]);
+    }
     public android.content.pm.ApplicationInfo getApplicationInfo() { return this; }
-    public java.lang.String getBaseCodePath() { return (java.lang.String) huskFill.get("BaseCodePath"); }
-    public java.lang.String getBaseResourcePath() { return (java.lang.String) huskFill.get("BaseResourcePath"); }
-    public java.lang.String getCodePath() { return (java.lang.String) huskFill.get("CodePath"); }
+    public java.lang.String getBaseCodePath() { Object v = huskFill.get("BaseCodePath"); return v != null ? (java.lang.String) v : sourceDir; }
+    public java.lang.String getBaseResourcePath() { Object v = huskFill.get("BaseResourcePath"); return v != null ? (java.lang.String) v : publicSourceDir != null ? publicSourceDir : sourceDir; }
+    public java.lang.String getCodePath() { Object v = huskFill.get("CodePath"); return v != null ? (java.lang.String) v : sourceDir; }
     public java.lang.String getCustomApplicationClassNameForProcess(java.lang.String p0) { return null; }
     public int getHiddenApiEnforcementPolicy() { return (huskFill.get("HiddenApiEnforcementPolicy") instanceof Integer ? (Integer) huskFill.get("HiddenApiEnforcementPolicy") : 0); }
     public java.util.Set getKnownActivityEmbeddingCerts() { return (huskFill.get("KnownActivityEmbeddingCerts") != null ? (java.util.Set) huskFill.get("KnownActivityEmbeddingCerts") : new java.util.HashSet()); }
@@ -209,15 +214,15 @@ public class ApplicationInfo extends PackageItemInfo implements android.os.Parce
     public int getNetworkSecurityConfigResourceId() { return 0; }
     public java.util.List getOptionalSharedLibraryInfos() { return new java.util.ArrayList(); }
     public int getRequestRawExternalStorageAccess() { return (huskFill.get("RequestRawExternalStorageAccess") instanceof Integer ? (Integer) huskFill.get("RequestRawExternalStorageAccess") : 0); }
-    public java.lang.String getResourcePath() { return (java.lang.String) huskFill.get("ResourcePath"); }
+    public java.lang.String getResourcePath() { Object v = huskFill.get("ResourcePath"); return v != null ? (java.lang.String) v : publicSourceDir != null ? publicSourceDir : sourceDir; }
     public java.util.List getSharedLibraryInfos() { return new java.util.ArrayList(); }
-    public java.lang.String[] getSplitCodePaths() { return (java.lang.String[]) huskFill.get("SplitCodePaths"); }
-    public java.lang.String[] getSplitResourcePaths() { return (java.lang.String[]) huskFill.get("SplitResourcePaths"); }
-    public boolean hasCode() { return false; }
+    public java.lang.String[] getSplitCodePaths() { Object v = huskFill.get("SplitCodePaths"); return v != null ? (java.lang.String[]) v : splitSourceDirs; }
+    public java.lang.String[] getSplitResourcePaths() { Object v = huskFill.get("SplitResourcePaths"); return v != null ? (java.lang.String[]) v : splitPublicSourceDirs != null ? splitPublicSourceDirs : splitSourceDirs; }
+    public boolean hasCode() { return (flags & FLAG_HAS_CODE) != 0; }
     public boolean hasFragileUserData() { return false; }
     public boolean hasRequestForegroundServiceExemption() { return false; }
     public boolean hasRequestedLegacyExternalStorage() { return false; }
-    public boolean hasRtlSupport() { return false; }
+    public boolean hasRtlSupport() { return (flags & FLAG_SUPPORTS_RTL) != 0; }
     public void initForUser(int p0) {}
     public boolean isAudioPlaybackCaptureAllowed() { return false; }
     public boolean isChangeEnabled(long p0) { return false; }
@@ -225,27 +230,32 @@ public class ApplicationInfo extends PackageItemInfo implements android.os.Parce
     public boolean isDirectBootAware() { return false; }
     public boolean isEmbeddedDexUsed() { return false; }
     public boolean isEncryptionAware() { return false; }
-    public boolean isExternal() { return false; }
-    public boolean isInstantApp() { return false; }
-    public boolean isInternal() { return false; }
-    public boolean isNotLaunched() { return false; }
-    public boolean isOdm() { return false; }
-    public boolean isOem() { return false; }
+    public boolean isExternal() { return (flags & FLAG_EXTERNAL_STORAGE) != 0; }
+    public boolean isInstantApp() { return (privateFlags & PRIVATE_FLAG_INSTANT) != 0; }
+    public boolean isInternal() { return !isExternal(); }
+    public boolean isNotLaunched() { return (privateFlags & PRIVATE_FLAG_NOT_LAUNCHED) != 0; }
+    public boolean isOdm() { return (privateFlags & PRIVATE_FLAG_ODM) != 0; }
+    public boolean isOem() { return (privateFlags & PRIVATE_FLAG_OEM) != 0; }
     public boolean isOnBackInvokedCallbackEnabled() { return false; }
-    public boolean isPartiallyDirectBootAware() { return false; }
-    public boolean isPrivilegedApp() { return false; }
-    public boolean isProduct() { return false; }
-    public boolean isProfileable() { return false; }
-    public boolean isRequiredForSystemUser() { return false; }
-    public boolean isSignedWithPlatformKey() { return false; }
-    public boolean isStaticSharedLibrary() { return false; }
-    public boolean isStopped() { return false; }
-    public boolean isSystemApp() { return false; }
-    public boolean isSystemExt() { return false; }
-    public boolean isUpdatedSystemApp() { return false; }
-    public boolean isVendor() { return false; }
-    public android.graphics.drawable.Drawable loadDefaultIcon(android.content.pm.PackageManager p0) { return null; }
-    public java.lang.CharSequence loadDescription(android.content.pm.PackageManager p0) { return null; }
+    public boolean isPartiallyDirectBootAware() { return (privateFlags & PRIVATE_FLAG_PARTIALLY_DIRECT_BOOT_AWARE) != 0; }
+    public boolean isPrivilegedApp() { return (privateFlags & PRIVATE_FLAG_PRIVILEGED) != 0; }
+    public boolean isProduct() { return (privateFlags & PRIVATE_FLAG_PRODUCT) != 0; }
+    public boolean isProfileable() { return (privateFlags & PRIVATE_FLAG_PROFILEABLE) != 0; }
+    public boolean isRequiredForSystemUser() { return (privateFlags & PRIVATE_FLAG_REQUIRED_FOR_SYSTEM_USER) != 0; }
+    public boolean isSignedWithPlatformKey() { return (privateFlags & PRIVATE_FLAG_SIGNED_WITH_PLATFORM_KEY) != 0; }
+    public boolean isStaticSharedLibrary() { return (privateFlags & PRIVATE_FLAG_STATIC_SHARED_LIBRARY) != 0; }
+    public boolean isStopped() { return (flags & FLAG_STOPPED) != 0; }
+    public boolean isSystemApp() { return (flags & FLAG_SYSTEM) != 0 || (flags & FLAG_UPDATED_SYSTEM_APP) != 0; }
+    public boolean isSystemExt() { return (privateFlags & PRIVATE_FLAG_SYSTEM_EXT) != 0; }
+    public boolean isUpdatedSystemApp() { return (flags & FLAG_UPDATED_SYSTEM_APP) != 0; }
+    public boolean isVendor() { return (privateFlags & PRIVATE_FLAG_VENDOR) != 0; }
+    public android.graphics.drawable.Drawable loadDefaultIcon(android.content.pm.PackageManager p0) { return p0 != null ? p0.getDefaultActivityIcon() : null; }
+    public java.lang.CharSequence loadDescription(android.content.pm.PackageManager p0) {
+        if (descriptionRes == 0) return null;
+        android.content.res.Resources r = huskResources(p0);
+        if (r != null) try { return r.getText(descriptionRes); } catch (Exception e) {}
+        return null;
+    }
     public void maybeUpdateHiddenApiEnforcementPolicy(int p0) {}
     public boolean requestsIsolatedSplitLoading() { return false; }
     public void setAppClassNamesByProcess(android.util.ArrayMap p0) {}

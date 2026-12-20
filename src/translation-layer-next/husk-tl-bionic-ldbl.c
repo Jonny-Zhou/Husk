@@ -178,18 +178,18 @@ static int b_dup3(int old, int nw, int flags)
     if (r >= 0 && (flags & 0x80000 /* O_CLOEXEC */)) fcntl(r, F_SETFD, FD_CLOEXEC);
     return r;
 }
-static int b_getresid(unsigned *r, unsigned *e, unsigned *s) { if (r) *r = 10100; if (e) *e = 10100; if (s) *s = 10100; return 0; }
+static int b_getresid(unsigned *r, unsigned *e, unsigned *s) { if (r) *r = TL_APP_UID; if (e) *e = TL_APP_UID; if (s) *s = TL_APP_UID; return 0; }
+static int b_setresid(unsigned r, unsigned e, unsigned s) { unsigned ids[3] = { r, e, s }; for (int i = 0; i < 3; i++) if (ids[i] != (unsigned)-1 && ids[i] != TL_APP_UID) { tl_set_guest_errno(1); return -1; } return 0; }
 static int b_sigpending(uint64_t *set) { if (set) *set = 0; return 0; }
 static int b_ttyname_r(int fd, char *b, size_t n) { (void)fd; (void)b; (void)n; return 25; /* ENOTTY */ }
 static const char *b_hstrerror(int e) { (void)e; return "Unknown resolver error"; }
 static void *b_null_lookup(const void *a, const void *b) { (void)a; (void)b; return NULL; }
 static int b_getpwnam_r(const char *name, void *pwd, char *buf, size_t n, void **result) { (void)name; (void)pwd; (void)buf; (void)n; if (result) *result = NULL; return 0; }
 
-/* Groups: an app has none to look up; extended attributes: not supported on Android's app storage; splice: not here;
- * capabilities: an app holds none and cannot gain any. */
+/* Groups: an app has none to look up; splice: not here; capabilities: an app holds none and cannot gain any.
+ * (Extended attributes are the host's, in husk-tl-bionic-io.c.) */
 static int b_getgr_r(const void *key, void *grp, char *buf, size_t n, void **result) { (void)key; (void)grp; (void)buf; (void)n; if (result) *result = NULL; return 0; }
-static long b_enotsup(void) { tl_set_guest_errno(95); return -1; }
-static long b_splice(void) { tl_set_guest_errno(38); return -1; }
+ static long b_splice(void) { tl_set_guest_errno(38); return -1; }
 typedef struct { uint32_t version; int pid; } guest_cap_header;
 typedef struct { uint32_t effective, permitted, inheritable; } guest_cap_data;
 static int b_capget(guest_cap_header *h, guest_cap_data *d) { (void)h; if (d) memset(d, 0, 2 * sizeof(*d)); return 0; }
@@ -214,7 +214,7 @@ const tl_bionic_entry tl_tab_ldbl[] = {
     TL_DIRECT(tcgetpgrp), TL_DIRECT(tcsetpgrp), TL_DIRECT(getitimer), TL_DIRECT(setitimer), TL_DIRECT(wait4),
     TL_DIRECT(deflateCopy), TL_DIRECT(inflateCopy),
     TL_WRAP("fpathconf", b_fpathconf), TL_WRAP("fstatvfs", b_enosys), TL_WRAP("dup3", b_dup3),
-    TL_WRAP("getresuid", b_getresid), TL_WRAP("getresgid", b_getresid), TL_WRAP("setresuid", b_eperm), TL_WRAP("setresgid", b_eperm),
+    TL_WRAP("getresuid", b_getresid), TL_WRAP("getresgid", b_getresid), TL_WRAP("setresuid", b_setresid), TL_WRAP("setresgid", b_setresid),
     TL_WRAP("__cfi_slowpath", b_cfi_slowpath), TL_WRAP("__cfi_slowpath_diag", b_cfi_slowpath_diag), TL_WRAP("dirname", b_dirname),
     TL_WRAP("getrandom", b_getrandom), TL_WRAP("getentropy", b_getentropy), TL_WRAP("random", b_random), TL_WRAP("srandom", b_srandom),
     TL_WRAP("timer_create", b_timer_create), TL_WRAP("timer_settime", b_timer_settime), TL_WRAP("timer_gettime", b_timer_gettime),
@@ -225,9 +225,7 @@ const tl_bionic_entry tl_tab_ldbl[] = {
     TL_WRAP("posix_fadvise", b_posix_ok), TL_WRAP("posix_fallocate", b_posix_fallocate), TL_WRAP("posix_fallocate64", b_posix_fallocate),
     TL_WRAP("clock_settime", b_eperm), TL_WRAP("settimeofday", b_eperm), TL_WRAP("adjtime", b_eperm),
     TL_WRAP("getgrgid_r", b_getgr_r), TL_WRAP("getgrnam_r", b_getgr_r),
-    TL_WRAP("getxattr", b_enotsup), TL_WRAP("setxattr", b_enotsup), TL_WRAP("listxattr", b_enotsup), TL_WRAP("removexattr", b_enotsup),
-    TL_WRAP("lgetxattr", b_enotsup), TL_WRAP("lsetxattr", b_enotsup), TL_WRAP("fgetxattr", b_enotsup), TL_WRAP("fsetxattr", b_enotsup),
-    TL_WRAP("splice", b_splice), TL_WRAP("capget", b_capget), TL_WRAP("capset", b_eperm),
+     TL_WRAP("splice", b_splice), TL_WRAP("capget", b_capget), TL_WRAP("capset", b_eperm),
     TL_DIRECT(strtoimax), TL_DIRECT(strtoumax),
     TL_END
 };

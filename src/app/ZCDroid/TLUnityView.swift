@@ -9,6 +9,7 @@ import QuartzCore
 import AVFoundation
 import CoreLocation
 import UniformTypeIdentifiers
+import Darwin
 
 /// 1.0.12: the phone's location for Android's LocationManager. Fixes are
 /// pushed to the core only while iOS location is already authorized for
@@ -171,6 +172,61 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private var foregroundChecks: [DispatchWorkItem] = []
     private var recoveryAttempts = 0
 
+    /// Present-stall recovery (1.0.28): the EGL swap watchdog reports a swap
+    /// blocked in ANGLE (drawable pool starved) and walks steps 1-3 here.
+    /// One core process runs one app, so one recovery target is enough.
+    nonisolated(unsafe) static weak var recoveryView: TLUnityUIView?
+    /// Layer geometry last actually applied, so layout does not rewrite the
+    /// layer (and churn its drawable pool) when nothing changed.
+    private var appliedSurfacePt: CGSize = .zero
+    private var appliedMode: PresentationMode?
+    private var appliedRect: CGRect = .zero
+    private var forceGeometry = false
+
+    /// Tell the EGL layer whether presents can complete right now. While the
+    /// layer is not presentable the swap wrapper skips ANGLE swaps instead
+    /// of presenting into a pool CoreAnimation is not draining.
+    func publishLayerState() {
+        let attached = window != nil
+        let visible = attached && UIApplication.shared.applicationState == .active && !isHidden && alpha > 0.01 && bounds.width > 0 && bounds.height > 0
+        tl_egl_set_layer_state(attached ? 1 : 0, visible ? 1 : 0, Int32(presentationSurface.w), Int32(presentationSurface.h))
+    }
+
+    /// The swap watchdog's recovery ladder (steps from husk-tl-egl.c).
+    /// Step 1: dump the layer/window/scene state, flush the CA transaction,
+    /// re-apply geometry. Step 2: reset the drawable pool by re-attaching
+    /// the layer. Step 3 is the model's (failure overlay + clean exit).
+    /// Step 0: a blocked swap completed; recovery worked.
+    func presentRecovery(step: Int32, swapNo: UInt, blocked: Double) {
+        switch step {
+        case 1:
+            let scene = window?.windowScene.map { "\($0.activationState.rawValue)" } ?? "none"
+            HuskLog.log("surface", "present recovery step1: swap #\(swapNo) blocked \(String(format: "%.1f", blocked))s; layer dump window=\(window != nil) sceneState=\(scene) appState=\(UIApplication.shared.applicationState.rawValue) hidden=\(isHidden) alpha=\(alpha) bounds=\(Int(bounds.width))x\(Int(bounds.height)) drawableSize=\(Int(metalLayer.drawableSize.width))x\(Int(metalLayer.drawableSize.height)) maxDrawables=\(metalLayer.maximumDrawableCount) presentsWithTransaction=\(metalLayer.presentsWithTransaction) inTree=\(metalLayer.superlayer != nil)")
+            CATransaction.flush()
+            forceGeometry = true
+            setNeedsLayout()
+            layoutIfNeeded()
+            publishLayerState()
+        case 2:
+            HuskLog.log("surface", "present recovery step2: swap #\(swapNo) blocked \(String(format: "%.1f", blocked))s; resetting the drawable pool (layer re-attach)")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.removeFromSuperlayer()
+            layer.insertSublayer(metalLayer, at: 0)
+            CATransaction.commit()
+            forceGeometry = true
+            setNeedsLayout()
+            layoutIfNeeded()
+            CATransaction.flush()
+            publishLayerState()
+        case 3:
+            HuskLog.log("surface", "present recovery step3: swap #\(swapNo) blocked \(String(format: "%.1f", blocked))s; pool reset did not free a drawable")
+        default:
+            HuskLog.log("surface", "present recovered: swap #\(swapNo) completed after \(String(format: "%.1f", blocked))s blocked")
+            publishLayerState()
+        }
+    }
+
     /// Called when three fingers tap at once: the way back to the interface while it is hidden.
     var onThreeFingerTap: (() -> Void)?
 
@@ -202,7 +258,15 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         metalLayer.framebufferOnly = true
         metalLayer.contentsScale = scale
         metalLayer.isOpaque = true
+        // Present path (1.0.28): presentation must not wait for a CA
+        // transaction commit, and the drawable pool size is stated rather
+        // than assumed -- the swap watchdog's blocked-swap log names this
+        // pool when it starves (frames stuck at the pool depth).
+        metalLayer.presentsWithTransaction = false
+        metalLayer.maximumDrawableCount = 3
         layer.addSublayer(metalLayer)
+        TLUnityUIView.recoveryView = self
+        tl_egl_set_present_recovery(eglPresentRecoveryCallback)
         let threeFingers = UITapGestureRecognizer(target: self, action: #selector(threeFingerTapped))
         threeFingers.numberOfTouchesRequired = 3
         threeFingers.cancelsTouchesInView = false
@@ -277,6 +341,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             guard let self else { return }
             self.backgroundedAt = Date()
             self.cancelForegroundChecks()
+            self.publishLayerState()
             husk_unity_set_paused(true)
             HuskLog.log("surface", "entered background; engine paused (frames=\(husk_unity_frames()) state=\(husk_unity_state()) jitHeld=\(husk_ios_jit_mapping_held()))")
         }
@@ -284,11 +349,13 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             guard let self else { return }
             let away = self.backgroundedAt.map { String(format: "%.0fs", Date().timeIntervalSince($0)) } ?? "unknown"
             HuskLog.log("surface", "returning to foreground after \(away) in background (frames=\(husk_unity_frames()) state=\(husk_unity_state()) jitHeld=\(husk_ios_jit_mapping_held()))")
+            self.publishLayerState()
             ZCDroidJIT.claimIfNeeded()
             ZCDroidJIT.startPolling()
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.window != nil else { return }
+            self.publishLayerState()
             if self.launched { self.foregroundRecovery(reason: "didBecomeActive") }
             else { husk_unity_set_paused(false) }
         }
@@ -382,7 +449,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     override func willMove(toSuperview newSuperview: UIView?) {
         super.willMove(toSuperview: newSuperview)
-        if newSuperview == nil { webHost?.removeFromSuperview() }
+        if newSuperview == nil {
+            webHost?.removeFromSuperview()
+            tl_egl_set_layer_state(0, 0, Int32(presentationSurface.w), Int32(presentationSurface.h))
+        }
     }
 
     /// Edge-swipe Back was removed in 1.0.8 (Jonny, 2026-12-20): swiping in
@@ -714,20 +784,33 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // bounds) space, so no frame-origin term belongs here.
         let k = contentScaleFactor
         let surfacePt = CGSize(width: CGFloat(w) / k, height: CGFloat(h) / k)
-        metalLayer.position = CGPoint(x: bounds.minX + rect.midX, y: bounds.minY + rect.midY)
-        metalLayer.bounds = CGRect(origin: .zero, size: surfacePt)
-        switch mode {
-        case .rotatedTopRight:
-            metalLayer.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
-        case .rotatedTopLeft:
-            metalLayer.transform = CATransform3DMakeRotation(-.pi / 2, 0, 0, 1)
-        case .upright, .letterboxed, .stretchedFill:
-            metalLayer.transform = CATransform3DMakeScale(rect.width / surfacePt.width,
-                                                          rect.height / surfacePt.height, 1)
+        // Touch the layer only when its geometry actually changes (1.0.28):
+        // rewriting bounds/transform/drawableSize on every layout pass
+        // queues implicit animations and churns the drawable pool ANGLE
+        // presents from. Changes apply without animation, in one commit.
+        if forceGeometry || appliedSurfacePt != surfacePt || appliedMode != mode || appliedRect != rect {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.position = CGPoint(x: bounds.minX + rect.midX, y: bounds.minY + rect.midY)
+            metalLayer.bounds = CGRect(origin: .zero, size: surfacePt)
+            switch mode {
+            case .rotatedTopRight:
+                metalLayer.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
+            case .rotatedTopLeft:
+                metalLayer.transform = CATransform3DMakeRotation(-.pi / 2, 0, 0, 1)
+            case .upright, .letterboxed, .stretchedFill:
+                metalLayer.transform = CATransform3DMakeScale(rect.width / surfacePt.width,
+                                                              rect.height / surfacePt.height, 1)
+            }
+            // An Unreal game draws with MoltenVK, which sizes this layer itself to the swapchain it made; sizing it back here on every layout would leave the layer and the
+            // swapchain disagreeing from then on.
+            if !(engine == .ue4 && launched) { metalLayer.drawableSize = CGSize(width: w, height: h) }
+            CATransaction.commit()
+            appliedSurfacePt = surfacePt
+            appliedMode = mode
+            appliedRect = rect
+            forceGeometry = false
         }
-        // An Unreal game draws with MoltenVK, which sizes this layer itself to the swapchain it made; sizing it back here on every layout would leave the layer and the
-        // swapchain disagreeing from then on.
-        if !(engine == .ue4 && launched) { metalLayer.drawableSize = CGSize(width: w, height: h) }
         // Flutter and Java lay themselves out again at any size, as an Android view does when its window changes: a window
         // being resized, the screen turning, the app asking for landscape.
         if launched, toldSurface == nil || toldSurface!.w != w || toldSurface!.h != h {
@@ -750,6 +833,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // presentation guarantees it, so this only waits out a sensor
         // app whose interface orientation is still settling.
         let ready = demandedLandscape(windowLandscape: w > h) == (w > h) || waited
+        publishLayerState()
         if !launched, window != nil, ready { launch(width: w, height: h) }
     }
 
@@ -776,6 +860,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             husk_unity_set_paused(true)
             if isFirstResponder { resignFirstResponder() }
         }
+        publishLayerState()
         setNeedsLayout()
     }
 
@@ -803,9 +888,23 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             switching = true
             HuskLog.log("tl", "native: switching from \(loaded ?? "ended session") to \(apk); unloading the old session")
             let w = width, h = height
+            // Teardown is bounded twice over (1.0.28): the C unload has its
+            // own deadlines, and this timer guarantees the switch completes
+            // even if a guest thread wedges somewhere the C side cannot see.
+            // _exit, not exit: atexit handlers and static destructors are
+            // guest-adjacent code and must not get a chance to wedge the exit
+            // (the log and death marker are already fsync'd by markCleanExit).
+            let unloadTimeout = DispatchWorkItem { [weak self] in
+                guard let self, self.switching else { return }
+                HuskLog.log("tl", "native: unload exceeded 6s; exiting cleanly for a fresh core process")
+                HuskLog.markCleanExit("apk switch: unload timeout")
+                Darwin._exit(0)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: unloadTimeout)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let cleared = husk_native_unload()
                 DispatchQueue.main.async {
+                    unloadTimeout.cancel()
                     guard let self else { return }
                     self.switching = false
                     if cleared {
@@ -814,7 +913,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
                     } else {
                         HuskLog.log("tl", "native: old session stuck; exiting cleanly for a fresh core process")
                         HuskLog.markCleanExit("apk switch: stuck engine")
-                        exit(0)
+                        Darwin._exit(0)
                     }
                 }
             }
@@ -1185,6 +1284,12 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         if let t = barSampledTop { payload["sampledTopColor"] = String(format: "#%08X", t) }
         if let b = barSampledBottom { payload["sampledBottomColor"] = String(format: "#%08X", b) }
         payload["updatedAt"] = ISO8601DateFormatter().string(from: Date())
+        // Compatibility (1.0.28): additive contract fields so the host can
+        // tell which bar-colors shape it is reading. Older hosts ignore
+        // unknown keys; a host that needs a field an older core never
+        // wrote treats its absence as "not reported", never as a color.
+        payload["contractVersion"] = 1
+        payload["coreVersion"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         DispatchQueue.global(qos: .utility).async {
             let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("ZCModules/ZCDroid", isDirectory: true)
@@ -1420,28 +1525,140 @@ struct TLUnityScreen: UIViewRepresentable {
     func updateUIView(_ view: TLUnityUIView, context: Context) { view.windowed = windowed; view.edgeBackEnabled = edgeBack; view.localeTag = locale; view.appearanceOverride = appearance; view.onStats = onStats; view.onThreeFingerTap = onThreeFingerTap }
 }
 
+/// The EGL swap watchdog's host callback (husk-tl-egl.c): steps 1-2 nudge
+/// the layer, step 3 declares present failure, step 0 reports recovery.
+/// Runs on the watchdog thread; everything here hops to the main queue.
+private let eglPresentRecoveryCallback: @convention(c) (Int32, UInt, Double) -> Void = { step, swapNo, blocked in
+    DispatchQueue.main.async {
+        TLUnityUIView.recoveryView?.presentRecovery(step: step, swapNo: swapNo, blocked: blocked)
+        Task { @MainActor in TLUnityModel.active?.presentRecovery(step: step, swapNo: swapNo, blocked: blocked) }
+    }
+}
+
 /// Polls the runtime for the status line and its log, ten times a second at most.
 @MainActor
 final class TLUnityModel: ObservableObject {
+    /// The live model, for the present-recovery callback (one app per process).
+    nonisolated(unsafe) static weak var active: TLUnityModel?
     @Published var state: Int32 = 0
     @Published var frames: UInt = 0
     @Published var logText = ""
+    /// A swap is blocked in ANGLE and recovery is walking its ladder: the
+    /// run view shows a "recovering" pill instead of silent black.
+    @Published var presentStalled = false
+    /// Recovery exhausted: the run view shows the failure, then the core
+    /// exits cleanly (retryable) so the window can be reopened.
+    @Published var presentFailed = false
     private var timer: Timer?
     private var ticks = 0
+    private var lastFrames: UInt = 0
+    private var lastAdvance = Date()
+    private var launchAt = Date()
+    private var firstFrameDumped = false
+    private var idleLogged = false
+    private var framesAtFailure: UInt = 0
+    private var exitWork: DispatchWorkItem?
 
     func start() {
+        TLUnityModel.active = self
+        launchAt = Date()
+        lastAdvance = Date()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
     }
 
-    func stop() { timer?.invalidate(); timer = nil }
+    func stop() { timer?.invalidate(); timer = nil; exitWork?.cancel() }
+
+    /// Present recovery, model side: steps 1-2 raise the recovering pill,
+    /// step 3 declares failure and schedules the clean exit, step 0 (or
+    /// frames advancing again) cancels it.
+    func presentRecovery(step: Int32, swapNo: UInt, blocked: Double) {
+        switch step {
+        case 1, 2:
+            presentStalled = true
+        case 3:
+            presentStalled = true
+            presentFailed = true
+            framesAtFailure = frames
+            HuskLog.log("surface", "present failure declared (swap #\(swapNo) blocked \(String(format: "%.1f", blocked))s, frames=\(frames)); showing the failure and exiting cleanly in 2s -- reopen the window to retry")
+            exitWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.presentFailed else { return }
+                HuskLog.markCleanExit("present-stalled")
+                Darwin._exit(0)
+            }
+            exitWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+        default:
+            presentStalled = false
+            if presentFailed {
+                presentFailed = false
+                exitWork?.cancel()
+                HuskLog.log("surface", "present recovered after failure was declared; exit cancelled")
+            }
+        }
+    }
 
     private func poll() {
         ticks += 1
         state = husk_unity_state()
         frames = husk_unity_frames()
+        if frames != lastFrames {
+            lastFrames = frames
+            lastAdvance = Date()
+            firstFrameDumped = false
+            idleLogged = false
+            if presentFailed {
+                presentFailed = false
+                presentStalled = false
+                exitWork?.cancel()
+                HuskLog.log("surface", "frames advancing again after present failure (frames=\(frames)); exit cancelled")
+            } else if presentStalled {
+                presentStalled = false
+            }
+        }
+        if state == Int32(HUSK_UNITY_RUNNING) {
+            let stalledFor = Date().timeIntervalSince(lastAdvance)
+            let inflightMs = tl_egl_swap_inflight_ms()
+            // A swap in flight for seconds is a present stall, not an idle
+            // app: raise the recovering pill (the C watchdog drives the
+            // ladder; this only mirrors it into the UI).
+            if stalledFor > 6, inflightMs > 2000 { presentStalled = true }
+            // First-frame watchdog: no frame 15 s after launch gets one
+            // conclusive dump (swap counters say whether presents were
+            // attempted, completed, skipped, or are blocked right now).
+            if frames == 0, Date().timeIntervalSince(launchAt) > 15, !firstFrameDumped {
+                firstFrameDumped = true
+                HuskLog.log("surface", "first-frame stall dump: frames=0 attempts=\(tl_egl_swap_attempts()) completed=\(tl_egl_swap_completed()) skipped=\(tl_egl_swap_skipped()) inflightMs=\(inflightMs) presentFailed=\(tl_egl_present_failed()) jitHeld=\(husk_ios_jit_mapping_held())")
+            }
+            // No first frame in 45 s and not even a swap attempted: the
+            // engine is wedged before its render loop (guest init deadlock,
+            // a loader wait). Declare startup failure and exit cleanly
+            // (retryable) -- the alternative is the silent black screen
+            // this line exists to kill. Swaps attempted but skipped (layer
+            // not presentable) or in flight are the present path's
+            // business, not this one's.
+            if frames == 0, Date().timeIntervalSince(launchAt) > 45,
+               tl_egl_swap_attempts() == 0, inflightMs == 0, !presentFailed {
+                presentFailed = true
+                HuskLog.log("surface", "startup failure: no first frame in 45s and no swap attempted (jitHeld=\(husk_ios_jit_mapping_held())); exiting cleanly in 2s")
+                framesAtFailure = frames
+                let work = DispatchWorkItem {
+                    HuskLog.markCleanExit("no-first-frame")
+                    Darwin._exit(0)
+                }
+                exitWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+            }
+            // Frames stopped with no swap in flight is a static app waiting
+            // for input, not a stall: say so once, never kill for it.
+            if frames > 0, stalledFor > 30, inflightMs == 0, !idleLogged {
+                idleLogged = true
+                HuskLog.log("surface", "frames idle at \(frames) for \(Int(stalledFor))s (no swap in flight; static app or waiting for input)")
+            }
+        }
         if ticks % 4 == 0, let c = husk_tl_attempt_log() {
             let text = String(cString: c)
             free(c)

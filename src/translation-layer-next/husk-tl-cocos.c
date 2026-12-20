@@ -39,7 +39,7 @@ static struct {
     tl_cocos_config cfg;
     char apk[1024], data[512], pkg[128], frame_dir[512], angle_egl[600], angle_gles[600];
     atomic_ulong frames;
-    atomic_bool stop, paused, ended;
+    atomic_bool stop, paused, ended, done;
     atomic_ullong perf_ns, perf_max_ns;
     atomic_ulong perf_frames;
     struct timespec perf_since;
@@ -275,7 +275,7 @@ static void *gl_main(void *arg)
     unsigned (*swapBuffers)(EGLDisplay, EGLSurface) = tl_egl_resolve("eglSwapBuffers");
     unsigned (*swapInterval)(EGLDisplay, EGLint) = tl_egl_resolve("eglSwapInterval");
     EGLint (*getError)(void) = tl_egl_resolve("eglGetError");
-    if (!getDisplay || !createWindowSurface || !swapBuffers) { tl_log_line("cocos: EGL is not available"); atomic_store(&U.ended, true); return NULL; }
+    if (!getDisplay || !createWindowSurface || !swapBuffers) { tl_log_line("cocos: EGL is not available"); atomic_store(&U.ended, true); atomic_store(&U.done, true); return NULL; }
 
     EGLDisplay dpy = getDisplay(NULL);
     EGLint major = 0, minor = 0;
@@ -285,12 +285,12 @@ static void *gl_main(void *arg)
     const EGLint want[] = { 0x3040 /* RENDERABLE_TYPE */, 0x4 /* ES2 */, 0x3033 /* SURFACE_TYPE */, 0x4 /* WINDOW */,
                             0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025 /* DEPTH */, 16, 0x3026 /* STENCIL */, 8, EGL_NONE };
     EGLConfig cfg = NULL; EGLint ncfg = 0;
-    if (!chooseConfig(dpy, want, &cfg, 1, &ncfg) || ncfg < 1) { tl_log_line("cocos: eglChooseConfig found nothing (error %#x)", getError()); atomic_store(&U.ended, true); return NULL; }
+    if (!chooseConfig(dpy, want, &cfg, 1, &ncfg) || ncfg < 1) { tl_log_line("cocos: eglChooseConfig found nothing (error %#x)", getError()); atomic_store(&U.ended, true); atomic_store(&U.done, true); return NULL; }
     const EGLint ctx_attr[] = { 0x3098 /* CONTEXT_CLIENT_VERSION */, 2, EGL_NONE };
     EGLContext ctx = createContext(dpy, cfg, NULL, ctx_attr);
     EGLSurface surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
-    if (!ctx || !surf || !makeCurrent(dpy, surf, surf, ctx)) { tl_log_line("cocos: could not make a GL context current (error %#x)", getError()); atomic_store(&U.ended, true); return NULL; }
-    if (swapInterval) swapInterval(dpy, 1);
+    if (!ctx || !surf || !makeCurrent(dpy, surf, surf, ctx)) { tl_log_line("cocos: could not make a GL context current (error %#x)", getError()); atomic_store(&U.ended, true); atomic_store(&U.done, true); return NULL; }
+    if (swapInterval) swapInterval(dpy, 0);   /* the engine loop paces itself; ANGLE waiting on display timing inside the swap only holds a drawable out of the pool (1.0.28 present-stall fix) */
     tl_log_line("cocos: EGL context ready (EGL %d.%d)", major, minor);
 
     /* Cocos2dxRenderer.onSurfaceCreated -> nativeInit(width, height) */
@@ -301,7 +301,7 @@ static void *gl_main(void *arg)
     typedef void (*life_fn)(void *env, void *cls);
     life_fn on_pause = (life_fn)native_of(CLS_RENDERER, "nativeOnPause", "()V", "Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeOnPause");
     life_fn on_resume = (life_fn)native_of(CLS_RENDERER, "nativeOnResume", "()V", "Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeOnResume");
-    if (!init || !render) { atomic_store(&U.ended, true); return NULL; }
+    if (!init || !render) { atomic_store(&U.ended, true); atomic_store(&U.done, true); return NULL; }
     void *env = tl_jni_env(), *cls = tl_jni_class_object(CLS_RENDERER);
     init(env, cls, U.cfg.width, U.cfg.height);
     tl_log_line("cocos: nativeInit(%d, %d) done", U.cfg.width, U.cfg.height);
@@ -339,6 +339,7 @@ static void *gl_main(void *arg)
         if (late > 100000000ll) next = now_ns();
         else if (late < 0) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); }
     }
+    atomic_store(&U.done, true);
     return NULL;
 }
 
@@ -369,9 +370,18 @@ void tl_cocos_set_paused(bool paused) { atomic_store(&U.paused, paused); }
 unsigned long tl_cocos_frames(void) { return atomic_load(&U.frames); }
 bool tl_cocos_ended(void) { return atomic_load(&U.ended); }
 
-void tl_cocos_stop(void)
+/* Bounded stop (1.0.28): see tl_unity_stop. */
+bool tl_cocos_stop(void)
 {
     atomic_store(&U.stop, true);
-    if (U.thread_started) { pthread_join(U.thread, NULL); U.thread_started = false; }
+    bool ok = true;
+    if (U.thread_started) {
+        for (int i = 0; i < 300 && !atomic_load(&U.done); i++) usleep(10000);
+        if (atomic_load(&U.done)) pthread_join(U.thread, NULL);
+        else { tl_log_line("cocos: render thread did not stop in 3s (stuck guest code or a blocked swap); the session cannot be reused"); ok = false; }
+        U.thread_started = false;
+    }
     atomic_store(&U.stop, false);
+    atomic_store(&U.done, false);
+    return ok;
 }

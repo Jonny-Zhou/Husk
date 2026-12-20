@@ -12,12 +12,33 @@ public class MenuImpl implements Menu, SubMenu, ContextMenu {
     final ArrayList<Item> mItems = new ArrayList<>();
     private Item mParent;
     private CharSequence mHeader;
+    private Drawable mHeaderIcon;
+    private View mHeaderView;
+    /* groups marked exclusive by setGroupCheckable: checking one item unchecks its siblings (a sort-order menu) */
+    private final java.util.HashMap<Integer, Boolean> mGroupExclusive = new java.util.HashMap<>();
+    /* the context-menu info of the view this menu is being built for: items added while it is set carry it, as the
+       platform's menu does, so onContextItemSelected can read the position back off the item */
+    private ContextMenu.ContextMenuInfo mCurrentMenuInfo;
     public MenuImpl(Context c) { mContext = c; }
+    public void setCurrentMenuInfo(ContextMenu.ContextMenuInfo info) { mCurrentMenuInfo = info; }
+    public CharSequence huskHeaderTitle() { return mHeader; }
+    public Drawable huskHeaderIcon() { return mHeaderIcon; }
+    public View huskHeaderView() { return mHeaderView; }
+    /** The item was chosen: checkable state moves first (exclusive groups keep one), then its listener or intent. */
+    public boolean performItemAction(Item item) {
+        if (item.checkable) {
+            if (Boolean.TRUE.equals(mGroupExclusive.get(item.group))) item.setChecked(true);
+            else item.setChecked(!item.checked);
+        }
+        return item.huskInvoke();
+    }
     /** A menu showing the given items (they stay the originals: clicks reach their listeners). */
     public static MenuImpl viewOf(Context c, java.util.List<MenuItem> items) { MenuImpl m = new MenuImpl(c); for (MenuItem i : items) m.mItems.add((Item) i); return m; }
     public class Item implements MenuItem {
         int id, group, order; CharSequence title, condensed; Drawable icon; Intent intent; boolean checkable, checked, visible = true, enabled = true;
         char numeric, alpha; OnMenuItemClickListener click; View actionView; ActionProvider provider; MenuImpl sub; int showAs; OnActionExpandListener expand;
+        ContextMenu.ContextMenuInfo menuInfo; boolean actionViewExpanded;
+        void setMenuInfo(ContextMenu.ContextMenuInfo info) { menuInfo = info; }
         public SubMenu huskSubMenu() { if (sub == null) { sub = new MenuImpl(mContext); sub.mParent = this; } return sub; }
         public int getItemId() { return id; } public int getGroupId() { return group; } public int getOrder() { return order; }
         public MenuItem setTitle(CharSequence t) { title = t; return this; } public MenuItem setTitle(int r) { title = mContext.getText(r); return this; } public CharSequence getTitle() { return title; }
@@ -27,23 +48,42 @@ public class MenuImpl implements Menu, SubMenu, ContextMenu {
         public MenuItem setShortcut(char n, char a) { numeric = n; alpha = a; return this; } public MenuItem setNumericShortcut(char c) { numeric = c; return this; } public char getNumericShortcut() { return numeric; }
         public MenuItem setAlphabeticShortcut(char c) { alpha = c; return this; } public char getAlphabeticShortcut() { return alpha; }
         public MenuItem setCheckable(boolean c) { checkable = c; return this; } public boolean isCheckable() { return checkable; }
-        public MenuItem setChecked(boolean c) { checked = c; return this; } public boolean isChecked() { return checked; }
+        public MenuItem setChecked(boolean c) {
+            checked = c;
+            if (c && Boolean.TRUE.equals(mGroupExclusive.get(group))) {
+                for (Item i : mItems) if (i != this && i.group == group) i.checked = false;
+            }
+            return this;
+        }
+        public boolean isChecked() { return checked; }
         public MenuItem setVisible(boolean v) { visible = v; return this; } public boolean isVisible() { return visible; }
         public MenuItem setEnabled(boolean e) { enabled = e; return this; } public boolean isEnabled() { return enabled; }
         public boolean hasSubMenu() { return sub != null; } public SubMenu getSubMenu() { return sub; }
         public MenuItem setOnMenuItemClickListener(OnMenuItemClickListener l) { click = l; return this; }
-        public ContextMenu.ContextMenuInfo getMenuInfo() { return null; }
+        public ContextMenu.ContextMenuInfo getMenuInfo() { return menuInfo; }
         public void setShowAsAction(int a) { showAs = a; } public MenuItem setShowAsActionFlags(int a) { showAs = a; return this; } public int huskShowAs() { return showAs; }
         public MenuItem setActionView(View v) { actionView = v; return this; } public MenuItem setActionView(int r) { actionView = LayoutInflater.from(mContext).inflate(r, null); return this; } public View getActionView() { return actionView; }
         public MenuItem setActionProvider(ActionProvider p) { provider = p; return this; } public ActionProvider getActionProvider() { return provider; }
-        public boolean expandActionView() { return expand == null || expand.onMenuItemActionExpand(this); } public boolean collapseActionView() { return expand == null || expand.onMenuItemActionCollapse(this); }
-        public boolean isActionViewExpanded() { return false; } public MenuItem setOnActionExpandListener(OnActionExpandListener l) { expand = l; return this; }
+        public boolean expandActionView() {
+            if (actionView == null) return false;
+            if (expand != null && !expand.onMenuItemActionExpand(this)) return false;
+            for (Item i : mItems) if (i != this) i.actionViewExpanded = false;
+            actionViewExpanded = true;
+            return true;
+        }
+        public boolean collapseActionView() {
+            if (actionView == null) return false;
+            if (expand != null && !expand.onMenuItemActionCollapse(this)) return false;
+            actionViewExpanded = false;
+            return true;
+        }
+        public boolean isActionViewExpanded() { return actionViewExpanded; } public MenuItem setOnActionExpandListener(OnActionExpandListener l) { expand = l; return this; }
         /** Clicked: its listener, else the activity's onOptionsItemSelected (through the callback the action bar hands it to). */
         public boolean huskInvoke() { if (click != null && click.onMenuItemClick(this)) return true; if (intent != null) { mContext.startActivity(intent); return true; } return false; }
     }
     private Item addInternal(int group, int id, int order, CharSequence title) {
         Item it = new Item();
-        it.group = group; it.id = id; it.order = order; it.title = title;
+        it.group = group; it.id = id; it.order = order; it.title = title; it.menuInfo = mCurrentMenuInfo;
         int i = 0;
         while (i < mItems.size() && mItems.get(i).order <= order) i++;
         mItems.add(i, it);
@@ -61,7 +101,7 @@ public class MenuImpl implements Menu, SubMenu, ContextMenu {
     public void removeItem(int id) { for (int i = mItems.size() - 1; i >= 0; i--) if (mItems.get(i).id == id) mItems.remove(i); }
     public void removeGroup(int g) { for (int i = mItems.size() - 1; i >= 0; i--) if (mItems.get(i).group == g) mItems.remove(i); }
     public void clear() { mItems.clear(); }
-    public void setGroupCheckable(int g, boolean c, boolean e) { for (Item i : mItems) if (i.group == g) i.checkable = c; }
+    public void setGroupCheckable(int g, boolean c, boolean e) { mGroupExclusive.put(g, e); for (Item i : mItems) if (i.group == g) i.checkable = c; }
     public void setGroupVisible(int g, boolean v) { for (Item i : mItems) if (i.group == g) i.visible = v; }
     public void setGroupEnabled(int g, boolean e) { for (Item i : mItems) if (i.group == g) i.enabled = e; }
     public boolean hasVisibleItems() { for (Item i : mItems) if (i.visible) return true; return false; }
@@ -71,14 +111,14 @@ public class MenuImpl implements Menu, SubMenu, ContextMenu {
     public void close() {}
     public boolean performShortcut(int k, KeyEvent e, int f) { return false; }
     public boolean isShortcutKey(int k, KeyEvent e) { return false; }
-    public boolean performIdentifierAction(int id, int f) { MenuItem i = findItem(id); return i != null && ((Item) i).huskInvoke(); }
+    public boolean performIdentifierAction(int id, int f) { MenuItem i = findItem(id); return i != null && performItemAction((Item) i); }
     public void setQwertyMode(boolean q) {}
     public MenuImpl setHeaderTitle(int r) { mHeader = mContext.getText(r); return this; }
     public MenuImpl setHeaderTitle(CharSequence t) { mHeader = t; return this; }
-    public MenuImpl setHeaderIcon(int r) { return this; }
-    public MenuImpl setHeaderIcon(Drawable d) { return this; }
-    public MenuImpl setHeaderView(View v) { return this; }
-    public void clearHeader() { mHeader = null; }
+    public MenuImpl setHeaderIcon(int r) { mHeaderIcon = r == 0 ? null : mContext.getDrawable(r); return this; }
+    public MenuImpl setHeaderIcon(Drawable d) { mHeaderIcon = d; return this; }
+    public MenuImpl setHeaderView(View v) { mHeaderView = v; return this; }
+    public void clearHeader() { mHeader = null; mHeaderIcon = null; mHeaderView = null; }
     public MenuImpl setIcon(int r) { if (mParent != null) mParent.setIcon(r); return this; }
     public MenuImpl setIcon(Drawable d) { if (mParent != null) mParent.setIcon(d); return this; }
     public MenuItem getItem() { return mParent; }

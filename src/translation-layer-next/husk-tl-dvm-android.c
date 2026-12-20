@@ -13,7 +13,9 @@
 #include "husk-tl-dvm.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -273,32 +275,60 @@ NAT(N_packageName) { (void)self; (void)a; *ret = L(jstr(A.pkg)); return true; }
 NAT(N_screenWidth) { (void)self; (void)a; *ret = I(A.cfg.width); return true; }
 NAT(N_screenHeight) { (void)self; (void)a; *ret = I(A.cfg.height); return true; }
 /* The density every Java surface reports (Configuration, DisplayMetrics,
- * resource selection all read it here, so they cannot disagree). A
- * phone-shaped window (tall aspect, normal uiMode) whose host density would
- * make it a tablet -- smallestWidth >= 600dp -- is a density/window
- * mismatch, not a tablet: ES File Explorer locked its drawer open and
- * squeezed its content on exactly this. Floor the density so the smallest
- * width stays a phone's (<= 480dp). Television uiMode and squarer windows
- * (tablets, foldables) keep the host's density. */
-static float effective_density(void)
+ * resource selection all read it here, so they cannot disagree). A window
+ * whose host density would make it a tablet -- smallestWidth >= 600dp, the
+ * sw600dp / SCREENLAYOUT_SIZE_LARGE line every tablet判定 reads -- is a
+ * density/window mismatch, not a tablet, unless the window itself is
+ * tablet-shaped: ES File Explorer locked its drawer open and squeezed its
+ * content on exactly this. Floor the density so the smallest width stays a
+ * phone's (<= 480dp). Television uiMode keeps the host's density (a TV app
+ * is judged by uiMode, not by sw), and so does a genuinely tablet-shaped
+ * window: squarer than 5:3 with a short side of at least 1400px (iPad-class
+ * panels start at 1488px; no iPhone window's short side passes 1320px).
+ * The 1.0.23 guard required the tall aspect alone, so a squarer phone
+ * window -- ZC's small-window and split-screen shapes -- kept the host
+ * density and ES read a tablet's 645dp there. The sw test uses the same
+ * truncated dp arithmetic the Java side uses, so the guard and
+ * Configuration.smallestScreenWidthDp cannot disagree at the boundary. */
+enum density_guard { DG_NONE, DG_PHONE_FLOOR, DG_TELEVISION, DG_TABLET, DG_NO_SIZE };
+static float density_decision(enum density_guard *why)
 {
     float d = A.cfg.density > 0 ? A.cfg.density : 3.0f;
     int w = A.cfg.width, h = A.cfg.height;
-    if (w <= 0 || h <= 0) return d;
+    if (w <= 0 || h <= 0) { if (why) *why = DG_NO_SIZE; return d; }
     int mn = w < h ? w : h, mx = w > h ? w : h;
     int ui = A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1;
-    if (ui == 1 && mn * 5 < mx * 3 && mn / d >= 600.0f) d = mn / 480.0f;
-    return d;
+    float dd = (int)(d * 160 + 0.5f) / 160.0f;   /* the density the Java side derives from densityDpi */
+    int wdp = (int)(w / dd), hdp = (int)(h / dd);
+    int sw = wdp < hdp ? wdp : hdp;
+    if (sw < 600) { if (why) *why = DG_NONE; return d; }
+    if (ui != 1) { if (why) *why = DG_TELEVISION; return d; }
+    if (mn >= 1400 && mn * 5 >= mx * 3) { if (why) *why = DG_TABLET; return d; }
+    if (why) *why = DG_PHONE_FLOOR;
+    return mn / 480.0f;
 }
+static float effective_density(void) { return density_decision(NULL); }
 static void log_display(const char *when)
 {
-    float d = effective_density();
+    enum density_guard why;
+    float d = density_decision(&why);
+    float host = A.cfg.density > 0 ? A.cfg.density : 3.0f;
     int w = A.cfg.width, h = A.cfg.height;
-    int wdp = d > 0 ? (int)(w / d) : 0, hdp = d > 0 ? (int)(h / d) : 0;
+    int dpi = (int)(d * 160 + 0.5f);
+    float dd = dpi / 160.0f;   /* the density the Java side derives from densityDpi */
+    int wdp = dd > 0 ? (int)(w / dd) : 0, hdp = dd > 0 ? (int)(h / dd) : 0;
     int sw = wdp < hdp ? wdp : hdp;
+    int host_wdp = (int)(w / host), host_hdp = (int)(h / host);
+    int host_sw = host_wdp < host_hdp ? host_wdp : host_hdp;
     const char *size = sw >= 720 ? "xlarge" : sw >= 600 ? "large" : sw >= 320 ? "normal" : "small";
-    tl_log_line("display: %s %dx%d density %.2f (%ddpi) sw%ddp w%ddp h%ddp screenLayout %s uiMode %d",
-                when, w, h, d, (int)(d * 160), sw, wdp, hdp, size, A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1);
+    int mn = w < h ? w : h, mx = w > h ? w : h;
+    const char *lng = mx * 3 > mn * 5 ? "long" : "notlong";
+    const char *guard = why == DG_PHONE_FLOOR ? "phone-floor" : why == DG_TELEVISION ? "television"
+                      : why == DG_TABLET ? "tablet" : why == DG_NO_SIZE ? "no-size" : "none";
+    tl_log_line("display: %s %dx%d hostDensity %.2f density %.2f (%ddpi) sw%ddp hostSw%ddp w%ddp h%ddp screenLayout %s %s uiMode %d night %d orient %s guard %s",
+                when, w, h, host, d, dpi, sw, host_sw, wdp, hdp, size, lng,
+                A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1, A.cfg.night_mode ? 1 : 0,
+                w > h ? "land" : "port", guard);
 }
 NAT(N_density) { (void)self; (void)a; *ret = F(effective_density()); return true; }
 NAT(N_requestRender) { (void)self; (void)a; (void)ret; atomic_store(&A.render_requested, true); return true; }
@@ -547,6 +577,139 @@ NAT(N_startGL)
     return true;
 }
 
+/* The file natives behind Os.stat/lstat/readlink/symlink/link/chmod and
+ * ParcelFileDescriptor's pipes: the host's real answers, in guest terms. Paths resolve
+ * through the same mapping the bionic layer uses, a link's target is shown as the guest
+ * names it, and ownership is the app's (root's for the system's files), as the bionic
+ * stat reports -- a file manager acting on invented modes or owners corrupts what it
+ * touches. */
+const char *tl_path_resolve(const char *path, char *buf, size_t n);
+const char *tl_guest_path(const char *host, char *buf, size_t n);
+int tl_synth_open(const char *path);
+static bool mt128_path_is_system(const char *p)
+{
+    if (!p) return false;
+    if (!strncmp(p, "/proc/self", 10)) return false;
+    return !strncmp(p, "/system/", 8) || !strcmp(p, "/system") || !strncmp(p, "/apex/", 6) || !strncmp(p, "/vendor/", 8) ||
+           !strncmp(p, "/proc/", 6) || !strncmp(p, "/sys/", 5) || !strncmp(p, "/dev/", 5) || !strncmp(p, "/data/app/", 10);
+}
+NAT(N_fileStat)
+{
+    (void)self;
+    const char *path = tl_jni_string(a[0].l);
+    bool follow = a[1].z != 0;
+    jobj *arr = tl_jni_new_prim_array('J', 17);
+    arr->refs = 1u << 30;
+    int64_t *v = (int64_t *)arr->arr.data;
+    memset(v, 0, 17 * sizeof(int64_t));
+    if (!path) { v[0] = 2; *ret = L(arr); return true; }   /* ENOENT */
+    char b[1024];
+    struct stat st;
+    int r = follow ? stat(tl_path_resolve(path, b, sizeof(b)), &st) : lstat(tl_path_resolve(path, b, sizeof(b)), &st);
+    int e = errno;
+    if (r != 0) {
+        /* a file Husk synthesizes (/proc, /sys): its stat is the synthesized file's */
+        int sfd = tl_synth_open(path);
+        if (sfd >= 0) { r = fstat(sfd, &st); e = errno; close(sfd); }
+    }
+    if (r != 0) {
+        v[0] = tl_errno_to_guest(e);
+        tl_log_line("mt128: fileStat %s (%s) -> errno %lld", path, follow ? "stat" : "lstat", (long long)v[0]);
+        *ret = L(arr);
+        return true;
+    }
+    bool sys = mt128_path_is_system(path);
+    v[1] = (int64_t)st.st_dev; v[2] = (int64_t)st.st_ino; v[3] = st.st_mode; v[4] = st.st_nlink;
+    v[5] = sys ? 0 : TL_APP_UID; v[6] = sys ? 0 : TL_APP_UID;
+    v[7] = (int64_t)st.st_rdev; v[8] = st.st_size;
+    v[9] = st.st_atimespec.tv_sec; v[10] = st.st_atimespec.tv_nsec;
+    v[11] = st.st_mtimespec.tv_sec; v[12] = st.st_mtimespec.tv_nsec;
+    v[13] = st.st_ctimespec.tv_sec; v[14] = st.st_ctimespec.tv_nsec;
+    v[15] = st.st_blksize; v[16] = st.st_blocks;
+    static int stat_logs;
+    if (stat_logs < 20) { stat_logs++; tl_log_line("mt128: fileStat %s -> mode %#o size %lld", path, (unsigned)st.st_mode, (long long)st.st_size); }
+    *ret = L(arr);
+    return true;
+}
+NAT(N_fileReadlink)
+{
+    (void)self;
+    const char *path = tl_jni_string(a[0].l);
+    if (!path) { *ret = L(NULL); return true; }
+    if (!strcmp(path, "/proc/self/exe")) { *ret = L(jstr("/system/bin/app_process64")); return true; }
+    char b[1024], tmp[1024];
+    ssize_t r = readlink(tl_path_resolve(path, b, sizeof(b)), tmp, sizeof(tmp) - 1);
+    if (r < 0) {
+        tl_log_line("mt128: fileReadlink %s -> errno %d", path, tl_errno_to_guest(errno));
+        *ret = L(NULL);
+        return true;
+    }
+    tmp[r] = 0;
+    char g[1024];
+    const char *shown = tmp[0] == '/' ? tl_guest_path(tmp, g, sizeof(g)) : tmp;
+    *ret = L(jstr(shown));
+    return true;
+}
+NAT(N_fileSymlink)
+{
+    (void)self;
+    const char *target = tl_jni_string(a[0].l), *linkpath = tl_jni_string(a[1].l);
+    if (!target || !linkpath) { *ret = I(22); return true; }   /* EINVAL */
+    char x[1024], y[1024];
+    const char *t = target[0] == '/' ? tl_path_resolve(target, x, sizeof(x)) : target;
+    int r = symlink(t, tl_path_resolve(linkpath, y, sizeof(y)));
+    int e = r == 0 ? 0 : tl_errno_to_guest(errno);
+    tl_log_line("mt128: fileSymlink %s -> %s : errno %d", linkpath, target, e);
+    *ret = I(e);
+    return true;
+}
+NAT(N_fileLink)
+{
+    (void)self;
+    const char *oldpath = tl_jni_string(a[0].l), *newpath = tl_jni_string(a[1].l);
+    if (!oldpath || !newpath) { *ret = I(22); return true; }
+    char x[1024], y[1024];
+    int r = link(tl_path_resolve(oldpath, x, sizeof(x)), tl_path_resolve(newpath, y, sizeof(y)));
+    int e = r == 0 ? 0 : tl_errno_to_guest(errno);
+    tl_log_line("mt128: fileLink %s -> %s : errno %d", newpath, oldpath, e);
+    *ret = I(e);
+    return true;
+}
+NAT(N_fileChmod)
+{
+    (void)self;
+    const char *path = tl_jni_string(a[0].l);
+    if (!path) { *ret = I(22); return true; }
+    char b[1024];
+    int r = chmod(tl_path_resolve(path, b, sizeof(b)), (mode_t)(a[1].i & 07777));
+    int e = r == 0 ? 0 : tl_errno_to_guest(errno);
+    tl_log_line("mt128: fileChmod %s mode %#o : errno %d", path, (unsigned)(a[1].i & 07777), e);
+    *ret = I(e);
+    return true;
+}
+NAT(N_pipePair)
+{
+    (void)self; (void)a;
+    int fds[2];
+    if (pipe(fds) != 0) { tl_log_line("mt128: pipePair -> errno %d", tl_errno_to_guest(errno)); *ret = L(NULL); return true; }
+    jobj *arr = tl_jni_new_prim_array('I', 2);
+    arr->refs = 1u << 30;
+    memcpy(arr->arr.data, fds, sizeof(fds));
+    *ret = L(arr);
+    return true;
+}
+NAT(N_socketPair)
+{
+    (void)self; (void)a;
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) { tl_log_line("mt128: socketPair -> errno %d", tl_errno_to_guest(errno)); *ret = L(NULL); return true; }
+    jobj *arr = tl_jni_new_prim_array('I', 2);
+    arr->refs = 1u << 30;
+    memcpy(arr->arr.data, fds, sizeof(fds));
+    *ret = L(arr);
+    return true;
+}
+
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "log", "(ILjava/lang/String;Ljava/lang/String;)V", N_log },
     { "readAsset", "(Ljava/lang/String;)[B", N_readAsset },
@@ -590,6 +753,13 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_native[] = {
     { "hostLocation", "()[D", N_hostLocation },
     { "uiModeType", "()I", N_uiModeType },
     { "is24Hour", "()Z", N_is24Hour },
+    { "fileStat", "(Ljava/lang/String;Z)[J", N_fileStat },
+    { "fileReadlink", "(Ljava/lang/String;)Ljava/lang/String;", N_fileReadlink },
+    { "fileSymlink", "(Ljava/lang/String;Ljava/lang/String;)I", N_fileSymlink },
+    { "fileLink", "(Ljava/lang/String;Ljava/lang/String;)I", N_fileLink },
+    { "fileChmod", "(Ljava/lang/String;I)I", N_fileChmod },
+    { "pipePair", "()[I", N_pipePair },
+    { "socketPair", "()[I", N_socketPair },
     { NULL, NULL, NULL },
 };
 
@@ -1001,7 +1171,7 @@ static void *gl_main(void *arg)
     EGLContext ui = createContext(dpy, cfg, NULL, ui_attr), app = NULL;
     EGLSurface surf = createWindowSurface(dpy, cfg, tl_nwindow_get(), NULL);
     if (!ui || !surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: no GL context"); atomic_store(&A.gl_done, true); return NULL; }
-    if (swapInterval) swapInterval(dpy, 1);
+    if (swapInterval) swapInterval(dpy, 0);   /* the loop below paces itself to 60 Hz, so ANGLE need not also wait on display timing inside the swap (that wait holds a drawable out of the pool) (1.0.28 present-stall fix) */
     overlay ov = { 0 }, appov = { 0 }, appup = { 0 };
     ov_init(&ov);
     ov_init_flip(&appov, true);
@@ -1349,8 +1519,11 @@ bool tl_javaapp_stop(void)
     A.gl_started = false;
     A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL;
     pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
+    /* resetSession runs Java on this thread: only when the guest threads
+     * actually stopped. Against a wedged guest (blocked swap, stuck native)
+     * it could block on the locks that guest holds and wedge teardown too. */
     jvalue r;
-    if (tl_dvm_defines_class("husk/AppRunner")) tl_dvm_call_static("husk/AppRunner", "resetSession", "()V", NULL, &r);
+    if (ok && tl_dvm_defines_class("husk/AppRunner")) tl_dvm_call_static("husk/AppRunner", "resetSession", "()V", NULL, &r);
     atomic_store(&A.ended, false);
     atomic_store(&A.paused, false);
     atomic_store(&A.frames, 0);

@@ -275,6 +275,122 @@ static long b_recvfrom(int fd, void *p, size_t n, int flags, void *g, socklen_t 
 /* bionic's msghdr: 8-byte iovlen and controllen, and a pad after the 4-byte namelen. */
 typedef struct { void *name; uint32_t namelen; struct iovec *iov; size_t iovlen; void *control; size_t controllen; int flags; } guest_msghdr;
 
+/* Ancillary data crosses in both directions: the guest's cmsghdr is 16 bytes aligned
+ * to 8 (bionic's layout), the host's is its own, and the levels and types are numbered
+ * differently. SCM_RIGHTS carries descriptors -- the guest's descriptor numbers are the
+ * host's, one process -- so the payload copies across; a timestamp answers as both
+ * SCM_TIMESTAMP and SCM_TIMESTAMPNS, as Linux delivers it; credentials are rebuilt as
+ * Linux's ucred. What has no counterpart is dropped on the way out and skipped on the
+ * way in; descriptors that do not fit the guest's buffer are closed, as the kernel
+ * closes them, with MSG_CTRUNC set. */
+typedef struct { size_t cmsg_len; int cmsg_level; int cmsg_type; } guest_cmsghdr;
+#define G_CMSG_ALIGN(x) (((x) + 7) & ~(size_t)7)
+#define G_SOL_SOCKET 1
+#define G_SCM_RIGHTS 1
+#define G_SCM_CREDENTIALS 2
+#define G_SCM_TIMESTAMP 29
+#define G_SCM_TIMESTAMPNS 35
+static size_t cmsg_to_host(const guest_msghdr *g, char *buf, size_t cap)
+{
+    if (!g->control || !g->controllen) return 0;
+    size_t used = 0;
+    const char *p = (const char *)g->control, *end = p + g->controllen;
+    while (p + sizeof(guest_cmsghdr) <= end) {
+        const guest_cmsghdr *c = (const guest_cmsghdr *)p;
+        if (c->cmsg_len < sizeof(guest_cmsghdr) || p + c->cmsg_len > end) break;
+        const void *data = p + sizeof(guest_cmsghdr);
+        size_t dlen = c->cmsg_len - sizeof(guest_cmsghdr);
+        int level = -1, type = -1;
+        if (c->cmsg_level == G_SOL_SOCKET) {
+            if (c->cmsg_type == G_SCM_RIGHTS) { level = SOL_SOCKET; type = SCM_RIGHTS; }
+            else if (c->cmsg_type == G_SCM_TIMESTAMP) { level = SOL_SOCKET; type = SCM_TIMESTAMP; }
+            /* SCM_CREDENTIALS: the kernel fills the sender's credentials in itself */
+        } else if (c->cmsg_level == IPPROTO_IP) {
+            if (c->cmsg_type == 1) { level = IPPROTO_IP; type = IP_TOS; }
+            else if (c->cmsg_type == 2) { level = IPPROTO_IP; type = IP_TTL; }
+        }
+        if (level >= 0) {
+            size_t space = CMSG_SPACE(dlen);
+            if (used + space <= cap) {
+                struct cmsghdr *h = (struct cmsghdr *)(buf + used);
+                h->cmsg_level = level; h->cmsg_type = type; h->cmsg_len = CMSG_LEN(dlen);
+                memcpy(CMSG_DATA(h), data, dlen);
+                used += space;
+            }
+        }
+        p += G_CMSG_ALIGN(c->cmsg_len);
+    }
+    return used;
+}
+static void cmsg_from_host(struct msghdr *m, guest_msghdr *g)
+{
+    size_t cap = g->controllen;
+    char *out = (char *)g->control;
+    size_t used = 0;
+    int gflags = 0;
+    if (m->msg_flags & MSG_OOB) gflags |= 0x1;
+    if (m->msg_flags & MSG_TRUNC) gflags |= 0x20;
+    if (m->msg_flags & MSG_CTRUNC) gflags |= 0x8;
+    if (m->msg_flags & MSG_EOR) gflags |= 0x80;
+    if (out && cap) {
+        for (struct cmsghdr *h = CMSG_FIRSTHDR(m); h; h = CMSG_NXTHDR(m, h)) {
+            const void *data = CMSG_DATA(h);
+            size_t dlen = h->cmsg_len >= CMSG_LEN(0) ? h->cmsg_len - CMSG_LEN(0) : 0;
+            int gtype = -1, glevel = G_SOL_SOCKET;
+            char creds[12];
+            const void *gdata = data; size_t glen = dlen;
+            if (h->cmsg_level == SOL_SOCKET) {
+                if (h->cmsg_type == SCM_RIGHTS) gtype = G_SCM_RIGHTS;
+                else if (h->cmsg_type == SCM_TIMESTAMP) gtype = G_SCM_TIMESTAMP;
+                else if (h->cmsg_type == SCM_CREDS && dlen >= sizeof(struct cmsgcred)) {
+                    const struct cmsgcred *cc = (const struct cmsgcred *)data;
+                    int32_t u[3] = { (int32_t)cc->cmcred_pid, (int32_t)cc->cmcred_uid, TL_APP_UID };
+                    memcpy(creds, u, sizeof(u));
+                    gdata = creds; glen = sizeof(u); gtype = G_SCM_CREDENTIALS;
+                }
+            } else if (h->cmsg_level == IPPROTO_IP) {
+                glevel = IPPROTO_IP;
+                if (h->cmsg_type == IP_TOS) gtype = 1;
+                else if (h->cmsg_type == IP_TTL) gtype = 2;
+            }
+            if (gtype < 0) continue;
+            if (gtype == G_SCM_RIGHTS) {
+                size_t nfds = glen / sizeof(int);
+                size_t room = cap > used + sizeof(guest_cmsghdr) ? (cap - used - sizeof(guest_cmsghdr)) / sizeof(int) : 0;
+                if (nfds > room) {
+                    const int *fds = (const int *)gdata;
+                    for (size_t i = room; i < nfds; i++) close(fds[i]);
+                    glen = room * sizeof(int);
+                    gflags |= 0x8;   /* MSG_CTRUNC */
+                    if (!room) continue;
+                }
+            }
+            size_t need = sizeof(guest_cmsghdr) + G_CMSG_ALIGN(glen);
+            if (used + need > cap) { gflags |= 0x8; continue; }
+            guest_cmsghdr *c = (guest_cmsghdr *)(out + used);
+            c->cmsg_len = sizeof(guest_cmsghdr) + glen;
+            c->cmsg_level = glevel;
+            c->cmsg_type = gtype;
+            memcpy(out + used + sizeof(guest_cmsghdr), gdata, glen);
+            used += need;
+            if (gtype == G_SCM_TIMESTAMP && glen >= sizeof(struct timeval)) {
+                const struct timeval *tv = (const struct timeval *)gdata;
+                struct timespec ts = { tv->tv_sec, tv->tv_usec * 1000 };
+                size_t need2 = sizeof(guest_cmsghdr) + G_CMSG_ALIGN(sizeof(ts));
+                if (used + need2 <= cap) {
+                    guest_cmsghdr *c2 = (guest_cmsghdr *)(out + used);
+                    c2->cmsg_len = sizeof(guest_cmsghdr) + sizeof(ts);
+                    c2->cmsg_level = G_SOL_SOCKET;
+                    c2->cmsg_type = G_SCM_TIMESTAMPNS;
+                    memcpy(out + used + sizeof(guest_cmsghdr), &ts, sizeof(ts));
+                    used += need2;
+                }
+            }
+        }
+    }
+    g->controllen = used;
+    g->flags = gflags;
+}
 static long b_sendmsg(int fd, const guest_msghdr *g, int flags)
 {
     struct msghdr m; memset(&m, 0, sizeof(m));
@@ -285,7 +401,18 @@ static long b_sendmsg(int fd, const guest_msghdr *g, int flags)
         m.msg_name = &s;
     }
     m.msg_iov = g->iov; m.msg_iovlen = (int)g->iovlen;
-    TL_ERRNO_BEGIN(); long r = sendmsg(fd, &m, msg_flags_to_darwin(flags)); TL_ERRNO_END(); return r;
+    char *control = NULL;
+    if (g->control && g->controllen) {
+        size_t cap = g->controllen * 2 + 256;
+        control = malloc(cap);
+        if (control) {
+            m.msg_controllen = (socklen_t)cmsg_to_host(g, control, cap);
+            if (m.msg_controllen) m.msg_control = control;
+        }
+    }
+    TL_ERRNO_BEGIN(); long r = sendmsg(fd, &m, msg_flags_to_darwin(flags)); TL_ERRNO_END();
+    free(control);
+    return r;
 }
 static long b_recvmsg(int fd, guest_msghdr *g, int flags)
 {
@@ -293,14 +420,21 @@ static long b_recvmsg(int fd, guest_msghdr *g, int flags)
     struct sockaddr_storage s;
     if (g->name) { m.msg_name = &s; m.msg_namelen = sizeof(s); }
     m.msg_iov = g->iov; m.msg_iovlen = (int)g->iovlen;
+    char *control = NULL;
+    if (g->control && g->controllen) {
+        size_t cap = g->controllen * 2 + 256;
+        if (cap > 65536) cap = 65536;
+        control = malloc(cap);
+        if (control) { m.msg_control = control; m.msg_controllen = (socklen_t)cap; }
+    }
     TL_ERRNO_BEGIN();
     long r = recvmsg(fd, &m, msg_flags_to_darwin(flags));
     if (r >= 0) {
         if (g->name) g->namelen = sa_from_darwin((struct sockaddr *)&s, g->name, g->namelen);
-        g->controllen = 0;
-        g->flags = 0;
+        cmsg_from_host(&m, g);
     }
     TL_ERRNO_END();
+    free(control);
     return r;
 }
 /* sendmmsg / recvmmsg: Darwin has neither; one message at a time (QUIC and DNS libraries batch with them) */

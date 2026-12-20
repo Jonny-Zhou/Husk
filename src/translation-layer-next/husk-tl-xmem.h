@@ -36,6 +36,10 @@ extern "C" {
  */
 bool tl_xmem_open(size_t host_bytes, char *err, size_t errlen);
 
+/* Whether the region is open (a JIT mapping is held). Startup paths log this
+ * so a no-JIT start is distinguishable from a mapping that failed later. */
+bool tl_xmem_is_open(void);
+
 /*
  * Take `bytes` (rounded up to whole pages) from the region. `*rx` is where the
  * code will run and `*rw` is the same memory for writing; rw - rx is the same

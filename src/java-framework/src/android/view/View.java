@@ -1205,9 +1205,17 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setOnHoverListener(OnHoverListener l) { mOnHover = l; }
     public void setOnCapturedPointerListener(OnCapturedPointerListener l) {}
     public void setOnCreateContextMenuListener(OnCreateContextMenuListener l) { if (!mLongClickable) mLongClickable = true; mOnContextMenu = l; }
-    public void createContextMenu(ContextMenu m) {}
-    public boolean showContextMenu() { return false; }
-    public boolean showContextMenu(float x, float y) { return false; }
+    /** Extra info for the context menu (a list supplies the pressed position); the menu's items carry it to onContextItemSelected. */
+    protected ContextMenu.ContextMenuInfo getContextMenuInfo() { return null; }
+    public void createContextMenu(ContextMenu m) {
+        ContextMenu.ContextMenuInfo info = getContextMenuInfo();
+        if (m instanceof husk.MenuImpl) ((husk.MenuImpl) m).setCurrentMenuInfo(info);
+        if (mOnContextMenu != null) mOnContextMenu.onCreateContextMenu(m, this, info);
+        onCreateContextMenu(m);
+    }
+    public boolean showContextMenu() { return mParent != null && mParent.showContextMenuForChild(this); }
+    public boolean showContextMenu(float x, float y) { return mParent != null && mParent.showContextMenuForChild(this, x, y); }
+    public boolean showContextMenuForChild(View original, float x, float y) { return mParent != null && mParent.showContextMenuForChild(original, x, y); }
     public void setOnDragListener(OnDragListener l) { mOnDrag = l; }
     public boolean startDrag(android.content.ClipData d, DragShadowBuilder s, Object local, int flags) { return false; }
     public final boolean startDragAndDrop(android.content.ClipData d, DragShadowBuilder s, Object local, int flags) { return false; }

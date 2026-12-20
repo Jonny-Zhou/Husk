@@ -65,35 +65,140 @@ public final class DocumentsContract {
     public static android.net.Uri buildSearchDocumentsUri(java.lang.String p0, java.lang.String p1, java.lang.String p2) { return base(p0).appendPath("root").appendPath(p1).appendPath("search").appendQueryParameter("query", p2).build(); }
     public static android.net.Uri buildTrashDocumentsUri(java.lang.String p0) { return base(p0).appendPath("trash").build(); }
     public static android.net.Uri buildTreeDocumentUri(java.lang.String p0, java.lang.String p1) { return base(p0).appendPath("tree").appendPath(p1).build(); }
-    public static android.net.Uri copyDocument(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2) { return null; }
-    public static android.net.Uri createDocument(android.content.ContentResolver p0, android.net.Uri p1, java.lang.String p2, java.lang.String p3) { return null; }
-    public static android.content.IntentSender createWebLinkIntent(android.content.ContentResolver p0, android.net.Uri p1, android.os.Bundle p2) { return null; }
-    public static boolean deleteDocument(android.content.ContentResolver p0, android.net.Uri p1) { return false; }
-    public static void ejectRoot(android.content.ContentResolver p0, android.net.Uri p1) {}
-    public static android.provider.DocumentsContract.Path findDocumentPath(android.content.ContentResolver p0, android.net.Uri p1) { return null; }
+    public static android.net.Uri copyDocument(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        in.putParcelable(EXTRA_PARENT_URI, p2);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_COPY_DOCUMENT, null, in);
+        return out != null ? out.getParcelable(EXTRA_URI) : null;
+    }
+    public static android.net.Uri createDocument(android.content.ContentResolver p0, android.net.Uri p1, java.lang.String p2, java.lang.String p3) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        in.putString(Document.COLUMN_MIME_TYPE, p2);
+        in.putString(Document.COLUMN_DISPLAY_NAME, p3);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_CREATE_DOCUMENT, null, in);
+        return out != null ? out.getParcelable(EXTRA_URI) : null;
+    }
+    public static android.content.IntentSender createWebLinkIntent(android.content.ContentResolver p0, android.net.Uri p1, android.os.Bundle p2) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        if (p2 != null) in.putBundle(EXTRA_OPTIONS, p2);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_CREATE_WEB_LINK_INTENT, null, in);
+        return out != null ? out.getParcelable(EXTRA_RESULT) : null;
+    }
+    public static boolean deleteDocument(android.content.ContentResolver p0, android.net.Uri p1) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_DELETE_DOCUMENT, null, in);
+        return out != null && out.getBoolean(EXTRA_RESULT);
+    }
+    public static void ejectRoot(android.content.ContentResolver p0, android.net.Uri p1) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        p0.call(p1.getAuthority(), METHOD_EJECT_ROOT, null, in);
+    }
+    public static android.provider.DocumentsContract.Path findDocumentPath(android.content.ContentResolver p0, android.net.Uri p1) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        if (isTreeUri(p1)) in.putParcelable(EXTRA_PARENT_URI, buildDocumentUri(p1.getAuthority(), getTreeDocumentId(p1)));
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_FIND_DOCUMENT_PATH, null, in);
+        return out != null ? out.getParcelable(EXTRA_RESULT) : null;
+    }
     public static java.lang.String getDocumentId(android.net.Uri p0) { java.util.List<String> s = p0.getPathSegments(); if (s.size() >= 2 && "document".equals(s.get(0))) return s.get(1); if (s.size() >= 4 && "tree".equals(s.get(0)) && "document".equals(s.get(2))) return s.get(3); throw new IllegalArgumentException("Invalid URI: " + p0); }
-    public static android.os.Bundle getDocumentMetadata(android.content.ContentResolver p0, android.net.Uri p1) { return null; }
-    public static android.graphics.Bitmap getDocumentThumbnail(android.content.ContentResolver p0, android.net.Uri p1, android.graphics.Point p2, android.os.CancellationSignal p3) { return null; }
-    public static java.lang.String[] getHandledQueryArguments(android.os.Bundle p0) { return null; }
+    public static android.os.Bundle getDocumentMetadata(android.content.ContentResolver p0, android.net.Uri p1) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        return p0.call(p1.getAuthority(), METHOD_GET_DOCUMENT_METADATA, null, in);
+    }
+    public static android.graphics.Bitmap getDocumentThumbnail(android.content.ContentResolver p0, android.net.Uri p1, android.graphics.Point p2, android.os.CancellationSignal p3) {
+        try (android.content.res.AssetFileDescriptor fd = p0.openTypedAssetFileDescriptor(p1, "image/*", null)) {
+            if (fd == null) return null;
+            android.graphics.Bitmap b = android.graphics.BitmapFactory.decodeFileDescriptor(fd.getFileDescriptor());
+            if (b != null && p2 != null && (b.getWidth() > p2.x || b.getHeight() > p2.y)) {
+                float scale = Math.min((float) p2.x / b.getWidth(), (float) p2.y / b.getHeight());
+                return android.graphics.Bitmap.createScaledBitmap(b, Math.max(1, Math.round(b.getWidth() * scale)), Math.max(1, Math.round(b.getHeight() * scale)), true);
+            }
+            return b;
+        } catch (Exception e) { return null; }
+    }
+    public static java.lang.String[] getHandledQueryArguments(android.os.Bundle p0) {
+        if (p0 == null) return new java.lang.String[0];
+        java.util.ArrayList<java.lang.String> handled = new java.util.ArrayList<>();
+        for (java.lang.String k : new java.lang.String[] { QUERY_ARG_MIME_TYPES, QUERY_ARG_DISPLAY_NAME, QUERY_ARG_FILE_SIZE_OVER, QUERY_ARG_LAST_MODIFIED_AFTER, QUERY_ARG_EXCLUDE_MEDIA })
+            if (p0.containsKey(k)) handled.add(k);
+        return handled.toArray(new java.lang.String[0]);
+    }
     public static java.lang.String getRootId(android.net.Uri p0) { java.util.List<String> s = p0.getPathSegments(); if (s.size() >= 2 && "root".equals(s.get(0))) return s.get(1); throw new IllegalArgumentException("Invalid URI: " + p0); }
     public static java.lang.String getSearchDocumentsQuery(android.net.Uri p0) { return p0.getQueryParameter("query"); }
     public static java.lang.String getSearchDocumentsQuery(android.os.Bundle p0) { return null; }
     public static java.lang.String getTreeDocumentId(android.net.Uri p0) { java.util.List<String> s = p0.getPathSegments(); if (s.size() >= 2 && "tree".equals(s.get(0))) return s.get(1); throw new IllegalArgumentException("Invalid URI: " + p0); }
-    public static boolean isChildDocument(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2) { return false; }
+    public static boolean isChildDocument(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        in.putParcelable(EXTRA_TARGET_URI, p2);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_IS_CHILD_DOCUMENT, null, in);
+        return out != null && out.getBoolean(EXTRA_RESULT);
+    }
     public static boolean isContentUri(android.net.Uri p0) { return p0 != null && "content".equals(p0.getScheme()); }
     public static boolean isDocumentUri(android.content.Context p0, android.net.Uri p1) { if (!isContentUri(p1)) return false; java.util.List<String> s = p1.getPathSegments(); return (s.size() == 2 && "document".equals(s.get(0))) || (s.size() == 4 && "tree".equals(s.get(0)) && "document".equals(s.get(2))); }
-    public static boolean isManageMode(android.net.Uri p0) { return false; }
+    public static boolean isManageMode(android.net.Uri p0) { return p0 != null && "true".equals(p0.getQueryParameter("manage")); }
     public static boolean isRootUri(android.content.Context p0, android.net.Uri p1) { if (!isContentUri(p1)) return false; java.util.List<String> s = p1.getPathSegments(); return s.size() == 2 && "root".equals(s.get(0)); }
     public static boolean isRootsUri(android.content.Context p0, android.net.Uri p1) { if (!isContentUri(p1)) return false; java.util.List<String> s = p1.getPathSegments(); return s.size() == 1 && "root".equals(s.get(0)); }
     public static boolean isTreeUri(android.net.Uri p0) { java.util.List<String> s = p0.getPathSegments(); return s.size() >= 2 && "tree".equals(s.get(0)); }
-    public static boolean matchSearchQueryArguments(android.os.Bundle p0, java.lang.String p1, java.lang.String p2, long p3, long p4) { return false; }
-    public static android.net.Uri moveDocument(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2, android.net.Uri p3) { return null; }
+    public static boolean matchSearchQueryArguments(android.os.Bundle p0, java.lang.String p1, java.lang.String p2, long p3, long p4) {
+        if (p0 == null) return true;
+        java.lang.String[] mimes = p0.getStringArray(QUERY_ARG_MIME_TYPES);
+        if (mimes != null && mimes.length > 0) {
+            boolean hit = false;
+            for (java.lang.String m : mimes) if (m != null && p1 != null && (m.equals("*/*") || m.equals(p1) || (m.endsWith("/*") && p1.startsWith(m.substring(0, m.length() - 1))))) hit = true;
+            if (!hit) return false;
+        }
+        java.lang.String name = p0.getString(QUERY_ARG_DISPLAY_NAME);
+        if (name != null && (p2 == null || !p2.toLowerCase(java.util.Locale.ROOT).contains(name.toLowerCase(java.util.Locale.ROOT)))) return false;
+        long sizeOver = p0.getLong(QUERY_ARG_FILE_SIZE_OVER, -1);
+        if (sizeOver >= 0 && p3 <= sizeOver) return false;
+        long after = p0.getLong(QUERY_ARG_LAST_MODIFIED_AFTER, -1);
+        if (after >= 0 && p4 <= after) return false;
+        return true;
+    }
+    public static android.net.Uri moveDocument(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2, android.net.Uri p3) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        in.putParcelable(EXTRA_PARENT_URI, p2);
+        in.putParcelable(EXTRA_TARGET_URI, p3);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_MOVE_DOCUMENT, null, in);
+        return out != null ? out.getParcelable(EXTRA_URI) : null;
+    }
     public static android.content.res.AssetFileDescriptor openImageThumbnail(java.io.File p0) { return null; }
-    public static boolean removeDocument(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2) { return false; }
-    public static android.net.Uri renameDocument(android.content.ContentResolver p0, android.net.Uri p1, java.lang.String p2) { return null; }
-    public static android.net.Uri restoreDocumentFromTrash(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2) { return null; }
-    public static android.net.Uri setManageMode(android.net.Uri p0) { return null; }
-    public static android.net.Uri trashDocument(android.content.ContentResolver p0, android.net.Uri p1) { return null; }
+    public static boolean removeDocument(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        in.putParcelable(EXTRA_PARENT_URI, p2);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_REMOVE_DOCUMENT, null, in);
+        return out != null && out.getBoolean(EXTRA_RESULT);
+    }
+    public static android.net.Uri renameDocument(android.content.ContentResolver p0, android.net.Uri p1, java.lang.String p2) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        in.putString(Document.COLUMN_DISPLAY_NAME, p2);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_RENAME_DOCUMENT, null, in);
+        return out != null ? out.getParcelable(EXTRA_URI) : null;
+    }
+    public static android.net.Uri restoreDocumentFromTrash(android.content.ContentResolver p0, android.net.Uri p1, android.net.Uri p2) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        in.putParcelable(EXTRA_PARENT_URI, p2);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_RESTORE_DOCUMENT_FROM_TRASH, null, in);
+        return out != null ? out.getParcelable(EXTRA_URI) : null;
+    }
+    public static android.net.Uri setManageMode(android.net.Uri p0) { return p0 != null ? p0.buildUpon().appendQueryParameter("manage", "true").build() : null; }
+    public static android.net.Uri trashDocument(android.content.ContentResolver p0, android.net.Uri p1) {
+        android.os.Bundle in = new android.os.Bundle();
+        in.putParcelable(EXTRA_URI, p1);
+        android.os.Bundle out = p0.call(p1.getAuthority(), METHOD_TRASH_DOCUMENT, null, in);
+        return out != null ? out.getParcelable(EXTRA_URI) : null;
+    }
     protected DocumentsContract() {}
     public static final class Document {
         private final java.util.HashMap<String, Object> huskProps = new java.util.HashMap<>();
@@ -126,8 +231,14 @@ public final class DocumentsContract {
         public static final java.lang.String MIME_TYPE_DIR = "vnd.android.document/directory";
         protected Document() {}
     }
-    public static abstract class Path implements android.os.Parcelable {
-        protected Path() {}
+    public static final class Path implements android.os.Parcelable {
+        private final java.lang.String mRootId;
+        private final java.util.List<java.lang.String> mPath;
+        public Path(java.lang.String rootId, java.util.List<java.lang.String> path) { mRootId = rootId; mPath = path != null ? path : new java.util.ArrayList<>(); }
+        public java.lang.String getRootId() { return mRootId; }
+        public java.util.List<java.lang.String> getPath() { return mPath; }
+        public int describeContents() { return 0; }
+        public void writeToParcel(android.os.Parcel p0, int p1) {}
     }
     public static final class Root {
         private final java.util.HashMap<String, Object> huskProps = new java.util.HashMap<>();

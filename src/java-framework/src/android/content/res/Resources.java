@@ -40,7 +40,7 @@ public class Resources {
         mMetrics.setToDefaults();
         if (m != null) mMetrics.setTo(m);
         /* a configuration given here overrides the device's only where it says something (Android's updateFrom) */
-        if (c != null) { mConfig.updateFrom(c); mOverride = new Configuration(c); }
+        if (c != null) { mConfig.updateFrom(c); captureOverride(c); }
         mCfgW = husk.Native.screenWidth(); mCfgH = husk.Native.screenHeight(); mCfgD = husk.Native.density();
         updateCfg();
         loadTables();
@@ -48,20 +48,62 @@ public class Resources {
     private Configuration mOverride;
     private int mCfgW = -1, mCfgH = -1;
     private float mCfgD = -1;
+    /* An override configuration is usually a copy of the then-current device
+     * configuration with one field changed (a locale, a font scale). Its size
+     * and density fields are copies, not intent: kept whole, a later refresh
+     * would reapply the launch moment's smallestWidth over the resized
+     * window's -- the stale 645dp ES File Explorer locked its drawer on.
+     * Fields that merely repeat the device's own are dropped (0 = undefined
+     * to updateFrom); fields that differ from the device are the intent and
+     * stay. */
+    private int mOverrideLayout, mOverrideLayoutMask;
+    private void captureOverride(Configuration c) {
+        Configuration o = new Configuration(c);
+        Configuration dev = Configuration.huskDevice();
+        if (o.screenWidthDp == dev.screenWidthDp) o.screenWidthDp = 0;
+        if (o.screenHeightDp == dev.screenHeightDp) o.screenHeightDp = 0;
+        if (o.smallestScreenWidthDp == dev.smallestScreenWidthDp) o.smallestScreenWidthDp = 0;
+        if (o.densityDpi == dev.densityDpi) o.densityDpi = 0;
+        if (o.orientation == dev.orientation) o.orientation = 0;
+        if (o.uiMode == dev.uiMode) o.uiMode = 0;
+        /* screenLayout's size/long/round groups move together through
+         * updateFrom (any defined non-layoutdir bit reapplies them all), so
+         * they cannot ride the delta: a group that differs from the device's
+         * is intent and is kept aside to reapply over the fresh device
+         * layout; a group that merely repeats the device's follows the
+         * window. The delta itself keeps only the layout direction. */
+        for (int mask : new int[] { Configuration.SCREENLAYOUT_SIZE_MASK, Configuration.SCREENLAYOUT_LONG_MASK, Configuration.SCREENLAYOUT_ROUND_MASK }) {
+            if ((o.screenLayout & mask) != (dev.screenLayout & mask)) {
+                mOverrideLayoutMask |= mask;
+                mOverrideLayout |= o.screenLayout & mask;
+            }
+        }
+        o.screenLayout &= Configuration.SCREENLAYOUT_LAYOUTDIR_MASK;
+        mOverride = o;
+    }
     /* The configuration is the surface's, not the launch moment's: a window
      * resized after this Resources was made (ZC windows resize; the launch
      * size can be the full screen's) must not leave a stale smallestWidth
      * behind -- ES File Explorer read a tablet's 645dp from a launch-size
-     * snapshot and locked its drawer open in a phone window. */
+     * snapshot and locked its drawer open in a phone window. Every resource
+     * lookup funnels through huskValue/huskBag, so the refresh runs there
+     * too, not only on the getters: a layout inflated after a resize must
+     * not pick its sw600dp variant from the pre-resize configuration. */
     private void refreshConfigIfNeeded() {
         int w = husk.Native.screenWidth(), h = husk.Native.screenHeight();
         float d = husk.Native.density();
         if (w == mCfgW && h == mCfgH && d == mCfgD) return;
         mCfgW = w; mCfgH = h; mCfgD = d;
         mConfig.setTo(Configuration.huskDevice());
-        if (mOverride != null) mConfig.updateFrom(mOverride);
+        if (mOverride != null) {
+            mConfig.updateFrom(mOverride);
+            if (mOverrideLayoutMask != 0)
+                mConfig.screenLayout = (mConfig.screenLayout & ~mOverrideLayoutMask) | mOverrideLayout;
+        }
         mMetrics.setToDefaults();
         updateCfg();
+        mDrawableCache.clear(); mColorCache.clear();
+        if (mBags != null) mBags.clear();
     }
     private void updateCfg() {
         // Android's ResourcesImpl: the configuration's density is the metrics' density. A Resources made with a fresh DisplayMetrics
@@ -69,11 +111,12 @@ public class Resources {
         if (mConfig.densityDpi != Configuration.DENSITY_DPI_UNDEFINED) {
             mMetrics.densityDpi = mConfig.densityDpi;
             mMetrics.density = mConfig.densityDpi * DisplayMetrics.DENSITY_DEFAULT_SCALE;
-            if (mMetrics.scaledDensity == 0) mMetrics.scaledDensity = mMetrics.density;
+            mMetrics.scaledDensity = mMetrics.density * (mConfig.fontScale > 0 ? mConfig.fontScale : 1f);
         }
         String lang = mConfig.locale != null ? mConfig.locale.getLanguage() : "en", country = mConfig.locale != null ? mConfig.locale.getCountry() : "US";
         mCfg = new ResTable.Config(lang, country, mConfig.screenWidthDp, mConfig.screenHeightDp, mMetrics.densityDpi,
-                                   (mConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES, android.os.Build.VERSION.SDK_INT);
+                                   (mConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES, android.os.Build.VERSION.SDK_INT,
+                                   mConfig.screenLayout);
     }
     private static void loadTables() {
         synchronized (sLock) {
@@ -104,7 +147,12 @@ public class Resources {
         if (c != null) mConfig.updateFrom(c);
         if (m != null) mMetrics.setTo(m);
         updateCfg();
+        /* The configuration just applied is the surface's current one (the
+         * ViewRoot resize path passes huskDevice()): record the surface so
+         * the lazy refresh does not immediately rebuild over it. */
+        mCfgW = husk.Native.screenWidth(); mCfgH = husk.Native.screenHeight(); mCfgD = husk.Native.density();
         mDrawableCache.clear(); mColorCache.clear();
+        if (mBags != null) mBags.clear();
     }
     public final void flushLayoutCache() {}
     public ResTable.Config huskConfig() { return mCfg; }
@@ -112,6 +160,7 @@ public class Resources {
     // ---- raw lookups
     /** The entry's value, references followed (when resolveRefs), into out; false when there is none. */
     public boolean huskValue(int id, TypedValue out, boolean resolveRefs) {
+        refreshConfigIfNeeded();
         for (int depth = 0; depth < 20; depth++) {
             ResTable t = table(id);
             ResTable.Entry e = t.find(id, mCfg);
@@ -138,6 +187,7 @@ public class Resources {
     private static final ThreadLocal<java.util.HashSet<Integer>> sBagBusy = ThreadLocal.withInitial(java.util.HashSet::new);
     public Bag huskBag(int id) {
         if (id == 0) return null;
+        refreshConfigIfNeeded();
         HashMap<Integer, Bag> cache = bagCache();
         Bag cached = cache.get(id);
         if (cached != null) return cached;

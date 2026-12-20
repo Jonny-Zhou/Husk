@@ -175,6 +175,10 @@ enum HuskLog {
         }
         NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: nil) { _ in
             HuskLog.markCleanExit("willTerminate")
+            // Termination must not wait on atexit handlers or static
+            // destructors: a wedged guest (blocked swap, stuck native) gets
+            // no chance to hold the process open past the host's close.
+            Darwin._exit(0)
         }
         replayPreviousNativeLog()
     }

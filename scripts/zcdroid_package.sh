@@ -31,7 +31,11 @@ done
 BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")"
 [ "$BID" = "com.jonny.zcdroid" ] || { echo "  WRONG    bundle id $BID" >&2; rc=1; }
 VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")"
-[ "$VER" = "1.0.27" ] || { echo "  WRONG    version $VER" >&2; rc=1; }
+[ "$VER" = "1.0.28" ] || { echo "  WRONG    version $VER" >&2; rc=1; }
+CONTRACT="$(/usr/libexec/PlistBuddy -c "Print :ZCDroidContractVersion" "$PLIST" 2>/dev/null || true)"
+[ "$CONTRACT" = "1" ] || { echo "  WRONG    contract version $CONTRACT" >&2; rc=1; }
+MINHOST="$(/usr/libexec/PlistBuddy -c "Print :ZCDroidMinHostVersion" "$PLIST" 2>/dev/null || true)"
+[ "$MINHOST" = "2.0.0.25" ] || { echo "  WRONG    min host version $MINHOST" >&2; rc=1; }
 EXE="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")"
 [ -f "$APP/$EXE" ] || { echo "  MISSING  executable $EXE" >&2; rc=1; }
 for f in "Frameworks/libANGLE-shared.dylib" "Frameworks/MoltenVK.framework/MoltenVK" \
@@ -75,7 +79,17 @@ for rel in paths:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     files.append({"path": rel, "sha256": h.hexdigest(), "size": os.path.getsize(p)})
-manifest = {"version": "1.0.27", "files": files}
+# Compatibility surface (1.0.28): build + contract + host floor ride in the
+# manifest so the host can judge an installed core without launching it.
+# contractVersion is the launch-contract version (ZCDroidCompat in
+# ZCDroidApp.swift); minHostVersion is the hard floor (a host below it must
+# not install or launch this core); recommendedHostVersion is the soft
+# floor (below it the core runs degraded). The same fields are emitted for
+# the Source repo's ZCDroid/core/version.json by the report step below —
+# see scripts/zcdroid_version_template.json for the full spec.
+manifest = {"version": "1.0.28", "build": 29, "contractVersion": 1,
+            "minHostVersion": "2.0.0.25", "recommendedHostVersion": "2.0.0.44",
+            "files": files}
 with open(os.path.join(app, "core-manifest.json"), "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
@@ -129,10 +143,14 @@ with zipfile.ZipFile(ipa) as z:
     info = plistlib.loads(z.read(APP + "Info.plist"))
     if info.get("CFBundleIdentifier") != "com.jonny.zcdroid":
         fail(f"bundle id {info.get('CFBundleIdentifier')}")
-    if info.get("CFBundleShortVersionString") != "1.0.27":
+    if info.get("CFBundleShortVersionString") != "1.0.28":
         fail(f"version {info.get('CFBundleShortVersionString')}")
-    if info.get("CFBundleVersion") != "28":
+    if info.get("CFBundleVersion") != "29":
         fail(f"build {info.get('CFBundleVersion')}")
+    if info.get("ZCDroidContractVersion") != 1:
+        fail(f"contract version {info.get('ZCDroidContractVersion')}")
+    if info.get("ZCDroidMinHostVersion") != "2.0.0.25":
+        fail(f"min host version {info.get('ZCDroidMinHostVersion')}")
     if info.get("CFBundleExecutable") != "ZCDroid":
         fail(f"executable {info.get('CFBundleExecutable')}")
     for required in ("ZCDroid", "Frameworks/libANGLE-shared.dylib",
@@ -146,8 +164,16 @@ with zipfile.ZipFile(ipa) as z:
         if APP + required not in names:
             fail(f"missing {required}")
     manifest = json.loads(z.read(APP + "core-manifest.json"))
-    if manifest.get("version") != "1.0.27":
+    if manifest.get("version") != "1.0.28":
         fail(f"manifest version {manifest.get('version')}")
+    if manifest.get("build") != 29:
+        fail(f"manifest build {manifest.get('build')}")
+    if manifest.get("contractVersion") != 1:
+        fail(f"manifest contractVersion {manifest.get('contractVersion')}")
+    if manifest.get("minHostVersion") != "2.0.0.25":
+        fail(f"manifest minHostVersion {manifest.get('minHostVersion')}")
+    if manifest.get("recommendedHostVersion") != "2.0.0.44":
+        fail(f"manifest recommendedHostVersion {manifest.get('recommendedHostVersion')}")
     entries = {e["path"]: e for e in manifest["files"]}
     DATA_FILES = ("java-runtime/husk-framework.dex",
                   "java-runtime/husk-framework-core.dex",
@@ -171,10 +197,10 @@ print("publish gate OK: bundle identity, ANGLE/MoltenVK, dex match, data-file ma
 PY
 
 echo "==> report"
-python3 - "$SAPP" "$OUT" "$EXE" >> "$REPORT" <<'PY'
-import hashlib, os, sys
+python3 - "$SAPP" "$OUT" "$EXE" "$ROOT/build/zcdroid-version.json" >> "$REPORT" <<'PY'
+import hashlib, json, os, sys
 
-app, ipa, exe = sys.argv[1], sys.argv[2], sys.argv[3]
+app, ipa, exe, version_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def size(p):
     if os.path.isfile(p):
@@ -203,6 +229,29 @@ with open(ipa, "rb") as f:
         h.update(chunk)
 print(f"ipa_bytes: {os.path.getsize(ipa)}")
 print(f"ipa_sha256: {h.hexdigest()}")
+# The Source repo's ZCDroid/core/version.json content for this build
+# (1.0.28): emitted here so size/SHA always describe the packaged IPA,
+# never a hand-copied number. The integrator copies this file to the
+# Source repo unchanged. Field spec: scripts/zcdroid_version_template.json.
+# Update rule the host must apply: an update exists only when
+# (latest, build) is strictly newer than the installed core's
+# (version, build) — numeric dotted compare, build breaks a version tie;
+# equal or lower is never an update (no downgrade prompts).
+fragment = {
+    "latest": "1.0.28",
+    "build": 29,
+    "contractVersion": 1,
+    "minHostVersion": "2.0.0.25",
+    "recommendedHostVersion": "2.0.0.44",
+    "ipa": os.path.basename(ipa),
+    "size": os.path.getsize(ipa),
+    "sha256": h.hexdigest(),
+}
+os.makedirs(os.path.dirname(version_json), exist_ok=True)
+with open(version_json, "w") as f:
+    json.dump(fragment, f, indent=2)
+    f.write("\n")
+print("version_json: " + json.dumps(fragment))
 PY
 report "ipa_path: $(basename "$OUT")"
 cat "$REPORT"

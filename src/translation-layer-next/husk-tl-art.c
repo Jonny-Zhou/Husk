@@ -24,6 +24,7 @@
 #include "husk-tl-dvm-internal.h"
 #include "husk-tl-gap.h"
 #include "husk-tl-ld.h"
+#include "husk-tl-xmem.h"
 
 void tl_log_line(const char *fmt, ...);
 bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret);
@@ -481,8 +482,48 @@ void tl_quick_bridge_c(uint64_t *gp, uint64_t *stack_args)
     double *fp = (double *)(gp + 8);
     tl_art_method *h = (tl_art_method *)(uintptr_t)gp[0];
     dvm_method *impl = tl_art_is_method_header(h) ? tl_art_resolve_header(h) : NULL;
+    void *backup = NULL;
+    if (!impl && h && !((uintptr_t)h & 7)) {
+        /* A hook framework's backup header: a copied ArtMethod outside our
+           ranges, entered through the bridge entry it copied (Matrix
+           JniHook's trampoline calls the backup's entry point with the
+           backup in x0). Validate the copy against its own declaring class
+           and dex index, then run the original implementation from the
+           copy: dispatching through the live header would recurse into the
+           hook, and rejecting the copy silently zeroes every hooked native
+           (the work the native was to do never happens, and a Java caller
+           waiting on its effects blocks for good). */
+        long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0) page = 16384;
+        uintptr_t base = (uintptr_t)h & ~(uintptr_t)(page - 1);
+        char vec = 0;
+        if (mincore((void *)base, (size_t)page, &vec) == 0 && (vec & 1)) {
+            tl_art_method copy;
+            memcpy(&copy, h, sizeof(copy));
+            if (copy.entry == (void *)tl_quick_jni_bridge || copy.entry == (void *)tl_quick_interp_bridge) {
+                jobj *mirror = tl_expand(copy.declaring_class);
+                impl = mirror ? tl_art_method_from_copy(h, mirror, copy.dex_method_index) : NULL;
+                if (impl) backup = h;
+            }
+        }
+    }
     if (!impl) {
-        tl_log_line("art: quick bridge entered with no method (header %p)", (void *)h);
+        /* name what was entered with, so a rejected header is identifiable
+           from the log alone (entry/data/idx of the copy, when readable) */
+        tl_art_method copy;
+        bool readable = false;
+        if (h && !((uintptr_t)h & 7)) {
+            long page = sysconf(_SC_PAGESIZE);
+            if (page <= 0) page = 16384;
+            uintptr_t base = (uintptr_t)h & ~(uintptr_t)(page - 1);
+            char vec = 0;
+            if (mincore((void *)base, (size_t)page, &vec) == 0 && (vec & 1)) { memcpy(&copy, h, sizeof(copy)); readable = true; }
+        }
+        if (readable)
+            tl_log_line("art: quick bridge entered with no method (header %p entry=%p data=%p idx=%u dc=%u)",
+                        (void *)h, copy.entry, copy.data, copy.dex_method_index, copy.declaring_class);
+        else
+            tl_log_line("art: quick bridge entered with no method (header %p, unreadable)", (void *)h);
         gp[0] = 0;
         fp[0] = 0;
         return;
@@ -515,7 +556,14 @@ void tl_quick_bridge_c(uint64_t *gp, uint64_t *stack_args)
     }
     jvalue ret;
     ret.j = 0;
-    bool ok = dvm_call(impl, self, params, &ret);
+    bool ok;
+    if (backup) {
+        bool dvm_call_backup(dvm_method *, void *, jobj *, const jvalue *, jvalue *);
+        static _Atomic int shown;
+        if (atomic_fetch_add(&shown, 1) < 20)
+            tl_log_line("art: quick bridge backup %s.%s%s -> original", impl->cls->name, impl->name, impl->sig);
+        ok = dvm_call_backup(impl, backup, self, params, &ret);
+    } else ok = dvm_call(impl, self, params, &ret);
     if (!ok) { gp[0] = 0; fp[0] = 0; return; }
     switch (impl->shorty[0]) {
     case 'F': { union { double d; uint64_t u; } v = { .u = (uint32_t)ret.i }; fp[0] = v.d; break; }
@@ -607,6 +655,26 @@ bool tl_quick_call(void *entry, tl_art_method *h, dvm_method *m, jobj *self, con
     (void)entry; (void)h;
     return dvm_call(m, self, params, ret);
 #else
+    /* A foreign entry (a hook framework's trampoline) that re-enters this
+       same (header, entry) dispatch on this thread without unwinding is a
+       cycle -- trampoline -> bridge -> live header -> trampoline -- and
+       would recurse until the stack gives out. Legitimate recursion through
+       the same hooked native (native -> Java -> same native) nests a few
+       deep at most in practice; past four active frames of the same pair,
+       run the original implementation straight from the header's data slot
+       (the hook loses one sample, the call still happens) and say so. */
+    static _Thread_local struct { void *h, *entry; } t_active[16];
+    static _Thread_local int t_nactive;
+    int same = 0;
+    for (int i = 0; i < t_nactive; i++) if (t_active[i].h == (void *)h && t_active[i].entry == entry) same++;
+    if (same >= 4) {
+        bool dvm_call_backup(dvm_method *, void *, jobj *, const jvalue *, jvalue *);
+        tl_log_line("art: quick dispatch cycle on %s.%s%s via %p (%d deep); running the original directly",
+                    m->cls->name, m->name, m->sig, entry, same);
+        return dvm_call_backup(m, h, self, params, ret);
+    }
+    bool tracked = t_nactive < 16;
+    if (tracked) { t_active[t_nactive].h = (void *)h; t_active[t_nactive].entry = entry; t_nactive++; }
     int64_t gp[8];
     double fp[8];
     int64_t stk[256];
@@ -639,7 +707,17 @@ bool tl_quick_call(void *entry, tl_art_method *h, dvm_method *m, jobj *self, con
     }
     gp[7] = (int64_t)(uintptr_t)tl_art_thread();
     double dr = 0;
+    /* name the trampoline call for the stall watchdog: a thread stuck inside
+       guest hook code was previously invisible to it (only direct native
+       calls published markers) */
+    void tl_stall_push(const char *); void tl_stall_pop(void); void tl_stall_set_fn(void *);
+    char stall_label[512];
+    snprintf(stall_label, sizeof(stall_label), "quick %s.%s%s", m->cls->name, m->name, m->sig);
+    tl_stall_push(stall_label);
+    tl_stall_set_fn(entry);
     int64_t r = tl_quick_jcall(entry, gp, fp, stk, (uint64_t)si, tl_art_thread(), &dr);
+    tl_stall_pop();
+    if (tracked) t_nactive--;
     if (tl_jni_pending()) return false;
     ret->j = 0;
     switch (m->shorty[0]) {
@@ -1267,7 +1345,7 @@ void tl_art_init(void)
     atomic_store(&g_art_ready, 1);
     g_libart = tl_ld_load("/apex/com.android.art/lib64/libart.so");
     if (!g_libart) {
-        tl_log_line("art: libart.so did not load; hook frameworks will see no ART symbols");
+        tl_log_line("art: libart.so did not load (jit xmem open=%d); hook frameworks will see no ART symbols", tl_xmem_is_open() ? 1 : 0);
         return;
     }
     tl_ld_init(g_libart);

@@ -435,15 +435,33 @@ bool husk_native_unload(void)
 {
     int st = atomic_load(&A.state);
     if (st == HUSK_UNITY_IDLE) return true;
+    /* Bounded teardown (1.0.28): every wait here has a deadline. A guest
+     * wedged in a blocked swap or in guest code must not wedge switching or
+     * closing with it -- false tells the caller to exit the process for a
+     * fresh core instead of waiting forever. */
     for (int i = 0; i < 200 && atomic_load(&A.state) == HUSK_UNITY_STARTING; i++) usleep(50000);
     st = atomic_load(&A.state);
     if (st == HUSK_UNITY_IDLE) return true;
+    if (st == HUSK_UNITY_STARTING) {
+        tl_log_line("native: unload: engine still starting after 10s; the session cannot be reused");
+        atomic_store(&A.state, HUSK_UNITY_FAILED);
+        return false;
+    }
     husk_unity_set_paused(true);
-    bool ok = true;
+    bool ok;
     if (A.engine == ENGINE_JAVA) ok = tl_javaapp_stop();
-    else if (A.engine == ENGINE_COCOS) tl_cocos_stop();
-    else if (A.engine == ENGINE_GODOT) tl_godot_stop();
-    else if (A.engine == ENGINE_UNITY) tl_unity_stop();
+    else if (A.engine == ENGINE_COCOS) ok = tl_cocos_stop();
+    else if (A.engine == ENGINE_GODOT) ok = tl_godot_stop();
+    else if (A.engine == ENGINE_UNITY) ok = tl_unity_stop();
+    else if (st == HUSK_UNITY_ENDED) ok = true;   /* the engine ended on its own: its threads are done */
+    else {
+        /* SDL/GameActivity/UE4/GTA/Flutter/GameMaker run their own threads
+         * with no in-process stop. Resetting the session under them (the old
+         * behaviour) raced live guest code; a fresh process is the stop. */
+        tl_log_line("native: unload: engine %d has no in-process stop while running; the session cannot be reused", A.engine);
+        atomic_store(&A.state, HUSK_UNITY_FAILED);
+        return false;
+    }
     if (!ok) { atomic_store(&A.state, HUSK_UNITY_FAILED); return false; }
     if (tl_dvm_running()) tl_dvm_drop_app();
     tl_ld_reset_session();

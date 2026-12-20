@@ -13,10 +13,10 @@ public class ComponentInfo extends PackageItemInfo {
     protected ComponentInfo(android.os.Parcel p0) { this(); }
     protected void dumpBack(android.util.Printer p0, java.lang.String p1) {}
     protected void dumpFront(android.util.Printer p0, java.lang.String p1) {}
-    public android.content.pm.ApplicationInfo getApplicationInfo() { return null; }
-    public int getBannerResource() { return 0; }
-    public android.content.ComponentName getComponentName() { return null; }
-    public int getLogoResource() { return 0; }
+    public android.content.pm.ApplicationInfo getApplicationInfo() { return applicationInfo; }
+    public int getBannerResource() { return banner != 0 ? banner : applicationInfo != null ? applicationInfo.banner : 0; }
+    public android.content.ComponentName getComponentName() { return new android.content.ComponentName(packageName, name); }
+    public int getLogoResource() { return logo != 0 ? logo : applicationInfo != null ? applicationInfo.logo : 0; }
     protected android.graphics.drawable.Drawable loadDefaultBanner(android.content.pm.PackageManager p0) { return null; }
     public android.graphics.drawable.Drawable loadDefaultIcon(android.content.pm.PackageManager p0) { return null; }
     protected android.graphics.drawable.Drawable loadDefaultLogo(android.content.pm.PackageManager p0) { return null; }

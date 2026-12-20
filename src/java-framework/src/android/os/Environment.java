@@ -46,17 +46,58 @@ public class Environment {
     public static final java.lang.String MEDIA_UNKNOWN = "unknown";
     public static final java.lang.String MEDIA_UNMOUNTABLE = "unmountable";
     public static final java.lang.String MEDIA_UNMOUNTED = "unmounted";
-    public static java.lang.String[] STANDARD_DIRECTORIES;
-    public static java.io.File buildPath(java.io.File p0, java.lang.String[] p1) { return null; }
-    public static java.io.File[] buildPaths(java.io.File[] p0, java.lang.String[] p1) { return null; }
-    public static int classifyExternalStorageDirectory(java.io.File p0) { return 0; }
-    public static java.io.File getApexDirectory() { return null; }
+    /* the platform's standard directories, in its order: an app iterating this (a file manager building its shortcuts) must not meet null */
+    public static java.lang.String[] STANDARD_DIRECTORIES = {
+        DIRECTORY_MUSIC, DIRECTORY_PODCASTS, DIRECTORY_RINGTONES, DIRECTORY_ALARMS, DIRECTORY_NOTIFICATIONS, DIRECTORY_PICTURES,
+        DIRECTORY_MOVIES, DIRECTORY_DOWNLOADS, DIRECTORY_DCIM, DIRECTORY_DOCUMENTS, DIRECTORY_SCREENSHOTS, DIRECTORY_AUDIOBOOKS,
+        DIRECTORY_RECORDINGS,
+    };
+    public static java.io.File buildPath(java.io.File p0, java.lang.String[] p1) {
+        java.io.File cur = p0;
+        for (String seg : p1) cur = new java.io.File(cur, seg);
+        return cur;
+    }
+    public static java.io.File[] buildPaths(java.io.File[] p0, java.lang.String[] p1) {
+        java.io.File[] out = new java.io.File[p0.length];
+        for (int i = 0; i < p0.length; i++) out[i] = buildPath(p0[i], p1);
+        return out;
+    }
+    public static int classifyExternalStorageDirectory(java.io.File p0) {
+        if (p0 == null) return 0;
+        String ext = husk.Native.externalDir();
+        String path = p0.getPath();
+        String rel = null;
+        if (path.equals(ext)) rel = "";
+        else if (path.startsWith(ext + "/")) rel = path.substring(ext.length() + 1);
+        else if (path.startsWith("/storage/emulated/0/")) rel = path.substring(20);
+        else if (path.startsWith("/sdcard/")) rel = path.substring(8);
+        else if (path.startsWith("/storage/self/primary/")) rel = path.substring(22);
+        if (rel == null) return 0;
+        String first = rel.split("/")[0];
+        switch (first) {
+            case "Music": return HAS_MUSIC;
+            case "Podcasts": return HAS_PODCASTS;
+            case "Ringtones": return HAS_RINGTONES;
+            case "Alarms": return HAS_ALARMS;
+            case "Notifications": return HAS_NOTIFICATIONS;
+            case "Pictures": return HAS_PICTURES;
+            case "Movies": return HAS_MOVIES;
+            case "Download": return HAS_DOWNLOADS;
+            case "DCIM": return HAS_DCIM;
+            case "Documents": return HAS_DOCUMENTS;
+            case "Audiobooks": return HAS_AUDIOBOOKS;
+            case "Recordings": return HAS_RECORDINGS;
+            case "Android": return HAS_ANDROID;
+            default: return first.isEmpty() ? 0 : HAS_OTHER;
+        }
+    }
+    public static java.io.File getApexDirectory() { return new java.io.File("/apex"); }
     public static java.io.File getDataAppDirectory(java.lang.String p0) { return null; }
     public static java.io.File getDataCePackageDirectoryForUser(java.util.UUID p0, android.os.UserHandle p1, java.lang.String p2) { return null; }
     public static java.io.File getDataDePackageDirectoryForUser(java.util.UUID p0, android.os.UserHandle p1, java.lang.String p2) { return null; }
-    public static java.io.File getDataDirectory(java.lang.String p0) { return null; }
-    public static java.lang.String getDataDirectoryPath() { return null; }
-    public static java.lang.String getDataDirectoryPath(java.lang.String p0) { return null; }
+    public static java.io.File getDataDirectory(java.lang.String p0) { return getDataDirectory(); }
+    public static java.lang.String getDataDirectoryPath() { return husk.Native.dataDir(); }
+    public static java.lang.String getDataDirectoryPath(java.lang.String p0) { return husk.Native.dataDir(); }
     public static java.io.File getDataMiscCeDirectory() { return null; }
     public static java.io.File getDataMiscCeDirectory(int p0) { return null; }
     public static java.io.File getDataMiscCeSharedSdkSandboxDirectory(java.lang.String p0, int p1, java.lang.String p2) { return null; }
@@ -86,47 +127,73 @@ public class Environment {
     public static java.io.File getDataUserDePackageDirectory(java.lang.String p0, int p1, java.lang.String p2) { return null; }
     public static java.io.File getDataVendorCeDirectory(int p0) { return null; }
     public static java.io.File getDataVendorDeDirectory(int p0) { return null; }
-    public static java.io.File getExpandDirectory() { return null; }
+    public static java.io.File getExpandDirectory() { return new java.io.File("/mnt/expand"); }
     public static java.util.Collection getInternalMediaDirectories() { return new java.util.ArrayList(); }
-    public static java.io.File getLegacyExternalStorageDirectory() { return null; }
-    public static java.io.File getLegacyExternalStorageObbDirectory() { return null; }
-    public static java.io.File getMetadataDirectory() { return null; }
-    public static java.io.File getOdmDirectory() { return null; }
-    public static java.io.File getOemDirectory() { return null; }
-    public static java.io.File getPackageCacheDirectory() { return null; }
-    public static java.io.File getProductDirectory() { return null; }
-    public static java.io.File getProductServicesDirectory() { return null; }
-    public static java.io.File getStorageDirectory() { return null; }
-    public static java.lang.String getStorageState(java.io.File p0) { return null; }
-    public static java.io.File getSystemExtDirectory() { return null; }
-    public static java.io.File getUserConfigDirectory(int p0) { return null; }
-    public static java.io.File getUserSystemDirectory(int p0) { return null; }
-    public static java.io.File getVendorDirectory() { return null; }
+    public static java.io.File getLegacyExternalStorageDirectory() { return getExternalStorageDirectory(); }
+    public static java.io.File getLegacyExternalStorageObbDirectory() { return new java.io.File(getExternalStorageDirectory(), "Android/obb"); }
+    public static java.io.File getMetadataDirectory() { return new java.io.File("/metadata"); }
+    public static java.io.File getOdmDirectory() { return new java.io.File("/odm"); }
+    public static java.io.File getOemDirectory() { return new java.io.File("/oem"); }
+    public static java.io.File getPackageCacheDirectory() { return getDownloadCacheDirectory(); }
+    public static java.io.File getProductDirectory() { return new java.io.File("/product"); }
+    public static java.io.File getProductServicesDirectory() { return new java.io.File("/product_services"); }
+    public static java.io.File getStorageDirectory() { return new java.io.File("/storage"); }
+    public static java.lang.String getStorageState(java.io.File p0) {
+        if (p0 == null) return MEDIA_UNKNOWN;
+        String path = p0.getPath();
+        String ext = husk.Native.externalDir(), data = husk.Native.dataDir();
+        if (path.equals(ext) || path.startsWith(ext + "/") || path.equals(data) || path.startsWith(data + "/")
+            || path.startsWith("/storage/emulated/0") || path.startsWith("/sdcard") || path.startsWith("/storage/self/primary")
+            || path.startsWith("/data/data/") || path.startsWith("/data/user/")) return MEDIA_MOUNTED;
+        return MEDIA_UNKNOWN;
+    }
+    public static java.io.File getSystemExtDirectory() { return new java.io.File("/system_ext"); }
+    public static java.io.File getUserConfigDirectory(int p0) { return new java.io.File(getDataDirectory(), "user"); }
+    public static java.io.File getUserSystemDirectory(int p0) { return new java.io.File(getDataDirectory(), "system"); }
+    public static java.io.File getVendorDirectory() { return new java.io.File("/vendor"); }
     public static void initForCurrentUser() {}
-    public static boolean isExternalStorageEmulated(java.io.File p0) { return false; }
+    public static boolean isExternalStorageEmulated(java.io.File p0) {
+        if (p0 == null) return false;
+        String path = p0.getPath(), ext = husk.Native.externalDir();
+        return path.equals(ext) || path.startsWith(ext + "/") || path.startsWith("/storage/emulated/0") || path.startsWith("/sdcard") || path.startsWith("/storage/self/primary");
+    }
     public static boolean isExternalStorageLegacy() { return false; }
     public static boolean isExternalStorageLegacy(java.io.File p0) { return false; }
     public static boolean isExternalStorageManager(java.io.File p0) { return true; } /* 1.0.12: fake-granted, as the no-arg form already was */
     public static boolean isExternalStorageRemovable(java.io.File p0) { return false; }
-    public static boolean isStandardDirectory(java.lang.String p0) { return false; }
-    public static java.io.File maybeTranslateEmulatedPathToInternal(java.io.File p0) { return null; }
+    public static boolean isStandardDirectory(java.lang.String p0) {
+        if (p0 == null) return false;
+        for (String d : STANDARD_DIRECTORIES) if (d.equals(p0)) return true;
+        return false;
+    }
+    public static java.io.File maybeTranslateEmulatedPathToInternal(java.io.File p0) {
+        if (p0 == null) return null;
+        String path = p0.getPath();
+        String[] prefixes = { "/storage/emulated/0", "/sdcard", "/storage/self/primary" };
+        for (String pre : prefixes) {
+            if (path.equals(pre)) return getExternalStorageDirectory();
+            if (path.startsWith(pre + "/")) return new java.io.File(getExternalStorageDirectory(), path.substring(pre.length() + 1));
+        }
+        return p0;
+    }
     public static void setUserRequired(boolean p0) {}
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write
     public static class UserEnvironment {
         private final java.util.HashMap<String, Object> huskProps = new java.util.HashMap<>();
         public UserEnvironment(int p0) {}
-        public java.io.File[] buildExternalStorageAndroidDataDirs() { return null; }
-        public java.io.File[] buildExternalStorageAndroidObbDirs() { return null; }
-        public java.io.File[] buildExternalStorageAppCacheDirs(java.lang.String p0) { return null; }
-        public java.io.File[] buildExternalStorageAppDataDirs(java.lang.String p0) { return null; }
-        public java.io.File[] buildExternalStorageAppFilesDirs(java.lang.String p0) { return null; }
-        public java.io.File[] buildExternalStorageAppMediaDirs(java.lang.String p0) { return null; }
-        public java.io.File[] buildExternalStorageAppObbDirs(java.lang.String p0) { return null; }
-        public java.io.File[] buildExternalStoragePublicDirs(java.lang.String p0) { return null; }
-        public java.io.File[] getExternalDirs() { return (java.io.File[]) huskProps.get("ExternalDirs"); }
-        public java.io.File getExternalStorageDirectory() { return (java.io.File) huskProps.get("ExternalStorageDirectory"); }
-        public java.io.File getExternalStoragePublicDirectory(java.lang.String p0) { return null; }
+        private java.io.File[] one(String... segs) { return new java.io.File[] { Environment.buildPath(getExternalStorageDirectory(), segs) }; }
+        public java.io.File[] buildExternalStorageAndroidDataDirs() { return one("Android", "data"); }
+        public java.io.File[] buildExternalStorageAndroidObbDirs() { return one("Android", "obb"); }
+        public java.io.File[] buildExternalStorageAppCacheDirs(java.lang.String p0) { return one("Android", "data", p0, "cache"); }
+        public java.io.File[] buildExternalStorageAppDataDirs(java.lang.String p0) { return one("Android", "data", p0); }
+        public java.io.File[] buildExternalStorageAppFilesDirs(java.lang.String p0) { return one("Android", "data", p0, "files"); }
+        public java.io.File[] buildExternalStorageAppMediaDirs(java.lang.String p0) { return one("Android", "media", p0); }
+        public java.io.File[] buildExternalStorageAppObbDirs(java.lang.String p0) { return one("Android", "obb", p0); }
+        public java.io.File[] buildExternalStoragePublicDirs(java.lang.String p0) { return one(p0); }
+        public java.io.File[] getExternalDirs() { return new java.io.File[] { getExternalStorageDirectory() }; }
+        public java.io.File getExternalStorageDirectory() { return Environment.getExternalStorageDirectory(); }
+        public java.io.File getExternalStoragePublicDirectory(java.lang.String p0) { return new java.io.File(getExternalStorageDirectory(), p0); }
         UserEnvironment() { this((int) 0); }
     }
     // ---- end of generated nested classes

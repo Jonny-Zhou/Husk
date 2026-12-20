@@ -325,6 +325,8 @@ bool tl_xmem_alloc(size_t bytes, uint8_t **rx, uint8_t **rw)
     return ok;
 }
 
+bool tl_xmem_is_open(void) { return g_x.open; }
+
 ptrdiff_t tl_xmem_delta(void) { return g_x.rw - g_x.rx; }
 bool tl_xmem_near(const void *p, size_t dist)
 {

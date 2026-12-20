@@ -6,7 +6,9 @@ public class Process {
     public static int myPid() { return 4242; }
     /** the calling thread id: one per thread, as gettid() gives (the main thread is the process id) */
     public static int myTid() { long id = Thread.currentThread().getId(); return id == 1 ? 4242 : 4242 + (int) id; }
-    public static int myUid() { return 10100; }
+    /* the uid the native side reports everywhere (getuid, /proc/self/status, stat owners): the two must agree, or an app
+       comparing them (a file manager checking a file's owner against its own uid) sees a stranger's files */
+    public static int myUid() { return 10001; }
     public static void setThreadPriority(int p) {}
     public static void setThreadPriority(int tid, int p) {}
     public static int getThreadPriority(int tid) { return 0; }

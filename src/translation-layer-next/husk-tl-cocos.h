@@ -64,7 +64,7 @@ void tl_cocos_set_interval(double seconds);
 /* The game's own state after the GL thread died or the game asked to quit. */
 bool tl_cocos_ended(void);
 
-void tl_cocos_stop(void);
+bool tl_cocos_stop(void);   /* bounded: false = thread stuck, session unusable */
 
 /* ------------------------------------------------------------ host hooks */
 

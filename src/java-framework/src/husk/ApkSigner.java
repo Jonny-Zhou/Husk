@@ -14,15 +14,76 @@ import java.util.zip.ZipFile;
  *  else from the v1 PKCS#7 file under META-INF. */
 public final class ApkSigner {
     private static byte[][] sCerts;
+    private static int sScheme = -1;
 
     public static synchronized byte[][] certificates() {
         if (sCerts != null) return sCerts;
+        byte[][] c = certificates(Native.apkPath());
+        sScheme = schemeVersion(Native.apkPath());
+        return sCerts = c;
+    }
+
+    /** The certificates any APK is signed with (a file manager inspecting an APK it is about to install, or another
+        installed package's signers): the same reading as the running app's own, for an arbitrary path. */
+    public static byte[][] certificates(String apk) {
+        if (apk == null) return new byte[0][];
         byte[][] c = null;
-        String apk = Native.apkPath();
         try { c = fromSigningBlock(apk); } catch (Throwable t) { android.util.Log.w("Husk", "apk signing block: " + t); }
         if (c == null || c.length == 0) try { c = fromJar(apk); } catch (Throwable t) { android.util.Log.w("Husk", "apk v1 signature: " + t); }
-        if (c == null) c = new byte[0][];
-        return sCerts = c;
+        return c == null ? new byte[0][] : c;
+    }
+
+    /** The signing scheme an APK carries: 3 or 2 from its signing block, 1 from a v1 signature, 0 when unsigned. */
+    public static int schemeVersion(String apk) {
+        if (apk == null) return 0;
+        try {
+            int s = signingBlockScheme(apk);
+            if (s > 0) return s;
+        } catch (Throwable t) { /* fall through to the jar check */ }
+        try { byte[][] c = fromJar(apk); return c != null && c.length > 0 ? 1 : 0; } catch (Throwable t) { return 0; }
+    }
+
+    public static synchronized int schemeVersion() {
+        if (sScheme < 0) { certificates(); }
+        return Math.max(sScheme, 0);
+    }
+
+    private static int signingBlockScheme(String apk) throws Exception {
+        try (RandomAccessFile f = new RandomAccessFile(apk, "r")) {
+            long len = f.length();
+            int tail = (int) Math.min(len, 65557);
+            byte[] t = new byte[tail];
+            f.seek(len - tail);
+            f.readFully(t);
+            ByteBuffer tb = ByteBuffer.wrap(t).order(ByteOrder.LITTLE_ENDIAN);
+            int eocd = -1;
+            for (int i = tail - 22; i >= 0; i--) if (tb.getInt(i) == 0x06054b50) { eocd = i; break; }
+            if (eocd < 0) return 0;
+            long cd = tb.getInt(eocd + 16) & 0xffffffffL;
+            if (cd < 32) return 0;
+            byte[] foot = new byte[24];
+            f.seek(cd - 24);
+            f.readFully(foot);
+            ByteBuffer fb = ByteBuffer.wrap(foot).order(ByteOrder.LITTLE_ENDIAN);
+            if (fb.getLong(8) != 0x20676953204b5041L || fb.getLong(16) != 0x3234206b636f6c42L) return 0;
+            long size = fb.getLong(0);
+            if (size < 24 || size > cd) return 0;
+            byte[] blk = new byte[(int) (size - 24)];
+            f.seek(cd - size);
+            f.readFully(blk);
+            ByteBuffer b = ByteBuffer.wrap(blk).order(ByteOrder.LITTLE_ENDIAN);
+            int scheme = 0;
+            while (b.remaining() >= 12) {
+                long plen = b.getLong();
+                int id = b.getInt();
+                int vlen = (int) plen - 4;
+                if (vlen < 0 || vlen > b.remaining()) break;
+                b.position(b.position() + vlen);
+                if (id == 0xf05368c0) scheme = Math.max(scheme, 3);
+                else if (id == 0x7109871a) scheme = Math.max(scheme, 2);
+            }
+            return scheme;
+        }
     }
 
     private static byte[][] fromSigningBlock(String apk) throws Exception {
@@ -103,8 +164,11 @@ public final class ApkSigner {
         return null;
     }
 
-    public static android.content.pm.Signature[] signatures() {
-        byte[][] c = certificates();
+    public static android.content.pm.Signature[] signatures() { return signaturesOf(certificates()); }
+
+    public static android.content.pm.Signature[] signatures(String apk) { return signaturesOf(certificates(apk)); }
+
+    private static android.content.pm.Signature[] signaturesOf(byte[][] c) {
         if (c.length == 0) return new android.content.pm.Signature[] { new android.content.pm.Signature("") };
         android.content.pm.Signature[] s = new android.content.pm.Signature[c.length];
         for (int i = 0; i < c.length; i++) s[i] = new android.content.pm.Signature(c[i]);

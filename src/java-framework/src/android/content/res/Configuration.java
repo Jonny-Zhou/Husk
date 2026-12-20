@@ -42,11 +42,17 @@ public final class Configuration implements Parcelable, Comparable<Configuration
         int w = husk.Native.screenWidth(), h = husk.Native.screenHeight();
         float d = husk.Native.density();
         c.orientation = w > h ? ORIENTATION_LANDSCAPE : ORIENTATION_PORTRAIT;
-        c.screenWidthDp = (int) (w / d); c.screenHeightDp = (int) (h / d); c.smallestScreenWidthDp = Math.min(c.screenWidthDp, c.screenHeightDp);
-        c.densityDpi = (int) (d * 160);
+        /* densityDpi is the density every surface shares: DisplayMetrics derives
+         * density = densityDpi/160 from it, so the dp sizes are computed from
+         * densityDpi/160 too -- one density, no truncation drift between the
+         * configuration's sw and the metrics' (ES File Explorer's tablet判定
+         * reads exactly this smallestScreenWidthDp). */
+        c.densityDpi = Math.round(d * 160);
+        float dd = c.densityDpi / 160f;
+        c.screenWidthDp = (int) (w / dd); c.screenHeightDp = (int) (h / dd); c.smallestScreenWidthDp = Math.min(c.screenWidthDp, c.screenHeightDp);
         c.touchscreen = TOUCHSCREEN_FINGER; c.keyboard = KEYBOARD_NOKEYS; c.keyboardHidden = KEYBOARDHIDDEN_YES; c.hardKeyboardHidden = HARDKEYBOARDHIDDEN_YES;
         c.navigation = NAVIGATION_NONAV; c.navigationHidden = NAVIGATIONHIDDEN_YES;
-        int size = c.smallestScreenWidthDp >= 720 ? SCREENLAYOUT_SIZE_XLARGE : c.smallestScreenWidthDp >= 600 ? SCREENLAYOUT_SIZE_LARGE : SCREENLAYOUT_SIZE_NORMAL;
+        int size = c.smallestScreenWidthDp >= 720 ? SCREENLAYOUT_SIZE_XLARGE : c.smallestScreenWidthDp >= 600 ? SCREENLAYOUT_SIZE_LARGE : c.smallestScreenWidthDp >= 320 ? SCREENLAYOUT_SIZE_NORMAL : SCREENLAYOUT_SIZE_SMALL;
         boolean longScreen = Math.max(w, h) * 3 > Math.min(w, h) * 5;
         c.screenLayout = size | (longScreen ? SCREENLAYOUT_LONG_YES : SCREENLAYOUT_LONG_NO) | SCREENLAYOUT_ROUND_NO;
         int uiType = husk.Native.uiModeType();

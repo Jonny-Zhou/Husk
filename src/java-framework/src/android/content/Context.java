@@ -94,12 +94,18 @@ public abstract class Context {
     public java.util.concurrent.Executor getMainExecutor() { final Handler h = new Handler(getMainLooper()); return h::post; }
     public File getCodeCacheDir() { return sub("code_cache"); }
     public File getNoBackupFilesDir() { return sub("no_backup"); }
-    public File getObbDir() { return getExternalFilesDir(null).getParentFile(); }
+    /* the external storage root, four levels above Android/data/<pkg>/files */
+    private File externalRoot() {
+        File f = getExternalFilesDir(null);
+        for (int i = 0; i < 4 && f != null; i++) f = f.getParentFile();
+        return f != null ? f : new File(husk.Native.externalDir());
+    }
+    public File getObbDir() { File f = new File(externalRoot(), "Android/obb/" + getPackageName()); f.mkdirs(); return f; }
     public File[] getObbDirs() { return new File[] { getObbDir() }; }
     public File getExternalCacheDir() { File f = new File(getExternalFilesDir(null).getParentFile(), "cache"); f.mkdirs(); return f; }
     public File[] getExternalCacheDirs() { return new File[] { getExternalCacheDir() }; }
     public File[] getExternalFilesDirs(String type) { return new File[] { getExternalFilesDir(type) }; }
-    public File[] getExternalMediaDirs() { return new File[] { getExternalFilesDir(null) }; }
+    public File[] getExternalMediaDirs() { File f = new File(externalRoot(), "Android/media/" + getPackageName()); f.mkdirs(); return new File[] { f }; }
     private File sub(String n) { File f = new File(getDataDir(), n); f.mkdirs(); return f; }
     public File getDatabasePath(String name) { if (name.startsWith("/")) return new File(name); File d = sub("databases"); return new File(d, name); }
     public String[] databaseList() { String[] l = sub("databases").list(); return l == null ? new String[0] : l; }

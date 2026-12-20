@@ -121,10 +121,32 @@ public class MediaPlayer implements AudioRouting {
         if (mState != INITIALIZED && mState != STOPPED) throw new IllegalStateException("prepare called in state " + mState);
         open();
     }
+    private int mNativeResult;
+    private static boolean looksLikeVideo(String name, byte[] head) {
+        String u = name != null ? name.toLowerCase() : "";
+        for (String ext : new String[] { ".mkv", ".webm", ".flv", ".avi", ".wmv", ".rmvb", ".mpg", ".mpeg", ".ts", ".m2ts", ".mov", ".mp4", ".m4v", ".3gp", ".m3u8" })
+            if (u.contains(ext)) return true;
+        if (head != null && head.length >= 12) {
+            if ((head[0] & 0xff) == 0x1a && (head[1] & 0xff) == 0x45 && (head[2] & 0xff) == 0xdf && (head[3] & 0xff) == 0xa3) return true;   /* EBML: MKV/WebM */
+            if (head[0] == 'F' && head[1] == 'L' && head[2] == 'V') return true;
+            if (head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F' && head[8] == 'A' && head[9] == 'V' && head[10] == 'I') return true;
+            if (head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p') return true;
+        }
+        return false;
+    }
     private void open() throws java.io.IOException {
         if (mNative != 0) { husk.MediaPlayerNative.destroy(mNative); mNative = 0; }
         if (mUrl != null) {
             if (openNative(mUrl)) return;
+            /* AVPlayer refused the format itself (not the network) and the
+             * app gave us a Surface to draw video on: playing only the
+             * sound over a black picture would be a fake success. Fail
+             * where the app can react (another player, an error page). */
+            if (mNativeResult == -1 && mSurface != null && looksLikeVideo(mUrl, null)) {
+                mState = ERROR;
+                android.util.Log.d("MediaPlayer", "refusing audio-only fallback for video source " + mUrl);
+                throw new java.io.IOException("Prepare failed.: status=0x1");
+            }
             /* AVPlayer would not take it: an audio file over http still plays
              * the old way (downloaded, then decoded); a playlist has no old way */
             if (mUrl.startsWith("http")) {
@@ -140,6 +162,11 @@ public class MediaPlayer implements AudioRouting {
             if (tmp != null) {
                 if (openNative(tmp)) { mTempFile = tmp; return; }
                 new java.io.File(tmp).delete();
+                if (mNativeResult == -1 && mSurface != null && looksLikeVideo(tmp, mBytes)) {
+                    mState = ERROR;
+                    android.util.Log.d("MediaPlayer", "refusing audio-only fallback for video bytes");
+                    throw new java.io.IOException("Prepare failed.: status=0x1");
+                }
             }
         }
         openAudio();
@@ -147,6 +174,7 @@ public class MediaPlayer implements AudioRouting {
     private boolean openNative(String url) {
         long h = husk.MediaPlayerNative.create();
         int r = husk.MediaPlayerNative.open(h, url, mHeaders);
+        mNativeResult = r;
         if (r != 0) {
             husk.MediaPlayerNative.destroy(h);
             android.util.Log.d("MediaPlayer", "AVPlayer refused " + url + " (" + (r == -1 ? "format unsupported" : "unreadable") + ")");
@@ -160,6 +188,7 @@ public class MediaPlayer implements AudioRouting {
             mState = PREPARED; mPosBase = 0; mPosBaseMs = 0;
         }
         husk.MediaPlayerNative.setVolume(h, (mL + mR) / 2);
+        if (mParams.getSpeed() != 1f) husk.MediaPlayerNative.setRate(h, mParams.getSpeed());
         return true;
     }
     private String writeTempFile() {
@@ -172,9 +201,23 @@ public class MediaPlayer implements AudioRouting {
                 if (mFdLen > 0 && bytes.length > mFdLen) bytes = java.util.Arrays.copyOf(bytes, (int) mFdLen);
             }
             if (bytes == null) return null;
+            /* AVPlayer decides what a local file is largely by its name:
+             * an MP4 written to a ".media" file is refused as unknown.
+             * Name the temp file for what its bytes actually are. */
+            String ext = ".media";
+            if (bytes.length >= 12) {
+                if (bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p') ext = bytes[8] == 'q' && bytes[9] == 't' ? ".mov" : ".mp4";
+                else if ((bytes[0] & 0xff) == 0x1a && (bytes[1] & 0xff) == 0x45 && (bytes[2] & 0xff) == 0xdf && (bytes[3] & 0xff) == 0xa3) ext = ".mkv";
+                else if (bytes[0] == 'F' && bytes[1] == 'L' && bytes[2] == 'V') ext = ".flv";
+                else if (bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F') ext = bytes[8] == 'A' && bytes[9] == 'V' && bytes[10] == 'I' ? ".avi" : ".wav";
+                else if (bytes[0] == 'f' && bytes[1] == 'L' && bytes[2] == 'a' && bytes[3] == 'C') ext = ".flac";
+                else if (bytes[0] == 'O' && bytes[1] == 'g' && bytes[2] == 'g' && bytes[3] == 'S') ext = ".ogg";
+                else if (bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3' || (bytes[0] & 0xff) == 0xff && (bytes[1] & 0xe0) == 0xe0) ext = ".mp3";
+                else if ((bytes[0] & 0xff) == 0x47 && bytes.length > 188 && (bytes[188] & 0xff) == 0x47) ext = ".ts";
+            }
             java.io.File dir = new java.io.File(husk.Native.dataDir(), "cache");
             dir.mkdirs();
-            java.io.File f = java.io.File.createTempFile("mp-", ".media", dir);
+            java.io.File f = java.io.File.createTempFile("mp-", ext, dir);
             try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) { out.write(bytes); }
             return f.getPath();
         } catch (Exception e) {
@@ -231,15 +274,25 @@ public class MediaPlayer implements AudioRouting {
     }
     /** The AVPlayer thread: its events become the player's callbacks, its frames the Surface's picture. */
     private void videoPump() {
+        int lastPct = -1;
         while (!mStopThread) {
             int ev;
             while ((ev = husk.MediaPlayerNative.pollEvent(mNative)) != 0) handleNativeEvent(ev);
-            if (mState == STARTED && mHasVideo) drawFrame();
+            /* a paused player still shows the frame it seeked to */
+            boolean drew = (mState == STARTED || mState == PAUSED) && mHasVideo && drawFrame();
             if (mOnBuffering != null && mDuration > 0) {
                 int pct = (int) Math.min(100, husk.MediaPlayerNative.bufferedMs(mNative) * 100L / mDuration);
-                mMain.post(() -> { if (mOnBuffering != null) mOnBuffering.onBufferingUpdate(this, pct); });
+                if (pct != lastPct) {
+                    lastPct = pct;
+                    final int p = pct;
+                    mMain.post(() -> { if (mOnBuffering != null) mOnBuffering.onBufferingUpdate(this, p); });
+                }
             }
-            try { Thread.sleep(16); } catch (InterruptedException e) { return; }
+            /* poll fast right after a frame (the next may be due in a few
+             * ms at 60/120 fps), slow when nothing is arriving: a fixed
+             * 16 ms cadence plus draw time caps the picture well under
+             * the stream's own frame rate */
+            try { Thread.sleep(drew ? 4 : 12); } catch (InterruptedException e) { return; }
         }
     }
     private void handleNativeEvent(int ev) {
@@ -265,35 +318,59 @@ public class MediaPlayer implements AudioRouting {
             case 7: mMain.post(() -> { if (mOnInfo != null) mOnInfo.onInfo(this, MEDIA_INFO_VIDEO_RENDERING_START, 0); }); break;
         }
     }
-    private void drawFrame() {
+    private boolean drawFrame() {
         long f = husk.MediaPlayerNative.nextFrame(mNative);
-        if (f == 0) return;
+        if (f == 0) return false;
         try {
             android.view.Surface s = mSurface;
-            if (s == null || !s.isValid()) return;
+            if (s == null || !s.isValid()) return false;
             int w = mVWidth, h = mVHeight;
             if (w <= 0 || h <= 0) {
                 w = husk.MediaPlayerNative.videoWidth(mNative); h = husk.MediaPlayerNative.videoHeight(mNative);
-                if (w <= 0 || h <= 0) return;
+                if (w <= 0 || h <= 0) return false;
                 synchronized (mLock) { mVWidth = w; mVHeight = h; }
             }
-            if (mFrame == null || mFrame.getWidth() != w || mFrame.getHeight() != h)
-                mFrame = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
-            if (!husk.MediaPlayerNative.renderFrame(f, mFrame)) return;
+            /* frames arrive unrotated at their natural size; the display
+             * size (w x h) already accounts for the track's rotation.
+             * Rendering a landscape frame into a portrait bitmap clips
+             * it, so the bitmap is natural-sized and rotation happens
+             * in the draw, as on the MediaCodec path. */
+            int nw = husk.MediaPlayerNative.frameWidth(f), nh = husk.MediaPlayerNative.frameHeight(f);
+            if (nw <= 0 || nh <= 0) { nw = w; nh = h; }
+            int rotation = husk.MediaPlayerNative.rotation(mNative);
+            if (mFrame == null || mFrame.getWidth() != nw || mFrame.getHeight() != nh)
+                mFrame = android.graphics.Bitmap.createBitmap(nw, nh, android.graphics.Bitmap.Config.ARGB_8888);
+            if (!husk.MediaPlayerNative.renderFrame(f, mFrame)) return false;
             android.graphics.Canvas c;
-            try { c = s.lockCanvas(null); } catch (RuntimeException e) { return; }
-            if (c == null) return;
+            try { c = s.lockCanvas(null); } catch (RuntimeException e) { return false; }
+            if (c == null) return false;
             try {
                 int cw = c.getWidth(), ch = c.getHeight();
-                android.graphics.Rect dst = new android.graphics.Rect(0, 0, cw, ch);
-                if (mScalingMode == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
-                    float sc = Math.max((float) cw / w, (float) ch / h);
-                    int dw = Math.round(w * sc), dh = Math.round(h * sc);
-                    dst.set((cw - dw) / 2, (ch - dh) / 2, (cw + dw) / 2, (ch + dh) / 2);
-                }
                 c.drawColor(0xFF000000);
-                c.drawBitmap(mFrame, null, dst, mPaint);
+                if (rotation == 90 || rotation == 270 || rotation == 180) {
+                    c.save();
+                    c.translate(cw / 2f, ch / 2f);
+                    c.rotate(rotation);
+                    int dw = rotation == 180 ? cw : ch, dh = rotation == 180 ? ch : cw;
+                    android.graphics.Rect dst = new android.graphics.Rect(-dw / 2, -dh / 2, dw / 2, dh / 2);
+                    if (mScalingMode == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
+                        float sc = Math.max((float) dw / nw, (float) dh / nh);
+                        int sw = Math.round(nw * sc), sh = Math.round(nh * sc);
+                        dst.set(-sw / 2, -sh / 2, sw / 2, sh / 2);
+                    }
+                    c.drawBitmap(mFrame, null, dst, mPaint);
+                    c.restore();
+                } else {
+                    android.graphics.Rect dst = new android.graphics.Rect(0, 0, cw, ch);
+                    if (mScalingMode == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
+                        float sc = Math.max((float) cw / nw, (float) ch / nh);
+                        int dw = Math.round(nw * sc), dh = Math.round(nh * sc);
+                        dst.set((cw - dw) / 2, (ch - dh) / 2, (cw + dw) / 2, (ch + dh) / 2);
+                    }
+                    c.drawBitmap(mFrame, null, dst, mPaint);
+                }
             } finally { s.unlockCanvasAndPost(c); }
+            return true;
         } finally { husk.MediaPlayerNative.freeFrame(f); }
     }
     /** The player's thread: decode, write (paced by the mixer), loop or finish. */
@@ -398,8 +475,15 @@ public class MediaPlayer implements AudioRouting {
     public int getAudioSessionId() { return mSession; }
     public void setAuxEffectSendLevel(float l) {}
     public void attachAuxEffect(int id) {}
-    public void setPlaybackParams(PlaybackParams p) {}
-    public PlaybackParams getPlaybackParams() { return new PlaybackParams(); }
+    private PlaybackParams mParams = new PlaybackParams();
+    public void setPlaybackParams(PlaybackParams p) {
+        if (p == null) return;
+        mParams = p;
+        /* speed is the part players actually drive (0.5x-2x buttons);
+         * AVPlayer keeps audio and video locked at the new rate */
+        if (mNative != 0) husk.MediaPlayerNative.setRate(mNative, p.getSpeed());
+    }
+    public PlaybackParams getPlaybackParams() { return mParams; }
     public MediaTimestamp getTimestamp() { return new MediaTimestamp(getCurrentPosition() * 1000L, System.nanoTime(), isPlaying() ? 1f : 0f); }
     public TrackInfo[] getTrackInfo() {
         if (mNative != 0 && mHasVideo) return new TrackInfo[] { new TrackInfo(TrackInfo.MEDIA_TRACK_TYPE_VIDEO, MediaFormat.createVideoFormat("video/avc", mVWidth, mVHeight)), new TrackInfo(TrackInfo.MEDIA_TRACK_TYPE_AUDIO, null) };

@@ -1,13 +1,14 @@
 package husk;
 
-/** Decoders behind android.media.MediaCodec (husk-tl-dvm-media.c): VideoToolbox for H.264/HEVC, AudioToolbox for AAC/MP3. */
+/** Decoders behind android.media.MediaCodec (husk-tl-dvm-media.c): VideoToolbox for H.264/HEVC/AV1/MPEG-4, AudioToolbox for AAC/MP3/Opus/FLAC/AC-3. */
 public final class MediaCodecNative {
     private MediaCodecNative() {}
     public static native boolean supported(String mime);
     public static native long create(String mime);
     public static native boolean configure(long h, int width, int height, int rate, int channels, byte[] csd0, byte[] csd1, byte[] csd2);
+    /** 0 decoded; 1 this access unit refused; 2 the decoder is dead. */
     public static native int decode(long h, byte[] data, int len, long ptsUs, int flags);
-    /** The next decoded frame in display order, 0 when none; info = { ptsUs, width, height }. */
+    /** The next decoded frame in display order, 0 when none; info = { ptsUs, width, height, flags }. */
     public static native long nextFrame(long h, long[] info);
     /** The next decoded 16-bit PCM, null when none; info = { ptsUs, sampleRate, channels }. */
     public static native byte[] nextPcm(long h, long[] info);

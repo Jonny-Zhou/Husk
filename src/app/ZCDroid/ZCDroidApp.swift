@@ -11,7 +11,17 @@
 //       "dataDir": "ZCModules/ZCDroid/Apps/com.example.app/data",
 //       "displayName": "Example",                       (optional, loading screen)
 //       "iconPath": "ZCModules/ZCDroid/Apps/com.example.app/icon.png",  (optional)
-//       "edgeBack": false }                             (optional; ignored since 1.0.8, gesture removed)
+//       "edgeBack": false,                              (optional; ignored since 1.0.8, gesture removed)
+//       "contractVersion": 1,                           (optional since core 1.0.28; absent = legacy contract 0)
+//       "hostVersion": "2.0.0.44",                      (optional since core 1.0.28; the writing host's version)
+//       "minCoreVersion": "1.0.28" }                    (optional since core 1.0.28; oldest core this launch needs)
+//   Compatibility (1.0.28): every field is decoded tolerantly — a field with an
+//   unexpected JSON type is ignored and logged (`compat:` line), never fatal
+//   to the whole launch. Unknown keys are ignored. A contractVersion newer
+//   than this core supports, a minCoreVersion above this core, or a declared
+//   hostVersion below the core's floor refuses the launch on the failure
+//   screen (no engine start, no state written) instead of crashing or
+//   silently misbehaving. See ZCDroidCompat.
 //   apkFiles/dataDir are relative to Documents and are resolved exactly as
 //   given — no staging prefix is added by the core.
 //   zcdroid://run?package=com.example.app   (re-reads the JSON above)
@@ -21,6 +31,7 @@
 // what a new ZC window gives it.
 import SwiftUI
 import UIKit
+import Darwin
 
 /// `csops(2)`: reading CS_DEBUGGED asks "is a debugger attached right now" without
 /// executing anything (Husk's JITBootstrap does the same).
@@ -38,6 +49,16 @@ enum ZCDroidJIT {
     private static var claimed = false
     private static var pollTimer: Timer?
     private static var polls = 0
+    /// Failure classification for the log and the failure screen (1.0.28):
+    /// whether a debugger attach was ever seen, how many prewarm attempts
+    /// ran, and why the last wait failed. On cellular, "no-attach" almost
+    /// always means the loopback debug channel is down -- the log must say
+    /// so in one line instead of leaving a bare timeout to guess from.
+    private(set) static var sawDebugger = false
+    private(set) static var prewarmAttempts = 0
+    private(set) static var lastFailureReason = ""
+    private(set) static var lastFailureHint = ""
+    private static var waitStartedAt: Date?
 
     static var isDebuggerAttached: Bool {
         var flags: UInt32 = 0
@@ -48,7 +69,7 @@ enum ZCDroidJIT {
     static func installTrapGuard() {
         HuskLog.log("jit", "installing brk trap guard")
         husk_ios_jit_install_trap_handler()
-        HuskLog.log("jit", "trap guard installed -- an unserviced brk will return 0 instead of killing the process")
+        HuskLog.log("jit", "trap guard installed -- an unserviced JIT brk returns 0; any other brk fails closed with a jit: log line")
     }
 
     /// Claim the region if it can be claimed now. Safe to call repeatedly: it does
@@ -68,7 +89,13 @@ enum ZCDroidJIT {
     static func claimIfNeeded() {
         if husk_ios_jit_mapping_held() { claimed = true; stopPolling(); return }
         if isDebuggerAttached {
-            HuskLog.log("jit", "debugger attached; claiming \(jitBytes / (1024 * 1024)) MiB of JIT memory")
+            if !sawDebugger {
+                sawDebugger = true
+                let waited = waitStartedAt.map { String(format: "%.1fs", Date().timeIntervalSince($0)) } ?? "at launch"
+                HuskLog.log("jit", "CS_DEBUGGED first seen (attach landed, \(waited))")
+            }
+            prewarmAttempts += 1
+            HuskLog.log("jit", "debugger attached; claiming \(jitBytes / (1024 * 1024)) MiB of JIT memory (prewarm attempt \(prewarmAttempts))")
             if husk_ios_jit_prewarm(jitBytes) {
                 claimed = true
                 HuskLog.log("jit", "JIT region secured (dual mapping held)")
@@ -83,7 +110,7 @@ enum ZCDroidJIT {
                 // that gap fails its probe — that is a "not yet", not a "no",
                 // and the native side no longer latches the failure. Keep
                 // polling; waitForClaim owns the timeout.
-                HuskLog.log("jit", "JIT prewarm attempt failed (script may not be servicing traps yet); will retry")
+                HuskLog.log("jit", "JIT prewarm attempt \(prewarmAttempts) failed (script may not be servicing traps yet); will retry")
                 if !HuskLog.expectsTXM(model: HuskLog.deviceModel), husk_ios_jit_mapjit_works(),
                    husk_ios_jit_prewarm_self(jitBytes) {
                     claimed = true
@@ -132,6 +159,7 @@ enum ZCDroidJIT {
     /// then refuse to start the engine.
     @MainActor
     static func waitForClaim() async -> Bool {
+        waitStartedAt = Date()
         claimIfNeeded()
         if isClaimed { return true }
         for cycle in 0..<2 {
@@ -151,7 +179,18 @@ enum ZCDroidJIT {
                 startPolling()
             }
         }
-        HuskLog.log("jit", "JIT wait timed out: no dual mapping held (debuggerAttached=\(isDebuggerAttached))")
+        // One conclusive line: the reason class, the wait, and the counts
+        // that distinguish "attach never came" from "attach came but no
+        // mapping was granted".
+        let txm = HuskLog.expectsTXM(model: HuskLog.deviceModel)
+        lastFailureReason = sawDebugger ? "no-mapping" : "no-attach"
+        lastFailureHint = sawDebugger
+            ? "调试器已 attach，但未获得可执行内存映射。"
+            : "等待期间未等到调试器 attach。蜂窝网络（4G/5G）下通常是回环调试通道未通：请确认 Clash 的回环配置（10.7.0.1）或 LocalDevVPN 已开启。"
+        HuskLog.log("jit", "jit: FAILED reason=\(lastFailureReason) waited=40s attempts=\(prewarmAttempts) csDebuggedEver=\(sawDebugger) debuggerAttached=\(isDebuggerAttached) txm=\(txm)")
+        if !sawDebugger {
+            HuskLog.log("jit", "jit: no attach seen in 40s -- on cellular this usually means the loopback debug channel is down (Clash TUN loopback 10.7.0.1 / LocalDevVPN); the attach does not arrive over the cellular interface itself")
+        }
         return isClaimed
     }
 
@@ -162,6 +201,14 @@ enum ZCDroidJIT {
 }
 
 /// The launch JSON ZC writes into the core's Documents.
+///
+/// Decoded tolerantly (1.0.28): synthesized Decodable would throw on the
+/// first field whose JSON type drifted (a host writing `edgeBack` as a
+/// string, say) and take the whole launch down as "corrupt". Here each
+/// field decodes on its own: a type mismatch records the field in
+/// `mismatchedFields` and leaves it nil, so ZCDroidCompat can degrade that
+/// one feature and log it. Unknown keys are ignored, as before. Only a
+/// file that is not a JSON object at all still fails the decode.
 struct ZCDroidLaunch: Decodable {
     var package: String?
     var apkFiles: [String]?
@@ -182,6 +229,168 @@ struct ZCDroidLaunch: Decodable {
     /// means the phone's system appearance (not the host window's, which ZC
     /// themes dark regardless).
     var appearance: String?
+    /// Optional (core 1.0.28+): the launch-contract version the host wrote.
+    /// Absent means a legacy host (contract 0), which this core still runs.
+    var contractVersion: Int?
+    /// Optional (core 1.0.28+): the writing host's version ("2.0.0.44").
+    var hostVersion: String?
+    /// Optional (core 1.0.28+): the oldest core version this launch needs.
+    var minCoreVersion: String?
+    /// Fields present in the file but with an unexpected JSON type; they
+    /// were ignored. Filled by the decoder, never a JSON key itself.
+    var mismatchedFields: [String] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case package, apkFiles, dataDir, displayName, iconPath, edgeBack
+        case locale, appearance, contractVersion, hostVersion, minCoreVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        var mismatches: [String] = []
+        func field<T: Decodable>(_ type: T.Type, _ key: CodingKeys) -> T? {
+            guard container.contains(key) else { return nil }
+            do {
+                return try container.decodeIfPresent(type, forKey: key)
+            } catch {
+                mismatches.append(key.stringValue)
+                return nil
+            }
+        }
+        package = field(String.self, .package)
+        apkFiles = field([String].self, .apkFiles)
+        dataDir = field(String.self, .dataDir)
+        displayName = field(String.self, .displayName)
+        iconPath = field(String.self, .iconPath)
+        edgeBack = field(Bool.self, .edgeBack)
+        locale = field(String.self, .locale)
+        appearance = field(String.self, .appearance)
+        contractVersion = field(Int.self, .contractVersion)
+        hostVersion = field(String.self, .hostVersion)
+        minCoreVersion = field(String.self, .minCoreVersion)
+        mismatchedFields = mismatches
+    }
+}
+
+/// Core/host compatibility gate (1.0.28). The core and ZC update on
+/// independent cadences, so either side can be newer:
+///
+/// - Old host + new core: the host writes no contractVersion (contract 0)
+///   and may omit displayName/iconPath/locale/appearance. The core runs,
+///   degrading each absent feature to its fallback, and logs what it
+///   degraded. Nothing about a legacy launch is an error.
+/// - New host + old core: the host's version.json check (minHostVersion /
+///   contractVersion there) is the first line; this gate is the last. A
+///   launch demanding a contract or core version above this build is
+///   refused on the failure screen — no engine start, no data written,
+///   no fatal marker (the app is not a crasher; updating the core makes
+///   the same launch valid, so the host must not stop relaunching it).
+///
+/// Every verdict logs one `compat:` line: `compat: ok ...` with the
+/// degraded list, or `compat: REFUSE ...` with the reason.
+enum ZCDroidCompat {
+    /// The launch-contract version this core speaks. Bump only on a
+    /// breaking contract change; additive optional fields keep the number.
+    static let contractVersion = 1
+    /// Oldest host this core supports. 2.0.0.25 introduced the
+    /// ZCModules/ZCDroid launch layout this core stages around; the
+    /// pre-.25 legacy file is still read as a fallback, but a host that
+    /// declares a version below the floor is refused rather than run on
+    /// an unsupported layout. Hosts that declare nothing (every host
+    /// before the field existed) are treated as legacy and run degraded.
+    static let minHostVersion = "2.0.0.25"
+
+    static var coreVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+    static var coreBuild: Int {
+        Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
+    }
+
+    /// Numeric dotted-version compare: components compare as integers
+    /// (1.0.10 > 1.0.9, never lexical), missing components count as 0,
+    /// a non-numeric suffix on a component is ignored.
+    static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        func parts(_ v: String) -> [Int] {
+            v.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        }
+        let a = parts(lhs), b = parts(rhs)
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0
+            let y = i < b.count ? b[i] : 0
+            if x != y { return x < y ? .orderedAscending : .orderedDescending }
+        }
+        return .orderedSame
+    }
+
+    /// Whether (version, build) is a genuine update over the other pair:
+    /// version decides first, build breaks an exact version tie. Equal
+    /// or lower is never an update, so a downgrade is never misreported
+    /// as one. The host's update check mirrors this rule (see the
+    /// version.json spec in scripts/zcdroid_version_template.json).
+    static func isNewer(version: String, build: Int, thanVersion: String, thanBuild: Int) -> Bool {
+        switch compareVersions(version, thanVersion) {
+        case .orderedDescending: return true
+        case .orderedAscending: return false
+        case .orderedSame: return build > thanBuild
+        }
+    }
+
+    /// Judge one decoded launch. Returns nil when the launch may proceed
+    /// (the launch is sanitized in place: unusable optional values are
+    /// dropped to their fallbacks), or the user-facing refusal when it
+    /// must not. Logs exactly one `compat:` line either way.
+    static func evaluate(_ launch: inout ZCDroidLaunch) -> String? {
+        let contract = launch.contractVersion ?? 0
+        var degraded: [String] = []
+        if launch.contractVersion == nil { degraded.append("contractVersion absent (legacy host)") }
+        if contract < 0 { degraded.append("contractVersion \(contract) ignored (treated as legacy)") }
+        for name in launch.mismatchedFields { degraded.append("\(name) ignored (unexpected JSON type)") }
+        if launch.displayName == nil { degraded.append("displayName absent (core branding)") }
+        if launch.iconPath == nil { degraded.append("iconPath absent (no loading icon)") }
+        if launch.dataDir == nil || launch.dataDir!.isEmpty { degraded.append("dataDir absent (core fallback path)") }
+        if let appearance = launch.appearance, appearance != "light", appearance != "dark" {
+            degraded.append("appearance '\(appearance)' ignored (system appearance)")
+            launch.appearance = nil
+        }
+        if let locale = launch.locale {
+            let trimmed = locale.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.contains(" ") {
+                degraded.append("locale '\(locale)' ignored (phone language)")
+                launch.locale = nil
+            } else {
+                launch.locale = trimmed
+            }
+        }
+        if let files = launch.apkFiles {
+            let usable = files.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            if usable.count != files.count { degraded.append("empty apkFiles entries dropped") }
+            launch.apkFiles = usable
+        }
+
+        let hostForLog = launch.hostVersion ?? "-"
+        let coreForLog = "\(coreVersion)(\(coreBuild))"
+        func refuse(_ reason: String, _ userCopy: String) -> String {
+            HuskLog.log("compat", "compat: REFUSE \(reason) contract=\(contract) host=\(hostForLog) core=\(coreForLog) action=failure-screen (no engine start, no state written)")
+            return userCopy
+        }
+        if contract > contractVersion {
+            return refuse("contractVersion \(contract) > core supports \(contractVersion)",
+                          "ZC 与核心版本不兼容：ZC 的启动契约版本 \(contract) 高于核心支持的 \(contractVersion)。\n请更新 ZC Droid 核心后重新打开。")
+        }
+        if let minCore = launch.minCoreVersion,
+           compareVersions(coreVersion, minCore) == .orderedAscending {
+            return refuse("core \(coreVersion) < minCoreVersion \(minCore)",
+                          "ZC 与核心版本不兼容：此应用需要核心 \(minCore) 或更高，当前核心是 \(coreVersion)。\n请更新 ZC Droid 核心后重新打开。")
+        }
+        if let host = launch.hostVersion,
+           compareVersions(host, minHostVersion) == .orderedAscending {
+            return refuse("host \(host) < minHostVersion \(minHostVersion)",
+                          "ZC 与核心版本不兼容：核心 \(coreVersion) 需要 ZC \(minHostVersion) 或更高，当前 ZC 是 \(host)。\n请先更新 ZC 后重新打开。")
+        }
+        HuskLog.log("compat", "compat: ok contract=\(contract) host=\(launch.hostVersion ?? "-") core=\(coreVersion)(\(coreBuild)) degraded=[\(degraded.joined(separator: "; "))]")
+        return nil
+    }
 }
 
 /// One app ready to run: resolved paths, its engine, and which way up it draws.
@@ -283,7 +492,10 @@ final class ZCDroidModel: ObservableObject {
             HuskLog.log("zcdroid", "switch requested while \(spec.package) is running; exiting so a fresh core process starts the new app")
             launchGeneration += 1
             phase = .waiting("正在切换应用…")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { HuskLog.markCleanExit("app-switch"); exit(0) }
+            // _exit, not exit: a wedged guest must not get atexit handlers
+            // or static destructors between it and termination (the log and
+            // death marker are already fsync'd by markCleanExit).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { HuskLog.markCleanExit("app-switch"); Darwin._exit(0) }
             return
         }
         if scanning {
@@ -294,7 +506,7 @@ final class ZCDroidModel: ObservableObject {
             return
         }
 
-        let launch: ZCDroidLaunch
+        var launch: ZCDroidLaunch
         switch readLaunch() {
         case .ok(let value):
             launch = value
@@ -302,6 +514,7 @@ final class ZCDroidModel: ObservableObject {
             phase = .waiting("未找到启动配置（Documents/ZCModules/ZCDroid/launch.json）。\n请从 ZC 桌面打开一个安卓应用。")
             return
         case .corrupt(let rel):
+            HuskLog.log("compat", "compat: REFUSE launch file Documents/\(rel) is not a JSON object core=\(ZCDroidCompat.coreVersion)(\(ZCDroidCompat.coreBuild)) action=failure-screen (no engine start, no state written)")
             fail("启动配置损坏（Documents/\(rel) 无法解析）。\n请从 ZC 桌面重新打开这个应用，ZC 会重写配置。")
             return
         }
@@ -314,6 +527,14 @@ final class ZCDroidModel: ObservableObject {
             fail("启动配置与要打开的应用不一致：ZC 请求 \(expectedPackage)，配置里是 \(staged)。\n请关闭窗口后从 ZC 桌面重新打开。")
             return
         }
+        // Compatibility gate (1.0.28): judge the contract before any scan
+        // or engine work. A refusal lands on the failure screen with the
+        // reason in the log's `compat:` line; it never marks the app
+        // fatal, so updating the core (or ZC) makes the same launch work.
+        if let refusal = ZCDroidCompat.evaluate(&launch) {
+            fail(refusal)
+            return
+        }
         let package = launch.package ?? ""
         guard let apkFiles = launch.apkFiles, !apkFiles.isEmpty else {
             fail("启动配置里没有 APK 文件（apkFiles 为空）。")
@@ -324,6 +545,10 @@ final class ZCDroidModel: ObservableObject {
             fail("找不到 APK 文件：\n\(path)\n请确认 ZC 已把应用文件放进核心的 Documents。")
             return
         }
+        // Bar colors are per-app: drop the previous app's file so the host
+        // never paints this launch with stale colors before the app's
+        // first bar report rewrites it.
+        try? FileManager.default.removeItem(at: Self.documents.appendingPathComponent("ZCModules/ZCDroid/bar-colors.json"))
         HuskLog.log("zcdroid", "launch: package=\(package) apks=\(apkPaths) dataDir=\(launch.dataDir ?? "-")")
         appDisplayName = launch.displayName
         appIcon = launch.iconPath.flatMap { UIImage(contentsOfFile: Self.resolve($0)) }
@@ -437,7 +662,7 @@ final class ZCDroidModel: ObservableObject {
             }
             HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) jitClaimed=\(claimed) jitMappingHeld=\(husk_ios_jit_mapping_held()) dataDir=\(dataDir)")
             guard claimed else {
-                self.fail("JIT 未就绪：等待约 40 秒仍未获得可执行内存，核心没有启动应用。\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
+                self.fail("JIT 未就绪：等待约 40 秒仍未获得可执行内存，核心没有启动应用。\n\(ZCDroidJIT.lastFailureHint)\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
                 return
             }
             self.phase = .running(ZCDroidRunSpec(package: package, apkPaths: apkPaths,
@@ -589,11 +814,27 @@ struct ZCDroidRunView: View {
                           scale: 2, windowed: true, edgeBack: spec.edgeBack,
                           locale: spec.locale, appearance: spec.appearance)
                 .ignoresSafeArea()
-            if unity.state == Int32(HUSK_UNITY_FAILED) {
+            if unity.presentFailed {
+                failureOverlay(title: "画面呈现卡住",
+                               text: "应用的画面无法送到屏幕（呈现通道阻塞，恢复已失败）。核心将自动退出，重新打开窗口即可重试。详情见下方日志（egl: swap blocked）。")
+            } else if unity.state == Int32(HUSK_UNITY_FAILED) {
                 failureOverlay(title: "应用启动失败",
                                text: "引擎未能启动。常见原因：JIT 未就绪（ZC 设置里安卓核心的 JIT 未开）、应用用了核心还不支持的功能。详情见下方日志。")
             } else if unity.state == Int32(HUSK_UNITY_ENDED) {
                 failureOverlay(title: "应用已退出", text: "应用结束了运行。关闭窗口后可重新打开。")
+            } else if unity.presentStalled {
+                VStack {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        Text("画面卡住，正在恢复…")
+                            .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.black.opacity(0.65), in: Capsule())
+                    Spacer()
+                }
+                .padding(.top, 14)
+                .allowsHitTesting(false)
             } else if unity.state != Int32(HUSK_UNITY_RUNNING) {
                 VStack {
                     HStack(spacing: 8) {

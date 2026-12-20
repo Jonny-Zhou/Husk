@@ -79,23 +79,179 @@ public class PackageManager {
         for (String s : SYSTEM_STUBS) if (s.equals(pkg)) return true;
         return false;
     }
+    /** The uid a package runs as: the app's own, the platform's for system packages, and a stable per-package uid
+        for the other installed APKs (never the same for two packages: an app grouping by uid must not merge them). */
+    static int uidFor(String pkg) {
+        if (mine(pkg)) return android.os.Process.myUid();
+        if ("android".equals(pkg)) return 1000;
+        if ("com.android.shell".equals(pkg)) return 2000;
+        if (stubSystem(pkg)) return 1000;
+        if (husk.GooglePackages.is(pkg)) return husk.GooglePackages.applicationInfo(pkg).uid;
+        java.util.ArrayList<String> installed = installedApks();
+        int n = 0;
+        for (String s : installed) {
+            if (mine(s)) continue;
+            if (s.equals(pkg)) return 10002 + n;
+            n++;
+        }
+        /* an uninstalled package named by an archive: the uid it would take, by the same ordering */
+        int slot = 0;
+        for (String s : installed) if (!mine(s) && s.compareTo(pkg) < 0) slot++;
+        return 10002 + slot;
+    }
+
+    /** Another APK's parsed manifest and resources, cached by path and mtime. */
+    static final class ArchiveInfo {
+        husk.Manifest.Archive archive;
+        husk.ArchiveResources resources;
+        long mtime;
+    }
+    private static final java.util.HashMap<String, ArchiveInfo> sArchives = new java.util.HashMap<>();
+    static ArchiveInfo archiveInfo(String apkPath) {
+        if (apkPath == null) return null;
+        java.io.File f = new java.io.File(apkPath);
+        if (!f.isFile()) return null;
+        synchronized (sArchives) {
+            ArchiveInfo ai = sArchives.get(apkPath);
+            if (ai != null && ai.mtime == f.lastModified()) return ai;
+            ai = new ArchiveInfo();
+            ai.mtime = f.lastModified();
+            ai.archive = husk.Manifest.parseArchive(apkPath);
+            ai.resources = new husk.ArchiveResources(apkPath);
+            sArchives.put(apkPath, ai);
+            return ai;
+        }
+    }
+    private static java.io.File installedApkFile(String pkg) {
+        java.io.File root = appsRoot();
+        if (root == null) return null;
+        java.io.File apk = new java.io.File(new java.io.File(root, pkg), "base.apk");
+        return apk.isFile() ? apk : null;
+    }
+    static boolean knownPackage(String pkg) {
+        return pkg != null && (mine(pkg) || "android".equals(pkg) || stubSystem(pkg) || husk.GooglePackages.is(pkg) || installedApkFile(pkg) != null);
+    }
+    /** The Apps/ folder an installed package's base.apk lives in, for PackageInstaller's commit. */
+    static java.io.File appsRootDir() { return appsRoot(); }
+    private static Signature[] certsFor(String pkg) {
+        if (mine(pkg) || "android".equals(pkg) || stubSystem(pkg)) return husk.ApkSigner.signatures();
+        if (husk.GooglePackages.is(pkg)) return husk.GooglePackages.packageInfo(pkg).signatures;
+        java.io.File apk = installedApkFile(pkg);
+        return apk != null ? husk.ApkSigner.signatures(apk.getPath()) : null;
+    }
+
     private static PackageInfo shallowInfo(String pkg, boolean system) {
         PackageInfo p = new PackageInfo();
         p.packageName = pkg; p.versionCode = 1; p.versionName = "1.0";
         ApplicationInfo a = new ApplicationInfo();
         a.packageName = a.processName = pkg; a.enabled = true;
-        a.flags = system ? ApplicationInfo.FLAG_SYSTEM : 0;
+        a.flags = (system ? ApplicationInfo.FLAG_SYSTEM : 0) | ApplicationInfo.FLAG_HAS_CODE | ApplicationInfo.FLAG_INSTALLED
+            | ApplicationInfo.FLAG_ALLOW_BACKUP | ApplicationInfo.FLAG_SUPPORTS_RTL | ApplicationInfo.FLAG_HARDWARE_ACCELERATED
+            | ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS;
+        a.uid = uidFor(pkg);
         a.targetSdkVersion = android.os.Build.VERSION.SDK_INT; a.minSdkVersion = 26;
         a.nonLocalizedLabel = pkg;
         java.io.File root = appsRoot();
-        if (root != null && !system) {
+        if (system) {
+            a.sourceDir = a.publicSourceDir = "/system/app/" + pkg + "/base.apk";
+            a.dataDir = "/data/data/" + pkg;
+            p.signatures = husk.ApkSigner.signatures();
+            p.signingInfo = new SigningInfo(p.signatures, husk.ApkSigner.schemeVersion());
+        } else if (root != null) {
             java.io.File apk = new java.io.File(new java.io.File(root, pkg), "base.apk");
-            if (apk.isFile()) { a.sourceDir = apk.getPath(); p.firstInstallTime = p.lastUpdateTime = apk.lastModified(); }
+            if (apk.isFile()) {
+                a.sourceDir = a.publicSourceDir = apk.getPath();
+                a.nativeLibraryDir = apk.getParent() + "/lib";
+                a.dataDir = "/data/data/" + pkg;
+                p.firstInstallTime = p.lastUpdateTime = apk.lastModified();
+                ArchiveInfo ai = archiveInfo(apk.getPath());
+                if (ai != null && ai.archive != null) {
+                    p.versionCode = ai.archive.versionCode;
+                    p.versionName = ai.archive.versionName != null ? ai.archive.versionName : "1.0";
+                    a.targetSdkVersion = ai.archive.targetSdk;
+                    a.minSdkVersion = ai.archive.minSdk;
+                    a.labelRes = ai.archive.appLabelRes;
+                    a.icon = ai.archive.appIconRes;
+                    a.theme = ai.archive.appTheme;
+                    String label = ai.archive.appLabelText != null ? ai.archive.appLabelText : ai.resources.label(ai.archive.appLabelRes);
+                    if (label != null) a.nonLocalizedLabel = label;
+                    p.requestedPermissions = ai.archive.permissions.toArray(new String[0]);
+                    p.requestedPermissionsFlags = new int[p.requestedPermissions.length];
+                    java.util.Arrays.fill(p.requestedPermissionsFlags, PackageInfo.REQUESTED_PERMISSION_GRANTED);
+                }
+                p.signatures = husk.ApkSigner.signatures(apk.getPath());
+                p.signingInfo = new SigningInfo(p.signatures, husk.ApkSigner.schemeVersion(apk.getPath()));
+            }
         }
         p.applicationInfo = a;
-        p.signatures = new Signature[] { new Signature("") };
-        p.requestedPermissions = new String[0];
-        p.requestedPermissionsFlags = new int[0];
+        if (p.signatures == null) p.signatures = new Signature[] { new Signature("") };
+        if (p.requestedPermissions == null) { p.requestedPermissions = new String[0]; p.requestedPermissionsFlags = new int[0]; }
+        return p;
+    }
+    /** An APK file that is not (or not yet) installed, read the way the platform reads it for
+        getPackageArchiveInfo: the manifest names the package, its version, label and icon
+        resources and the components it declares; the signing certificates come from the file
+        itself. The ApplicationInfo's sourceDir is the archive path, so loadLabel/loadIcon and
+        getResourcesForApplication resolve against this APK's own resources. Null when the file
+        is not a readable APK, as on Android. */
+    static PackageInfo archivePackageInfo(String apkPath, int flags) {
+        ArchiveInfo ai = archiveInfo(apkPath);
+        if (ai == null || ai.archive == null || ai.archive.packageName == null) return null;
+        husk.Manifest.Archive ar = ai.archive;
+        String pkg = ar.packageName;
+        PackageInfo p = new PackageInfo();
+        p.packageName = pkg;
+        p.versionCode = ar.versionCode;
+        p.versionName = ar.versionName != null ? ar.versionName : "1.0";
+        java.io.File apk = new java.io.File(apkPath);
+        p.firstInstallTime = p.lastUpdateTime = apk.lastModified();
+        p.requestedPermissions = ar.permissions.toArray(new String[0]);
+        p.requestedPermissionsFlags = new int[p.requestedPermissions.length];
+        java.util.Arrays.fill(p.requestedPermissionsFlags, PackageInfo.REQUESTED_PERMISSION_GRANTED);
+        if ((flags & GET_PERMISSIONS) != 0) {
+            p.permissions = new PermissionInfo[ar.declaredPermissions.size()];
+            for (int i = 0; i < p.permissions.length; i++) p.permissions[i] = permissionInfo(ar.declaredPermissions.get(i), pkg);
+        }
+        ApplicationInfo a = new ApplicationInfo();
+        a.packageName = pkg;
+        a.processName = pkg;
+        a.className = ar.applicationClass;
+        a.name = ar.applicationClass;
+        a.enabled = true;
+        a.uid = uidFor(pkg);
+        a.targetSdkVersion = ar.targetSdk;
+        a.minSdkVersion = ar.minSdk;
+        a.labelRes = ar.appLabelRes;
+        a.icon = ar.appIconRes;
+        a.theme = ar.appTheme;
+        String label = ar.appLabelText != null ? ar.appLabelText : ai.resources.label(ar.appLabelRes);
+        a.nonLocalizedLabel = label != null ? label : pkg;
+        a.sourceDir = a.publicSourceDir = apkPath;
+        a.nativeLibraryDir = apk.getParent() != null ? apk.getParent() + "/lib" : "/data/app/" + pkg + "/lib";
+        a.dataDir = "/data/data/" + pkg;
+        a.flags = ApplicationInfo.FLAG_HAS_CODE | ApplicationInfo.FLAG_ALLOW_BACKUP | ApplicationInfo.FLAG_SUPPORTS_RTL
+            | ApplicationInfo.FLAG_HARDWARE_ACCELERATED | ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS
+            | (knownPackage(pkg) ? ApplicationInfo.FLAG_INSTALLED : 0);
+        p.applicationInfo = a;
+        if ((flags & GET_ACTIVITIES) != 0) {
+            p.activities = new ActivityInfo[ar.activities.size()];
+            for (int i = 0; i < p.activities.length; i++) { p.activities[i] = activity(pkg, ar.activities.get(i)); p.activities[i].applicationInfo = a; }
+        }
+        if ((flags & GET_RECEIVERS) != 0) {
+            p.receivers = new ActivityInfo[ar.receivers.size()];
+            for (int i = 0; i < p.receivers.length; i++) { p.receivers[i] = activity(pkg, ar.receivers.get(i)); p.receivers[i].applicationInfo = a; }
+        }
+        if ((flags & GET_SERVICES) != 0) {
+            p.services = new ServiceInfo[ar.services.size()];
+            for (int i = 0; i < p.services.length; i++) { p.services[i] = service(pkg, ar.services.get(i)); p.services[i].applicationInfo = a; }
+        }
+        if ((flags & GET_PROVIDERS) != 0) {
+            p.providers = new ProviderInfo[ar.providers.size()];
+            for (int i = 0; i < p.providers.length; i++) { p.providers[i] = provider(pkg, ar.providers.get(i)); p.providers[i].applicationInfo = a; }
+        }
+        p.signatures = husk.ApkSigner.signatures(apkPath);
+        p.signingInfo = new SigningInfo(p.signatures, husk.ApkSigner.schemeVersion(apkPath));
+        if (p.signatures == null) p.signatures = new Signature[0];
         return p;
     }
     /* the process a component names (android:process: ":x" is the app's own "<package>:x"), the app's process when it names none */
@@ -103,15 +259,28 @@ public class PackageManager {
         String pkg = husk.Native.packageName();
         return c.process == null || c.process.isEmpty() ? pkg : c.process.startsWith(":") ? pkg + c.process : c.process;
     }
-    private static ActivityInfo activity(husk.Manifest.Component c) {
+    /* a component's stored enabled state (setComponentEnabledSetting) over its manifest state: an app that disabled
+       its own alias (an icon switcher) must read it back disabled, or query results keep offering it */
+    private static boolean componentEnabled(String pkg, husk.Manifest.Component c) {
+        if (mine(pkg)) {
+            int state = self().getComponentEnabledSetting(new ComponentName(pkg, c.name));
+            if (state == COMPONENT_ENABLED_STATE_DISABLED || state == COMPONENT_ENABLED_STATE_DISABLED_USER || state == COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED) return false;
+            if (state == COMPONENT_ENABLED_STATE_ENABLED) return true;
+        }
+        return c.enabled;
+    }
+    private static ActivityInfo activity(husk.Manifest.Component c) { return activity(husk.Native.packageName(), c); }
+    private static ActivityInfo activity(String pkg, husk.Manifest.Component c) {
         ActivityInfo a = new ActivityInfo();
-        a.name = c.name; a.packageName = husk.Native.packageName(); a.theme = c.theme; a.labelRes = c.label; a.icon = c.icon; a.screenOrientation = c.screenOrientation;
-        a.configChanges = c.configChanges; a.launchMode = c.launchMode; a.exported = c.exported; a.enabled = c.enabled; a.metaData = c.metaData; a.parentActivityName = c.parentActivity;
-        a.softInputMode = c.windowSoftInputMode; a.processName = process(c); a.taskAffinity = a.packageName;
+        a.name = c.name; a.packageName = pkg; a.theme = c.theme; a.labelRes = c.label; a.icon = c.icon; a.screenOrientation = c.screenOrientation;
+        a.configChanges = c.configChanges; a.launchMode = c.launchMode; a.exported = c.exported; a.enabled = componentEnabled(pkg, c); a.metaData = c.metaData; a.parentActivityName = c.parentActivity;
+        a.softInputMode = c.windowSoftInputMode; a.processName = mine(pkg) ? process(c) : (c.process == null || c.process.isEmpty() ? pkg : c.process.startsWith(":") ? pkg + c.process : c.process); a.taskAffinity = a.packageName;
         return a;
     }
-    private static ServiceInfo service(husk.Manifest.Component c) { ServiceInfo s = new ServiceInfo(); s.name = c.name; s.packageName = husk.Native.packageName(); s.exported = c.exported; s.enabled = c.enabled; s.metaData = c.metaData; s.permission = c.permission; s.processName = process(c); return s; }
-    private static ProviderInfo provider(husk.Manifest.Component c) { ProviderInfo p = new ProviderInfo(); p.name = c.name; p.packageName = husk.Native.packageName(); p.authority = c.authorities; p.exported = c.exported; p.metaData = c.metaData; p.processName = process(c); return p; }
+    private static ServiceInfo service(husk.Manifest.Component c) { return service(husk.Native.packageName(), c); }
+    private static ServiceInfo service(String pkg, husk.Manifest.Component c) { ServiceInfo s = new ServiceInfo(); s.name = c.name; s.packageName = pkg; s.exported = c.exported; s.enabled = componentEnabled(pkg, c); s.metaData = c.metaData; s.permission = c.permission; s.processName = mine(pkg) ? process(c) : pkg; return s; }
+    private static ProviderInfo provider(husk.Manifest.Component c) { return provider(husk.Native.packageName(), c); }
+    private static ProviderInfo provider(String pkg, husk.Manifest.Component c) { ProviderInfo p = new ProviderInfo(); p.name = c.name; p.packageName = pkg; p.authority = c.authorities; p.exported = c.exported; p.enabled = componentEnabled(pkg, c); p.metaData = c.metaData; p.processName = mine(pkg) ? process(c) : pkg; return p; }
     public PackageInfo getPackageInfo(String pkg, int flags) throws NameNotFoundException {
         if ("android".equals(pkg)) {
             // the platform itself (okhttp, Play libraries and WebView checks read its version)
@@ -119,8 +288,10 @@ public class PackageManager {
             p.packageName = "android"; p.versionCode = android.os.Build.VERSION.SDK_INT; p.versionName = android.os.Build.VERSION.RELEASE;
             ApplicationInfo a = new ApplicationInfo();
             a.packageName = a.processName = "android"; a.flags = ApplicationInfo.FLAG_SYSTEM; a.targetSdkVersion = a.minSdkVersion = android.os.Build.VERSION.SDK_INT; a.enabled = true;
+            a.uid = 1000; a.sourceDir = a.publicSourceDir = "/system/framework/framework-res.apk"; a.dataDir = "/data/system";
             p.applicationInfo = a;
-            p.signatures = new Signature[] { new Signature("") };
+            p.signatures = husk.ApkSigner.signatures();
+            p.signingInfo = new SigningInfo(p.signatures, husk.ApkSigner.schemeVersion());
             return p;
         }
         if (husk.GooglePackages.is(pkg)) return husk.GooglePackages.packageInfo(pkg);
@@ -222,30 +393,183 @@ public class PackageManager {
         return new String[] { "android.test.base", "android.test.mock", "android.test.runner", "org.apache.http.legacy",
                               "android.ext.shared", "javax.obex" };
     }
-    public int checkPermission(String perm, String pkg) { return PERMISSION_GRANTED; }
+    public int checkPermission(String perm, String pkg) {
+        if (perm == null || pkg == null) return PERMISSION_DENIED;
+        if (mine(pkg)) { husk.Manifest.read(); return husk.Manifest.permissions.contains(perm) ? PERMISSION_GRANTED : PERMISSION_DENIED; }
+        if ("android".equals(pkg) || stubSystem(pkg) || husk.GooglePackages.is(pkg)) return PERMISSION_GRANTED;
+        java.io.File apk = installedApkFile(pkg);
+        if (apk == null) return PERMISSION_DENIED;
+        ArchiveInfo ai = archiveInfo(apk.getPath());
+        return ai != null && ai.archive != null && ai.archive.permissions.contains(perm) ? PERMISSION_GRANTED : PERMISSION_DENIED;
+    }
     public boolean isPermissionRevokedByPolicy(String perm, String pkg) { return false; }
-    public PermissionInfo getPermissionInfo(String name, int flags) throws NameNotFoundException { PermissionInfo p = new PermissionInfo(); p.name = name; return p; }
-    public int checkSignatures(String a, String b) { return SIGNATURE_MATCH; }
-    public int checkSignatures(int a, int b) { return SIGNATURE_MATCH; }
-    public boolean hasSigningCertificate(String pkg, byte[] cert, int type) { return true; }
+    /* the platform's own permissions and their protection levels (the ones an app asks about when deciding what it may do) */
+    private static final java.util.HashSet<String> PERM_DANGEROUS = new java.util.HashSet<>(java.util.Arrays.asList(
+        "android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_AUDIO", "android.permission.CAMERA", "android.permission.RECORD_AUDIO",
+        "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_BACKGROUND_LOCATION",
+        "android.permission.READ_CONTACTS", "android.permission.WRITE_CONTACTS", "android.permission.GET_ACCOUNTS", "android.permission.READ_CALENDAR",
+        "android.permission.WRITE_CALENDAR", "android.permission.SEND_SMS", "android.permission.RECEIVE_SMS", "android.permission.READ_SMS",
+        "android.permission.CALL_PHONE", "android.permission.READ_PHONE_STATE", "android.permission.READ_PHONE_NUMBERS", "android.permission.BODY_SENSORS",
+        "android.permission.POST_NOTIFICATIONS", "android.permission.NEARBY_WIFI_DEVICES", "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_ADVERTISE", "android.permission.UWB_RANGING", "android.permission.ACTIVITY_RECOGNITION"));
+    private static final java.util.HashSet<String> PERM_SIGNATURE = new java.util.HashSet<>(java.util.Arrays.asList(
+        "android.permission.BIND_ACCESSIBILITY_SERVICE", "android.permission.BIND_DEVICE_ADMIN", "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+        "android.permission.BIND_VPN_SERVICE", "android.permission.BIND_WALLPAPER", "android.permission.MANAGE_USERS", "android.permission.INSTALL_PACKAGES",
+        "android.permission.DELETE_PACKAGES", "android.permission.WRITE_SECURE_SETTINGS", "android.permission.READ_PRIVILEGED_PHONE_STATE",
+        "android.permission.MASTER_CLEAR", "android.permission.BATTERY_STATS", "android.permission.DEVICE_POWER", "android.permission.SET_TIME"));
+    public PermissionInfo getPermissionInfo(String name, int flags) throws NameNotFoundException {
+        if (name == null) throw new NameNotFoundException("null");
+        husk.Manifest.read();
+        for (husk.Manifest.DeclaredPermission dp : husk.Manifest.declaredPermissions) if (name.equals(dp.name)) return permissionInfo(dp, husk.Native.packageName());
+        for (String pkg : installedApks()) {
+            if (mine(pkg)) continue;
+            java.io.File apk = installedApkFile(pkg);
+            ArchiveInfo ai = apk != null ? archiveInfo(apk.getPath()) : null;
+            if (ai != null && ai.archive != null) for (husk.Manifest.DeclaredPermission dp : ai.archive.declaredPermissions) if (name.equals(dp.name)) return permissionInfo(dp, pkg);
+        }
+        if (!name.startsWith("android.permission.")) throw new NameNotFoundException(name);
+        PermissionInfo p = new PermissionInfo();
+        p.name = name; p.packageName = "android";
+        p.nonLocalizedLabel = name.substring("android.permission.".length()).replace('_', ' ');
+        if (PERM_DANGEROUS.contains(name)) p.protectionLevel = PermissionInfo.PROTECTION_DANGEROUS;
+        else if (PERM_SIGNATURE.contains(name)) p.protectionLevel = PermissionInfo.PROTECTION_SIGNATURE;
+        else if (name.equals("android.permission.MANAGE_EXTERNAL_STORAGE") || name.equals("android.permission.REQUEST_INSTALL_PACKAGES")) p.protectionLevel = PermissionInfo.PROTECTION_SIGNATURE | PermissionInfo.PROTECTION_FLAG_APPOP;
+        else if (name.equals("android.permission.WRITE_SETTINGS") || name.equals("android.permission.SYSTEM_ALERT_WINDOW")) p.protectionLevel = PermissionInfo.PROTECTION_SIGNATURE | PermissionInfo.PROTECTION_FLAG_APPOP | PermissionInfo.PROTECTION_FLAG_PREINSTALLED | PermissionInfo.PROTECTION_FLAG_DEVELOPMENT;
+        else p.protectionLevel = PermissionInfo.PROTECTION_NORMAL;
+        return p;
+    }
+    private static PermissionInfo permissionInfo(husk.Manifest.DeclaredPermission dp, String pkg) {
+        PermissionInfo p = new PermissionInfo();
+        p.name = dp.name; p.packageName = pkg; p.protectionLevel = dp.protectionLevel; p.labelRes = dp.labelRes;
+        p.nonLocalizedLabel = dp.label != null ? dp.label : dp.name.substring(dp.name.lastIndexOf('.') + 1);
+        return p;
+    }
+    private static java.util.HashSet<String> certKeys(Signature[] sigs) {
+        java.util.HashSet<String> out = new java.util.HashSet<>();
+        if (sigs != null) for (Signature s : sigs) { byte[] b = s.toByteArray(); if (b.length > 0) out.add(java.util.Base64.getEncoder().encodeToString(b)); }
+        return out;
+    }
+    public int checkSignatures(String a, String b) {
+        Signature[] sa = certsFor(a), sb = certsFor(b);
+        if (sa == null || sb == null) return SIGNATURE_UNKNOWN_PACKAGE;
+        java.util.HashSet<String> ka = certKeys(sa), kb = certKeys(sb);
+        if (ka.isEmpty() || kb.isEmpty()) return SIGNATURE_UNKNOWN_PACKAGE;
+        return ka.equals(kb) ? SIGNATURE_MATCH : SIGNATURE_NO_MATCH;
+    }
+    public int checkSignatures(int a, int b) {
+        String[] pa = getPackagesForUid(a), pb = getPackagesForUid(b);
+        if (pa == null || pb == null || pa.length == 0 || pb.length == 0) return SIGNATURE_UNKNOWN_PACKAGE;
+        return checkSignatures(pa[0], pb[0]);
+    }
+    public boolean hasSigningCertificate(String pkg, byte[] cert, int type) {
+        Signature[] sigs = certsFor(pkg);
+        if (sigs == null || cert == null) return false;
+        for (Signature s : sigs) {
+            byte[] raw = s.toByteArray();
+            if (type == CERT_INPUT_SHA256) {
+                try {
+                    byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw);
+                    if (java.util.Arrays.equals(digest, cert)) return true;
+                } catch (Exception e) { return false; }
+            } else if (java.util.Arrays.equals(raw, cert)) return true;
+        }
+        return false;
+    }
     public CharSequence getApplicationLabel(ApplicationInfo a) { return a.loadLabel(this); }
     public android.graphics.drawable.Drawable getApplicationIcon(ApplicationInfo a) { return a.loadIcon(this); }
     public android.graphics.drawable.Drawable getApplicationIcon(String pkg) throws NameNotFoundException { return getApplicationIcon(getApplicationInfo(pkg, 0)); }
     public android.graphics.drawable.Drawable getApplicationLogo(ApplicationInfo a) { return null; }
     public android.graphics.drawable.Drawable getActivityIcon(ComponentName c) throws NameNotFoundException { return getActivityInfo(c, 0).loadIcon(this); }
     public android.graphics.drawable.Drawable getDefaultActivityIcon() { return new android.graphics.drawable.ColorDrawable(0); }
-    public android.graphics.drawable.Drawable getDrawable(String pkg, int res, ApplicationInfo a) { try { return husk.ContextImpl.app().getResources().getDrawable(res); } catch (Exception e) { return null; } }
-    public CharSequence getText(String pkg, int res, ApplicationInfo a) { try { return husk.ContextImpl.app().getResources().getText(res); } catch (Exception e) { return null; } }
-    public android.content.res.Resources getResourcesForApplication(String pkg) throws NameNotFoundException { if (!mine(pkg) && !"android".equals(pkg)) throw new NameNotFoundException(pkg); return husk.ContextImpl.app().getResources(); }
-    public android.content.res.Resources getResourcesForApplication(ApplicationInfo a) throws NameNotFoundException { return getResourcesForApplication(a.packageName); }
+    public android.graphics.drawable.Drawable getDrawable(String pkg, int res, ApplicationInfo a) {
+        try { return getResourcesForApplication(pkg).getDrawable(res); } catch (Exception e) { return null; }
+    }
+    public CharSequence getText(String pkg, int res, ApplicationInfo a) {
+        try { return getResourcesForApplication(pkg).getText(res); } catch (Exception e) { return null; }
+    }
+    public android.content.res.Resources getResourcesForApplication(String pkg) throws NameNotFoundException {
+        if (mine(pkg) || "android".equals(pkg)) return husk.ContextImpl.app().getResources();
+        java.io.File apk = installedApkFile(pkg);
+        if (apk != null) { ArchiveInfo ai = archiveInfo(apk.getPath()); if (ai != null) return ai.resources; }
+        if (a_sourceDirOf(pkg) != null) { ArchiveInfo ai = archiveInfo(a_sourceDirOf(pkg)); if (ai != null) return ai.resources; }
+        throw new NameNotFoundException(pkg);
+    }
+    private static String a_sourceDirOf(String pkg) {
+        try { ApplicationInfo a = self().getApplicationInfo(pkg, 0); return a != null ? a.sourceDir : null; } catch (Exception e) { return null; }
+    }
+    public android.content.res.Resources getResourcesForApplication(ApplicationInfo a) throws NameNotFoundException {
+        if (a == null) throw new NameNotFoundException("null");
+        /* An archive's ApplicationInfo (getPackageArchiveInfo) names its file in sourceDir: its
+           resources are that file's, installed or not. */
+        if (a.sourceDir != null && !mine(a.packageName) && new java.io.File(a.sourceDir).isFile()) {
+            ArchiveInfo ai = archiveInfo(a.sourceDir);
+            if (ai != null) return ai.resources;
+        }
+        return getResourcesForApplication(a.packageName);
+    }
+    /** The application's resources under an override configuration (a locale or font scale the
+        caller picked): a fresh Resources over the same tables, never the shared one mutated. */
+    static android.content.res.Resources resourcesWithConfig(android.content.res.Resources base, android.content.res.Configuration cfg) {
+        if (cfg == null) return base;
+        if (base instanceof husk.ArchiveResources) return new husk.ArchiveResources(((husk.ArchiveResources) base).apkPath(), cfg);
+        return new android.content.res.Resources(base.getAssets(), base.getDisplayMetrics(), cfg);
+    }
     public android.content.res.Resources getResourcesForActivity(ComponentName c) { return husk.ContextImpl.app().getResources(); }
     public String getInstallerPackageName(String pkg) { return "com.android.vending"; }
     public InstallSourceInfo getInstallSourceInfo(String pkg) throws NameNotFoundException { return new InstallSourceInfo(); }
+    private static android.content.IntentFilter filterOf(husk.Manifest.Filter f) {
+        android.content.IntentFilter out = new android.content.IntentFilter();
+        for (String a : f.actions) if (a != null) out.addAction(a);
+        for (String c : f.categories) if (c != null) out.addCategory(c);
+        for (String s : f.schemes) if (s != null && !s.startsWith("@")) out.addDataScheme(s);
+        for (String m : f.mimeTypes) if (m != null && !m.startsWith("@")) try { out.addDataType(m); } catch (Exception e) {}
+        return out;
+    }
+    private static boolean queryable(husk.Manifest.Component c, husk.Manifest.Filter f, int flags) {
+        boolean disabled = !componentEnabled(husk.Native.packageName(), c);
+        if (disabled && (flags & MATCH_DISABLED_COMPONENTS) == 0) return false;
+        if ((flags & MATCH_DEFAULT_ONLY) != 0 && (f == null || !f.categories.contains(Intent.CATEGORY_DEFAULT))) return false;
+        return true;
+    }
     public List<ResolveInfo> queryIntentActivities(Intent i, int flags) {
         ArrayList<ResolveInfo> l = new ArrayList<>();
-        husk.Manifest.Component c = husk.Manifest.resolve(i);
-        if (c != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(c); l.add(r); }
-        else if (i.getData() != null && ("http".equals(i.getData().getScheme()) || "https".equals(i.getData().getScheme()) || "mailto".equals(i.getData().getScheme()))) {
+        /* the app's own matches, all of them (a chooser or a file manager counting handlers needs the whole list) */
+        for (husk.Manifest.Component c : husk.Manifest.match(husk.Manifest.activities, i)) {
+            husk.Manifest.Filter matched = null;
+            for (husk.Manifest.Filter f : c.filters) if (husk.Manifest.matches(f, i)) { matched = f; break; }
+            if (!queryable(c, matched, flags)) continue;
+            ResolveInfo r = new ResolveInfo();
+            r.activityInfo = activity(c);
+            r.filter = matched != null ? filterOf(matched) : null;
+            l.add(r);
+        }
+        /* an explicit or package-scoped intent naming another installed APK: its archive says whether it takes it */
+        String targetPkg = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
+        if (targetPkg != null && !mine(targetPkg)) {
+            java.io.File apk = installedApkFile(targetPkg);
+            ArchiveInfo ai = apk != null ? archiveInfo(apk.getPath()) : null;
+            if (ai != null && ai.archive != null) {
+                if (i.getComponent() != null) {
+                    for (husk.Manifest.Component c : ai.archive.activities) if (c.name.equals(i.getComponent().getClassName())) {
+                        ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(targetPkg, c); l.add(r); break;
+                    }
+                } else if (Intent.ACTION_MAIN.equals(i.getAction()) && i.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+                    husk.Manifest.Component c = ai.archive.launcher();
+                    if (c != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(targetPkg, c); l.add(r); }
+                }
+            }
+        }
+        if (l.isEmpty() && Intent.ACTION_VIEW.equals(i.getAction()) && "application/vnd.android.package-archive".equals(i.getType())) {
+            ResolveInfo r = new ResolveInfo();
+            r.activityInfo = new ActivityInfo();
+            r.activityInfo.name = "com.android.packageinstaller.PackageInstallerActivity";
+            r.activityInfo.packageName = "com.android.packageinstaller";
+            r.activityInfo.exported = true; r.activityInfo.enabled = true;
+            r.nonLocalizedLabel = "Package installer";
+            l.add(r);
+        }
+        if (l.isEmpty() && i.getData() != null && ("http".equals(i.getData().getScheme()) || "https".equals(i.getData().getScheme()) || "mailto".equals(i.getData().getScheme()))) {
             ResolveInfo r = new ResolveInfo(); r.activityInfo = new ActivityInfo(); r.activityInfo.name = "com.android.browser.Browser"; r.activityInfo.packageName = "com.android.browser"; r.nonLocalizedLabel = "Browser"; l.add(r);
         }
         return l;
@@ -280,10 +604,13 @@ public class PackageManager {
     public List<ResolveInfo> queryIntentContentProviders(Intent i, int flags) { return new ArrayList<>(); }
     public Intent getLaunchIntentForPackage(String pkg) {
         if (!mine(pkg)) {
-            /* 1.0.12: another installed APK is launchable in principle; the
-             * intent names its package (ZC switches apps, the guest cannot),
-             * and a system stub is not launchable. */
-            return installedApks().contains(pkg) ? new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg) : null;
+            /* another installed APK: name its launcher activity from its own manifest, as the platform does */
+            java.io.File apk = installedApkFile(pkg);
+            if (apk == null) return null;
+            ArchiveInfo ai = archiveInfo(apk.getPath());
+            husk.Manifest.Component c = ai != null && ai.archive != null ? ai.archive.launcher() : null;
+            Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            return c != null ? i.setClassName(pkg, c.name) : i.setPackage(pkg);
         }
         husk.Manifest.Component c = husk.Manifest.launcher();
         return c == null ? null : new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setClassName(pkg, c.name);
@@ -307,9 +634,24 @@ public class PackageManager {
         for (PackageInfo p : getInstalledPackages(flags)) if (p.applicationInfo != null) l.add(p.applicationInfo);
         return l;
     }
-    public String[] getPackagesForUid(int uid) { return new String[] { husk.Native.packageName() }; }
-    public String getNameForUid(int uid) { return husk.Native.packageName(); }
-    public int getPackageUid(String pkg, int flags) throws NameNotFoundException { if (husk.GooglePackages.is(pkg)) return husk.GooglePackages.applicationInfo(pkg).uid; if (!mine(pkg)) throw new NameNotFoundException(pkg); return android.os.Process.myUid(); }
+    public String[] getPackagesForUid(int uid) {
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        java.util.ArrayList<String> all = new java.util.ArrayList<>(installedApks());
+        all.add("android");
+        for (String s : SYSTEM_STUBS) all.add(s);
+        for (String g : new String[] { husk.GooglePackages.GMS, husk.GooglePackages.VENDING, husk.GooglePackages.GSF, husk.GooglePackages.WEBVIEW }) all.add(g);
+        for (String pkg : all) if (uidFor(pkg) == uid && !out.contains(pkg)) out.add(pkg);
+        return out.isEmpty() ? null : out.toArray(new String[0]);
+    }
+    public String getNameForUid(int uid) {
+        String[] pkgs = getPackagesForUid(uid);
+        if (pkgs != null && pkgs.length > 0) return pkgs[0];
+        return uid == 1000 ? "android" : String.valueOf(uid);
+    }
+    public int getPackageUid(String pkg, int flags) throws NameNotFoundException {
+        if (!knownPackage(pkg)) throw new NameNotFoundException(pkg);
+        return uidFor(pkg);
+    }
     /* components the app enabled or disabled (Instagram turns its own on in stages and checks each took), kept across launches */
     private static java.util.Properties sStates;
     private static synchronized java.util.Properties states() {
@@ -351,7 +693,12 @@ public class PackageManager {
     public boolean isSafeMode() { return false; }
     public boolean isInstantApp() { return false; }
     public boolean isInstantApp(String pkg) { return false; }
-    public boolean canRequestPackageInstalls() { return false; }
+    /* The core fake-grants permissions, and installing APKs is a file
+       manager's core job (MT管理器): the answer is yes, as a phone with the
+       install-unknown-apps grant gives. The install itself goes through
+       PackageInstaller below and lands in the same Apps/ folders the host
+       installs into. */
+    public boolean canRequestPackageInstalls() { return true; }
     private static PackageInstaller sInstaller;
     /* no sessions, none to install: an app store (F-Droid) builds its install manager on it as it starts */
     public PackageInstaller getPackageInstaller() { synchronized (PackageManager.class) { if (sInstaller == null) sInstaller = new PackageInstaller(); return sInstaller; } }
@@ -878,8 +1225,8 @@ public class PackageManager {
     public java.util.Set getMimeGroup(java.lang.String p0) { return new java.util.HashSet(); }
     public int getMoveStatus(int p0) { return 0; }
     public java.lang.String[] getNamesForUids(int[] p0) { return null; }
-    public android.content.pm.PackageInfo getPackageArchiveInfo(java.lang.String p0, int p1) { return null; }
-    public android.content.pm.PackageInfo getPackageArchiveInfo(java.lang.String p0, android.content.pm.PackageManager.PackageInfoFlags p1) { return null; }
+    public android.content.pm.PackageInfo getPackageArchiveInfo(java.lang.String p0, int p1) { return archivePackageInfo(p0, p1); }
+    public android.content.pm.PackageInfo getPackageArchiveInfo(java.lang.String p0, android.content.pm.PackageManager.PackageInfoFlags p1) { return archivePackageInfo(p0, p1 == null ? 0 : (int) p1.getValue()); }
     public java.util.List getPackageCandidateVolumes(android.content.pm.ApplicationInfo p0) { return new java.util.ArrayList(); }
     public int[] getPackageGids(java.lang.String p0) { return null; }
     public int[] getPackageGids(java.lang.String p0, int p1) { return null; }
@@ -888,9 +1235,9 @@ public class PackageManager {
     public android.content.pm.PackageInfo getPackageInfoAsUser(java.lang.String p0, int p1, int p2) { return null; }
     public android.content.pm.PackageInfo getPackageInfoAsUser(java.lang.String p0, android.content.pm.PackageManager.PackageInfoFlags p1, int p2) { return null; }
     public int getPackageUid(java.lang.String p0, android.content.pm.PackageManager.PackageInfoFlags p1) { return 0; }
-    public int getPackageUidAsUser(java.lang.String p0, int p1) { return 0; }
-    public int getPackageUidAsUser(java.lang.String p0, int p1, int p2) { return 0; }
-    public int getPackageUidAsUser(java.lang.String p0, android.content.pm.PackageManager.PackageInfoFlags p1, int p2) { return 0; }
+    public int getPackageUidAsUser(java.lang.String p0, int p1) { try { return getPackageUid(p0, 0); } catch (NameNotFoundException e) { return -1; } }
+    public int getPackageUidAsUser(java.lang.String p0, int p1, int p2) { try { return getPackageUid(p0, p1); } catch (NameNotFoundException e) { return -1; } }
+    public int getPackageUidAsUser(java.lang.String p0, android.content.pm.PackageManager.PackageInfoFlags p1, int p2) { try { return getPackageUid(p0, p1 == null ? 0 : (int) p1.getValue()); } catch (NameNotFoundException e) { return -1; } }
     public java.util.List getPackagesHoldingPermissions(java.lang.String[] p0, int p1) { return new java.util.ArrayList(); }
     public java.util.List getPackagesHoldingPermissions(java.lang.String[] p0, android.content.pm.PackageManager.PackageInfoFlags p1) { return new java.util.ArrayList(); }
     public java.lang.String getPageSizeCompatWarningMessage(java.lang.String p0) { return null; }
@@ -906,8 +1253,8 @@ public class PackageManager {
     public android.content.pm.PackageManager.Property getPropertyAsUser(java.lang.String p0, java.lang.String p1, java.lang.String p2, int p3) { return null; }
     public android.content.pm.ProviderInfo getProviderInfo(android.content.ComponentName p0, android.content.pm.PackageManager.ComponentInfoFlags p1) { return null; }
     public android.content.pm.ActivityInfo getReceiverInfo(android.content.ComponentName p0, android.content.pm.PackageManager.ComponentInfoFlags p1) { return null; }
-    public android.content.res.Resources getResourcesForApplication(android.content.pm.ApplicationInfo p0, android.content.res.Configuration p1) { return null; }
-    public android.content.res.Resources getResourcesForApplicationAsUser(java.lang.String p0, int p1) { return null; }
+    public android.content.res.Resources getResourcesForApplication(android.content.pm.ApplicationInfo p0, android.content.res.Configuration p1) { try { return resourcesWithConfig(getResourcesForApplication(p0), p1); } catch (NameNotFoundException e) { return null; } }
+    public android.content.res.Resources getResourcesForApplicationAsUser(java.lang.String p0, int p1) { try { return getResourcesForApplication(p0); } catch (NameNotFoundException e) { return null; } }
     public java.lang.String getRotationResolverPackageName() { return null; }
     public java.lang.String getSdkSandboxPackageName() { return null; }
     public java.lang.String getServicesSystemSharedLibraryPackageName() { return null; }
@@ -931,7 +1278,7 @@ public class PackageManager {
     public java.lang.String getWellbeingPackageName() { return null; }
     public java.util.Set getWhitelistedRestrictedPermissions(java.lang.String p0, int p1) { return new java.util.HashSet(); }
     public void grantRuntimePermission(java.lang.String p0, java.lang.String p1, android.os.UserHandle p2) {}
-    public boolean hasSigningCertificate(int p0, byte[] p1, int p2) { return false; }
+    public boolean hasSigningCertificate(int p0, byte[] p1, int p2) { String[] pkgs = getPackagesForUid(p0); return pkgs != null && pkgs.length > 0 && hasSigningCertificate(pkgs[0], p1, p2); }
     public void holdLock(android.os.IBinder p0, int p1) {}
     public int installExistingPackage(java.lang.String p0) { return 0; }
     public int installExistingPackage(java.lang.String p0, int p1) { return 0; }
@@ -941,7 +1288,7 @@ public class PackageManager {
     public boolean isAutoRevokeWhitelisted(java.lang.String p0) { return false; }
     public boolean isDefaultApplicationIcon(android.graphics.drawable.Drawable p0) { return false; }
     public boolean isDeviceUpgrading() { return false; }
-    public boolean isPackageAvailable(java.lang.String p0) { return false; }
+    public boolean isPackageAvailable(java.lang.String p0) { return knownPackage(p0); }
     public boolean isPackageQuarantined(java.lang.String p0) { return false; }
     public boolean isPackageStateProtected(java.lang.String p0, int p1) { return false; }
     public boolean isPackageStopped(java.lang.String p0) { return false; }
@@ -1001,10 +1348,10 @@ public class PackageManager {
     public void replacePreferredActivity(android.content.IntentFilter p0, int p1, android.content.ComponentName[] p2, android.content.ComponentName p3) {}
     public void replacePreferredActivityAsUser(android.content.IntentFilter p0, int p1, android.content.ComponentName[] p2, android.content.ComponentName p3, int p4) {}
     public void requestChecksums(java.lang.String p0, boolean p1, int p2, java.util.List p3, android.content.pm.PackageManager.OnChecksumsReadyListener p4) {}
-    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent p0, int p1, int p2) { return null; }
-    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent p0, android.content.pm.PackageManager.ResolveInfoFlags p1, int p2) { return null; }
-    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent p0, java.lang.String p1, int p2, int p3) { return null; }
-    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent p0, java.lang.String p1, android.content.pm.PackageManager.ResolveInfoFlags p2, int p3) { return null; }
+    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent p0, int p1, int p2) { return resolveActivity(p0, p1); }
+    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent p0, android.content.pm.PackageManager.ResolveInfoFlags p1, int p2) { return resolveActivity(p0, p1 == null ? 0 : (int) p1.getValue()); }
+    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent p0, java.lang.String p1, int p2, int p3) { return resolveActivity(p0, p2); }
+    public android.content.pm.ResolveInfo resolveActivityAsUser(android.content.Intent p0, java.lang.String p1, android.content.pm.PackageManager.ResolveInfoFlags p2, int p3) { return resolveActivity(p0, p2 == null ? 0 : (int) p2.getValue()); }
     public android.content.pm.ProviderInfo resolveContentProvider(java.lang.String p0, android.content.pm.PackageManager.ComponentInfoFlags p1) { return null; }
     public android.content.pm.ProviderInfo resolveContentProviderAsUser(java.lang.String p0, int p1, int p2) { return null; }
     public android.content.pm.ProviderInfo resolveContentProviderAsUser(java.lang.String p0, android.content.pm.PackageManager.ComponentInfoFlags p1, int p2) { return null; }

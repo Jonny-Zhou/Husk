@@ -22,6 +22,8 @@ public class PopupWindow {
     private View.OnTouchListener mTouchInterceptor;
     private View mAnchor;
     private int mAnchorXoff, mAnchorYoff, mAnchorGravity;
+    private boolean mAboveAnchor, mTouchModal, mClippedToScreen = true;
+    private Rect mEpicenterBounds;
     private final int[] mTmp = new int[2];
     public PopupWindow(Context c) { this(c, null); }
     public PopupWindow(Context c, AttributeSet a) { this(c, a, android.R.attr.popupWindowStyle); }
@@ -52,7 +54,18 @@ public class PopupWindow {
     public void setEnterTransition(android.transition.Transition t) {} public void setExitTransition(android.transition.Transition t) {}
     public View getContentView() { return mContentView; }
     public void setContentView(View v) {
-        if (isShowing()) return;
+        if (isShowing()) {
+            /* the platform swaps the content in place: the old view leaves the decor, the new one takes its place */
+            if (mDecorView instanceof ViewGroup && mContentView != null) ((ViewGroup) mDecorView).removeView(mContentView);
+            mContentView = v;
+            if (mContext == null && v != null) mContext = v.getContext();
+            if (mDecorView instanceof ViewGroup && v != null) {
+                if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
+                ((ViewGroup) mDecorView).addView(v, new FrameLayout.LayoutParams(mWidth == ViewGroup.LayoutParams.WRAP_CONTENT ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT, mHeight == ViewGroup.LayoutParams.WRAP_CONTENT ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            update();
+            return;
+        }
         mContentView = v;
         if (mContext == null && v != null) mContext = v.getContext();
         if (mWindowManager == null && v != null) mWindowManager = (WindowManager) mContext.getSystemService(Context.WINDOW_SERVICE);
@@ -70,7 +83,7 @@ public class PopupWindow {
     public void setOutsideTouchable(boolean t) { mOutsideTouchable = t; }
     public boolean isClippingEnabled() { return mClippingEnabled; }
     public void setClippingEnabled(boolean e) { mClippingEnabled = e; }
-    public void setIsClippedToScreen(boolean e) {}
+    public void setIsClippedToScreen(boolean e) { mClippedToScreen = e; mClippingEnabled = e; }
     public boolean isSplitTouchEnabled() { return mSplitTouchEnabled; }
     public void setSplitTouchEnabled(boolean e) { mSplitTouchEnabled = e; }
     public boolean isAttachedInDecor() { return mAttachedInDecor; }
@@ -79,13 +92,13 @@ public class PopupWindow {
     public boolean getOverlapAnchor() { return mOverlapAnchor; }
     public void setWindowLayoutType(int t) { mWindowLayoutType = t; }
     public int getWindowLayoutType() { return mWindowLayoutType; }
-    public void setTouchModal(boolean m) {}
-    public void setEpicenterBounds(Rect r) {}
+    public void setTouchModal(boolean m) { mTouchModal = m; }
+    public void setEpicenterBounds(Rect r) { mEpicenterBounds = r != null ? new Rect(r) : null; }
     public int getHeight() { return mHeight; } public void setHeight(int h) { mHeight = h; }
     public int getWidth() { return mWidth; } public void setWidth(int w) { mWidth = w; }
     public void setWindowLayoutMode(int w, int h) { mWidth = w; mHeight = h; }
     public boolean isShowing() { return mIsShowing; }
-    public boolean isAboveAnchor() { return false; }
+    public boolean isAboveAnchor() { return mAboveAnchor; }
     public void setOnDismissListener(OnDismissListener l) { mOnDismissListener = l; }
     /** The window's root: the content on the popup background, closing on an outside touch or back. */
     private final class PopupDecor extends FrameLayout {
@@ -115,7 +128,7 @@ public class PopupWindow {
         if (!mFocusable) flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         if (!mTouchable) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         if (mOutsideTouchable || mFocusable) flags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
-        if (!mFocusable || mOutsideTouchable) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+        if (!mTouchModal && (!mFocusable || mOutsideTouchable)) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
         if (!mClippingEnabled) flags |= WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
         p.flags = flags;
         p.softInputMode = mSoftInputMode;
@@ -138,6 +151,7 @@ public class PopupWindow {
         if (isShowing() || mContentView == null) return;
         mIsShowing = true;
         mAnchor = null;
+        mAboveAnchor = false;
         WindowManager.LayoutParams p = createParams();
         p.token = token;
         preparePopup();
@@ -174,6 +188,7 @@ public class PopupWindow {
         anchor.getWindowVisibleDisplayFrame(frame);
         if (y + h > frame.bottom) { int above = ay - h - yoff + (mOverlapAnchor ? anchor.getHeight() : 0); if (above >= frame.top) y = above; else y = Math.max(frame.top, frame.bottom - h); }
         if (mClippingEnabled) { if (x + w > frame.right) x = frame.right - w; if (x < frame.left) x = frame.left; }
+        mAboveAnchor = y < ay;
         p.gravity = Gravity.LEFT | Gravity.TOP;
         p.x = x; p.y = y;
         // ViewRoot places panels inside the screen's insets; these are screen coordinates
@@ -222,27 +237,27 @@ public class PopupWindow {
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     private final java.util.HashMap<String, Object> huskFill = new java.util.HashMap<>();
     protected void attachToAnchor(android.view.View p0, int p1, int p2, int p3) {}
-    protected android.view.WindowManager.LayoutParams createPopupLayoutParams(android.os.IBinder p0) { return null; }
-    protected void detachFromAnchor() {}
-    protected boolean findDropDownPosition(android.view.View p0, android.view.WindowManager.LayoutParams p1, int p2, int p3, int p4, int p5, int p6, boolean p7) { return false; }
+    protected android.view.WindowManager.LayoutParams createPopupLayoutParams(android.os.IBinder p0) { WindowManager.LayoutParams p = createParams(); p.token = p0; return p; }
+    protected void detachFromAnchor() { mAnchor = null; }
+    protected boolean findDropDownPosition(android.view.View p0, android.view.WindowManager.LayoutParams p1, int p2, int p3, int p4, int p5, int p6, boolean p7) { return mAboveAnchor; }
     protected boolean getAllowScrollingAnchorParent() { return false; }
-    protected android.view.View getAnchor() { return null; }
-    protected android.view.WindowManager.LayoutParams getDecorViewLayoutParams() { return null; }
+    protected android.view.View getAnchor() { return mAnchor; }
+    protected android.view.WindowManager.LayoutParams getDecorViewLayoutParams() { return mDecorView != null ? (WindowManager.LayoutParams) mDecorView.getLayoutParams() : null; }
     public android.transition.Transition getEnterTransition() { return null; }
-    public android.graphics.Rect getEpicenterBounds() { return null; }
+    public android.graphics.Rect getEpicenterBounds() { return mEpicenterBounds != null ? new Rect(mEpicenterBounds) : null; }
     public android.transition.Transition getExitTransition() { return null; }
-    protected android.widget.PopupWindow.OnDismissListener getOnDismissListener() { return null; }
-    protected android.graphics.Rect getTransitionEpicenter() { return null; }
-    protected boolean hasContentView() { return false; }
-    protected boolean hasDecorView() { return false; }
-    public boolean isClipToScreenEnabled() { return (huskFill.get("ClipToScreenEnabled") instanceof Boolean ? (Boolean) huskFill.get("ClipToScreenEnabled") : false); }
-    public boolean isClippedToScreen() { return false; }
+    protected android.widget.PopupWindow.OnDismissListener getOnDismissListener() { return mOnDismissListener; }
+    protected android.graphics.Rect getTransitionEpicenter() { return getEpicenterBounds(); }
+    protected boolean hasContentView() { return mContentView != null; }
+    protected boolean hasDecorView() { return mDecorView != null; }
+    public boolean isClipToScreenEnabled() { return mClippedToScreen; }
+    public boolean isClippedToScreen() { return mClippedToScreen; }
     public boolean isLaidOutInScreen() { return false; }
     public boolean isLayoutInScreenEnabled() { return (huskFill.get("LayoutInScreenEnabled") instanceof Boolean ? (Boolean) huskFill.get("LayoutInScreenEnabled") : false); }
     protected boolean isLayoutInsetDecor() { return (huskFill.get("LayoutInsetDecor") instanceof Boolean ? (Boolean) huskFill.get("LayoutInsetDecor") : false); }
-    public boolean isTouchModal() { return false; }
+    public boolean isTouchModal() { return mTouchModal; }
     protected boolean isTransitioningToDismiss() { return (huskFill.get("TransitioningToDismiss") instanceof Boolean ? (Boolean) huskFill.get("TransitioningToDismiss") : false); }
-    public void setClipToScreenEnabled(boolean p0) { huskFill.put("ClipToScreenEnabled", Boolean.valueOf(p0)); }
+    public void setClipToScreenEnabled(boolean p0) { mClippedToScreen = p0; mClippingEnabled = p0; }
     protected void setDropDown(boolean p0) {}
     public void setIgnoreCheekPress() {}
     public void setIsLaidOutInScreen(boolean p0) {}
