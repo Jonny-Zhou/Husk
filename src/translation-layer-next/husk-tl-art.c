@@ -96,7 +96,7 @@ bool tl_in_arena(const void *p)
  * reuse every shell ever allocated stays resident and the bump never stops. A recycled shell is
  * the same size class as every other (obj_alloc is the arena's only client), zeroed on the way
  * out because the fresh pages' zero guarantee no longer holds. */
-static _Atomic void *g_arena_jobj_free;
+static _Atomic(void *) g_arena_jobj_free;
 void *tl_arena_alloc_jobj(void)
 {
     void *p = atomic_load_explicit(&g_arena_jobj_free, memory_order_relaxed);

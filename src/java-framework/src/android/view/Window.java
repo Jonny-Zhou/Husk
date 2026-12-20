@@ -213,8 +213,8 @@ public class Window {
         if (!mIsActivityWindow) return;
         ensureStyle();
         int sys = mDecor != null ? mDecor.getSystemUiVisibility() | mAttrs.systemUiVisibility : mAttrs.systemUiVisibility;
-        boolean statusVisible = !huskFullscreen() && (sys & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0;
-        boolean navVisible = (sys & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0;
+        boolean statusVisible = !huskFullscreen() && (sys & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0 && !husk.ViewRoot.huskRuntimeBarHidden(true);
+        boolean navVisible = (sys & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0 && !husk.ViewRoot.huskRuntimeBarHidden(false);
         boolean lightStatus = (sys & View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) != 0;
         boolean lightNav = (sys & View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR) != 0;
         int key = mStatusBarColor * 31 + mNavigationBarColor;

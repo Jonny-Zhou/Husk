@@ -103,6 +103,19 @@ public final class ViewRoot implements ViewParent {
     }
     /** The app hid the status and navigation bars (WindowInsetsController.hide, or the old immersive flags). */
     private boolean barsHidden() { return statusBarHidden() && navBarHidden(); }
+    /** The focused window's runtime bar state (WindowInsetsController.hide/show), for the host's bar report:
+     *  the declarative report (Window.huskReportBarColors) reads window flags only, so a runtime hide --
+     *  a video player going fullscreen -- never reached the host's bars (1.0.35). */
+    public static boolean huskRuntimeBarHidden(boolean status) {
+        for (ViewRoot r : sRoots) if (r.mHasFocus) return status ? r.mStatusHidden : r.mNavHidden;
+        return false;
+    }
+    /** Tell the host the runtime bar state changed: the both-bars channel, and a fresh declarative
+     *  report whose visibility now includes the per-bar runtime state. */
+    private void reportRuntimeBars() {
+        Native.setBarsHidden(barsHidden());
+        if (mView instanceof DecorView) ((DecorView) mView).getWindowHusk().huskReportBarColors();
+    }
     private boolean statusBarHidden() {
         int ui = mSystemUi | mView.getSystemUiVisibility() | windowAttrs().systemUiVisibility;
         return mStatusHidden || (ui & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0;
@@ -186,14 +199,14 @@ public final class ViewRoot implements ViewParent {
                 boolean changed = false;
                 if ((types & WindowInsets.Type.statusBars()) != 0 && mStatusHidden) { mStatusHidden = false; changed = true; }
                 if ((types & WindowInsets.Type.navigationBars()) != 0 && mNavHidden) { mNavHidden = false; changed = true; }
-                if (changed) requestApplyInsets();
+                if (changed) { requestApplyInsets(); reportRuntimeBars(); }
             }
             public void hide(int types) {
                 if ((types & WindowInsets.Type.ime()) != 0) InputMethods.hide();
                 boolean changed = false;
                 if ((types & WindowInsets.Type.statusBars()) != 0 && !mStatusHidden) { mStatusHidden = true; changed = true; }
                 if ((types & WindowInsets.Type.navigationBars()) != 0 && !mNavHidden) { mNavHidden = true; changed = true; }
-                if (changed) requestApplyInsets();
+                if (changed) { requestApplyInsets(); reportRuntimeBars(); }
             }
             public void setSystemBarsAppearance(int a, int mask) { appearance = (appearance & ~mask) | (a & mask); }
             public int getSystemBarsAppearance() { return appearance; }

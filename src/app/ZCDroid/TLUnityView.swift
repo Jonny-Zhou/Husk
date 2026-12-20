@@ -1320,6 +1320,11 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
                 guard let view = TLUnityUIView.cocosView else { return }
                 HuskLog.log("tl", "java: the app \(hidden != 0 ? "hid" : "showed") the system bars")
                 view.onBarsHidden?(hidden != 0)
+                // The host (ZC) reads bar-colors.json, not this callback: a runtime hide (a video
+                // player going fullscreen) reached onBarsHidden, which nothing assigns, and stopped
+                // there. Record the runtime state and write it out with the declared colors (1.0.35).
+                TLUnityUIView.barRuntimeHidden = hidden != 0
+                TLUnityUIView.writeBarColors()
             }
         }
         husk_java_set_host({ show, inputType, imeOptions in
@@ -1446,9 +1451,25 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private static var barSampledTop: UInt32?
     private static var barSampledBottom: UInt32?
     private static var barSampleSeq: UInt = 0
+    /// The app's runtime bar state (WindowInsetsController.hide/show through setBarsHidden):
+    /// nil until the app first reports it. Merged over the declared visibility at write time --
+    /// a runtime hide wins while it lasts, a runtime show hands visibility back to the
+    /// declaration (a FLAG_FULLSCREEN window stays hidden) (1.0.35).
+    private static var barRuntimeHidden: Bool?
 
     private static func writeBarColors() {
-        guard var payload = barDeclared else { return }
+        guard barDeclared != nil || barRuntimeHidden != nil else { return }
+        var payload = barDeclared ?? [:]
+        if let hidden = barRuntimeHidden {
+            payload["barsHidden"] = hidden
+            if hidden {
+                payload["statusBarVisible"] = false
+                payload["navigationBarVisible"] = false
+            } else if barDeclared == nil {
+                payload["statusBarVisible"] = true
+                payload["navigationBarVisible"] = true
+            }
+        }
         if let t = barSampledTop { payload["sampledTopColor"] = String(format: "#%08X", t) }
         if let b = barSampledBottom { payload["sampledBottomColor"] = String(format: "#%08X", b) }
         payload["updatedAt"] = ISO8601DateFormatter().string(from: Date())

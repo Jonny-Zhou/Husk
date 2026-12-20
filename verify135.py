@@ -98,6 +98,21 @@ check("j->listener = l ? tl_jni_ref(l) : NULL" in text("src/translation-layer-ne
 check("tl_jni_ref(a->items[a->n])" in text("src/translation-layer-next/husk-tl-gamepad.c"), "gamepad list items ref'd")
 check("a->items[a->n++] = tl_jni_ref(ia)" in text("src/translation-layer-next/husk-tl-jni-http.c"), "dns list items ref'd")
 
+# --- runtime bar hiding reaches the host (ZC .55 gap)
+vr = text("src/java-framework/src/husk/ViewRoot.java")
+check("huskRuntimeBarHidden" in vr, "ViewRoot exposes runtime bar state")
+check("reportRuntimeBars()" in vr, "runtime bar changes reported")
+check(vr.count("reportRuntimeBars();") >= 2, "controller show/hide both report")
+win = text("src/java-framework/src/android/view/Window.java")
+check("husk.ViewRoot.huskRuntimeBarHidden(true)" in win, "status visibility includes runtime hide")
+check("husk.ViewRoot.huskRuntimeBarHidden(false)" in win, "nav visibility includes runtime hide")
+sw = text("src/app/ZCDroid/TLUnityView.swift")
+check("barRuntimeHidden" in sw, "Swift records runtime bar state")
+check("TLUnityUIView.barRuntimeHidden = hidden != 0" in sw, "bars host writes runtime state")
+check('payload["barsHidden"] = hidden' in sw, "runtime state written to bar-colors.json")
+check('payload["statusBarVisible"] = false' in sw, "runtime hide clears status visibility")
+check("_Atomic(void *) g_arena_jobj_free" in art, "arena free list atomic pointer spelling")
+
 # --- version consistency
 check("<string>1.0.35</string>" in text("src/app/ZCDroid/Info.plist"), "Info.plist 1.0.35")
 check("<string>36</string>" in text("src/app/ZCDroid/Info.plist"), "Info.plist build 36")
