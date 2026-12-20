@@ -72,7 +72,6 @@ tl_lib *tl_ld_load(const char *name);
 tl_lib *tl_ld_load32(const char *name);
 /* A library's soname (or its load name when it has none). */
 const char *tl_ld_lib_soname(const tl_lib *lib);
-const char *tl_ld_lib_name(const tl_lib *lib);
 /* Another folder to look for libraries in, by file name, after the APKs. */
 void tl_ld_add_search_dir(const char *dir);
 

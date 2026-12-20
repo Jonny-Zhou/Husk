@@ -308,7 +308,6 @@ bool tl_ld_has_lib(const char *name)
 
 bool tl_ld_is_arm32(const tl_lib *lib) { return lib && lib->arm32; }
 const char *tl_ld_lib_soname(const tl_lib *lib) { return lib && lib->soname[0] ? lib->soname : (lib ? lib->name : ""); }
-const char *tl_ld_lib_name(const tl_lib *lib) { return lib ? lib->name : ""; }
 
 static bool fetch_from_apks(const char *name, uint8_t **out, size_t *len)
 {
