@@ -700,5 +700,17 @@ check("129 fontscale java", "c.fontScale = fs > 0 ? fs : 1;" in config_j and "sc
 check("129 fontscale swift", "fontScale = field(Double.self, .fontScale)" in app_swift and "husk_java_set_font_scale(Float(fontScale))" in app_swift)
 
 
+
+# --- built-in settings page
+settings_swift = read(os.path.join(ROOT, "src", "app", "ZCDroid", "ZCDroidSettingsView.swift"))
+check("129 settings mode", 'launch.mode == "settings"' in app_swift and "case settings" in app_swift and "ZCDroidSettingsView(model: model)" in app_swift)
+check("129 settings store", "enum ZCDroidSettingsStore" in settings_swift and "settings.json" in settings_swift)
+check("129 settings apps", "func uninstall" in settings_swift and "func clearData" in settings_swift and "base.apk" in settings_swift)
+check("129 settings font", "fontSteps" in settings_swift and "setFontScale(value)" in settings_swift)
+check("129 settings about", "核心版本" in settings_swift and "ZCDroidContractVersion" in settings_swift)
+check("129 settings fontscale fallback", "ZCDroidSettingsStore.fontScale" in app_swift)
+check("129 settings prune cache", "pruneScanCache(package:" in app_swift)
+
+
 print(f"\n{passes} passed, {len(fails)} failed")
 sys.exit(1 if fails else 0)

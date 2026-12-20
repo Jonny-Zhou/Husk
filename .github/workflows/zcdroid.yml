@@ -113,6 +113,7 @@ jobs:
           - 启动分段计时：日志新增 boot: 分段耗时（JIT 认领/扫描/运行时就绪/首帧），黑屏时间可直接定位到段。
           - 中文字体：中文改走 iOS 系统苹方 SC（标准字重，粗体对应 Semibold），核心不打包字体文件、零体积增长；拉丁字体字重显式锁定 400。
           - 字体大小：读取宿主配置的 fontScale 并应用到 Configuration，应用文字大小随设置变化。
+          - 内建设置页：核心自带安卓设置（应用管理：列表/清除数据/卸载；显示：字体大小；关于：核心版本），宿主从 ZCDroid 设置以 mode=settings 打开。
 
           修复：
           - 横屏方向反转：横屏旋转填充方向与安卓一致（ROTATION_90 为默认横屏，reverseLandscape 走 ROTATION_270，sensorLandscape 跟随设备转向），应用听到的 Display rotation 同步正确。

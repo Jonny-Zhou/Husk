@@ -1,0 +1,240 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * The core's built-in settings page (1.0.29), opened by the host with
+ * launch mode "settings": app management over the staged APKs (list,
+ * clear data, uninstall), the font-size setting, and core version
+ * info. Everything reads and writes the core's own Documents state
+ * (ZCModules/ZCDroid/Apps/<pkg>/ and settings.json) -- no engine, no
+ * JIT, no extra weight.
+ */
+import SwiftUI
+
+/// The core's own settings, persisted beside its other state.
+enum ZCDroidSettingsStore {
+    private static var url: URL {
+        ZCDroidModel.documents.appendingPathComponent("ZCModules/ZCDroid/settings.json")
+    }
+
+    static var fontScale: Double? {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return (obj["fontScale"] as? NSNumber)?.doubleValue
+    }
+
+    static func setFontScale(_ value: Double) {
+        var obj: [String: Any] = [:]
+        if let data = try? Data(contentsOf: url),
+           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { obj = existing }
+        obj["fontScale"] = value
+        if let data = try? JSONSerialization.data(withJSONObject: obj) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+        HuskLog.log("settings", "fontScale=\(value) saved")
+    }
+}
+
+struct ZCDroidInstalledApp: Identifiable {
+    let package: String
+    let apkSize: Int64
+    let dataSize: Int64
+    let installedAt: Date?
+    let icon: UIImage?
+    var id: String { package }
+    var totalSize: Int64 { apkSize + dataSize }
+}
+
+struct ZCDroidSettingsView: View {
+    @ObservedObject var model: ZCDroidModel
+    @State private var apps: [ZCDroidInstalledApp] = []
+    @State private var fontScale: Double = ZCDroidSettingsStore.fontScale ?? 1.0
+    @State private var toast: String?
+
+    private static let fontSteps: [(label: String, value: Double)] = [
+        ("小", 0.85), ("标准", 1.0), ("大", 1.15), ("特大", 1.3),
+    ]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("应用管理") {
+                    if apps.isEmpty {
+                        Text("暂无已装应用").foregroundStyle(.secondary)
+                    }
+                    ForEach(apps) { app in
+                        appRow(app)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) { uninstall(app) } label: {
+                                    Label("卸载", systemImage: "trash")
+                                }
+                                Button { clearData(app) } label: {
+                                    Label("清除数据", systemImage: "eraser")
+                                }
+                                .tint(.orange)
+                            }
+                    }
+                }
+                Section("显示") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("字体大小")
+                        Picker("字体大小", selection: $fontScale) {
+                            ForEach(Self.fontSteps, id: \.value) { step in
+                                Text(step.label).tag(step.value)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Text("预览文字 Preview 123")
+                            .font(.system(size: 17 * fontScale))
+                            .foregroundStyle(.secondary)
+                        Text("下次打开应用时生效。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section("关于") {
+                    LabeledContent("核心版本", value: "\(coreVersion) (\(coreBuild))")
+                    LabeledContent("启动契约", value: "\(contractVersion)")
+                    LabeledContent("最低宿主版本", value: minHostVersion)
+                    LabeledContent("已装应用", value: "\(apps.count)")
+                }
+            }
+            .navigationTitle("安卓设置")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        HuskLog.markCleanExit("settings-close")
+                        Darwin._exit(0)
+                    }
+                }
+            }
+        }
+        .onAppear { reloadApps() }
+        .onChange(of: fontScale) { value in ZCDroidSettingsStore.setFontScale(value) }
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.black.opacity(0.75), in: Capsule())
+                    .foregroundStyle(.white)
+                    .padding(.bottom, 20)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    private func appRow(_ app: ZCDroidInstalledApp) -> some View {
+        HStack(spacing: 12) {
+            if let icon = app.icon {
+                Image(uiImage: icon)
+                    .resizable()
+                    .frame(width: 40, height: 40)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } else {
+                Image(systemName: "app")
+                    .font(.system(size: 28))
+                    .frame(width: 40, height: 40)
+                    .foregroundStyle(.green)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(app.package).font(.body).lineLimit(1)
+                Text(detailLine(app)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func detailLine(_ app: ZCDroidInstalledApp) -> String {
+        var parts = ["应用 \(Self.sizeText(app.apkSize))", "数据 \(Self.sizeText(app.dataSize))"]
+        if let date = app.installedAt {
+            parts.append(Self.dateFormatter.string(from: date))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func sizeText(_ bytes: Int64) -> String {
+        let mb = Double(bytes) / 1_000_000
+        if mb >= 100 { return String(format: "%.0f MB", mb) }
+        if mb >= 1 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.0f KB", Double(bytes) / 1000)
+    }
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private var coreVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+    }
+    private var coreBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+    }
+    private var contractVersion: Int {
+        Bundle.main.infoDictionary?["ZCDroidContractVersion"] as? Int ?? 1
+    }
+    private var minHostVersion: String {
+        Bundle.main.infoDictionary?["ZCDroidMinHostVersion"] as? String ?? "?"
+    }
+
+    // MARK: - Installed apps
+
+    private var appsRoot: URL {
+        ZCDroidModel.documents.appendingPathComponent("ZCModules/ZCDroid/Apps")
+    }
+
+    private func reloadApps() {
+        let fm = FileManager.default
+        let kids = (try? fm.contentsOfDirectory(at: appsRoot, includingPropertiesForKeys: nil)) ?? []
+        var found: [ZCDroidInstalledApp] = []
+        for dir in kids {
+            let apk = dir.appendingPathComponent("base.apk")
+            guard fm.fileExists(atPath: apk.path) else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: apk.path)
+            let icon = UIImage(contentsOfFile: dir.appendingPathComponent("icon.png").path)
+            found.append(ZCDroidInstalledApp(
+                package: dir.lastPathComponent,
+                apkSize: (attrs?[.size] as? NSNumber)?.int64Value ?? 0,
+                dataSize: Self.directorySize(dir.appendingPathComponent("data")),
+                installedAt: attrs?[.modificationDate] as? Date,
+                icon: icon))
+        }
+        apps = found.sorted { $0.package < $1.package }
+    }
+
+    private static func directorySize(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let walker = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in walker {
+            total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        return total
+    }
+
+    private func uninstall(_ app: ZCDroidInstalledApp) {
+        let dir = appsRoot.appendingPathComponent(app.package)
+        try? FileManager.default.removeItem(at: dir)
+        ZCDroidModel.pruneScanCache(package: app.package)
+        HuskLog.log("settings", "uninstalled \(app.package)")
+        reloadApps()
+        showToast("已卸载 \(app.package)")
+    }
+
+    private func clearData(_ app: ZCDroidInstalledApp) {
+        let data = appsRoot.appendingPathComponent(app.package).appendingPathComponent("data")
+        try? FileManager.default.removeItem(at: data)
+        try? FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        HuskLog.log("settings", "cleared data of \(app.package)")
+        reloadApps()
+        showToast("已清除 \(app.package) 的数据")
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation { toast = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            withAnimation { toast = nil }
+        }
+    }
+}

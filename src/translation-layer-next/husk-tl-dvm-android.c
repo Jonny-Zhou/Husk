@@ -546,6 +546,55 @@ NAT(N_hostLocation)
     return true;
 }
 NAT(N_uiModeType) { (void)self; (void)a; *ret = I(A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1); return true; }
+void tl_javaapp_set_rotation(int rotation) { atomic_store(&A.display_rotation, rotation & 3); }
+NAT(N_displayRotation) { (void)self; (void)a; *ret = I(atomic_load(&A.display_rotation)); return true; }
+void tl_javaapp_set_font_scale(float scale)
+{
+    if (!(scale > 0)) scale = 1.0f;
+    if (scale < 0.5f) scale = 0.5f;
+    if (scale > 2.0f) scale = 2.0f;
+    atomic_store(&A.font_scale_milli, (int)(scale * 1000.0f + 0.5f));
+}
+NAT(N_fontScale)
+{
+    (void)self; (void)a;
+    int m = atomic_load(&A.font_scale_milli);
+    jvalue v; v.f = m > 0 ? m / 1000.0f : 1.0f; *ret = v; return true;
+}
+
+/* Cross-app launch (1.0.29): one process runs one APK, so starting
+ * another installed APK is a host switch. The request lands in
+ * launch-request.json beside launch.json (the ZCDroid folder, found by
+ * walking up from this app's data dir); the Java side then exits
+ * cleanly and the host spawns a fresh core process for the requested
+ * package, exactly as it does for a user-tapped switch. */
+NAT(N_requestAppSwitch)
+{
+    (void)self; (void)ret;
+    const char *pkg = tl_jni_string(a[0].l);
+    const char *comp = tl_jni_string(a[1].l);
+    if (!pkg || !pkg[0]) return true;
+    char dir[1100];
+    snprintf(dir, sizeof(dir), "%s", A.data);
+    bool found = false;
+    for (int i = 0; i < 6; i++) {
+        char *slash = strrchr(dir, '/');
+        if (!slash) break;
+        *slash = 0;
+        const char *base = strrchr(dir, '/');
+        if (base && !strcmp(base + 1, "ZCDroid")) { found = true; break; }
+    }
+    if (!found) { tl_log_line("javaapp: app switch to %s requested but the ZCDroid folder was not found from %s", pkg, A.data); return true; }
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/launch-request.json", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) { tl_log_line("javaapp: cannot write %s for the app switch to %s", path, pkg); return true; }
+    fprintf(f, "{\"package\":\"%s\",\"component\":\"%s\",\"from\":\"%s\"}\n", pkg, comp ? comp : "", A.pkg);
+    fclose(f);
+    tl_log_line("javaapp: app switch requested: %s -> %s (%s)", A.pkg, pkg, comp ? comp : "");
+    return true;
+}
+
 /* 24-hour time as the phone's region and Settings > General > Date & Time choose it: the locale's hour pattern ("j") has no am/pm */
 NAT(N_is24Hour)
 {
@@ -1491,55 +1540,6 @@ static void log_pending_stack(void)
  * brings EGL up and loads resources; the app's main thread waits here
  * for the natives instead of the whole launch serialising on them. */
 void tl_javaapp_set_runtime_state(int state) { atomic_store(&A.runtime_state, state); }
-void tl_javaapp_set_rotation(int rotation) { atomic_store(&A.display_rotation, rotation & 3); }
-NAT(N_displayRotation) { (void)self; (void)a; *ret = I(atomic_load(&A.display_rotation)); return true; }
-void tl_javaapp_set_font_scale(float scale)
-{
-    if (!(scale > 0)) scale = 1.0f;
-    if (scale < 0.5f) scale = 0.5f;
-    if (scale > 2.0f) scale = 2.0f;
-    atomic_store(&A.font_scale_milli, (int)(scale * 1000.0f + 0.5f));
-}
-NAT(N_fontScale)
-{
-    (void)self; (void)a;
-    int m = atomic_load(&A.font_scale_milli);
-    jvalue v; v.f = m > 0 ? m / 1000.0f : 1.0f; *ret = v; return true;
-}
-
-/* Cross-app launch (1.0.29): one process runs one APK, so starting
- * another installed APK is a host switch. The request lands in
- * launch-request.json beside launch.json (the ZCDroid folder, found by
- * walking up from this app's data dir); the Java side then exits
- * cleanly and the host spawns a fresh core process for the requested
- * package, exactly as it does for a user-tapped switch. */
-NAT(N_requestAppSwitch)
-{
-    (void)self; (void)ret;
-    const char *pkg = tl_jni_string(a[0].l);
-    const char *comp = tl_jni_string(a[1].l);
-    if (!pkg || !pkg[0]) return true;
-    char dir[1100];
-    snprintf(dir, sizeof(dir), "%s", A.data);
-    bool found = false;
-    for (int i = 0; i < 6; i++) {
-        char *slash = strrchr(dir, '/');
-        if (!slash) break;
-        *slash = 0;
-        const char *base = strrchr(dir, '/');
-        if (base && !strcmp(base + 1, "ZCDroid")) { found = true; break; }
-    }
-    if (!found) { tl_log_line("javaapp: app switch to %s requested but the ZCDroid folder was not found from %s", pkg, A.data); return true; }
-    char path[1200];
-    snprintf(path, sizeof(path), "%s/launch-request.json", dir);
-    FILE *f = fopen(path, "w");
-    if (!f) { tl_log_line("javaapp: cannot write %s for the app switch to %s", path, pkg); return true; }
-    fprintf(f, "{\"package\":\"%s\",\"component\":\"%s\",\"from\":\"%s\"}\n", pkg, comp ? comp : "", A.pkg);
-    fclose(f);
-    tl_log_line("javaapp: app switch requested: %s -> %s (%s)", A.pkg, pkg, comp ? comp : "");
-    return true;
-}
-
 static void *app_main(void *arg)
 {
     void tl_thread_altstack(void); tl_thread_altstack();

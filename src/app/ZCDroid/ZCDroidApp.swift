@@ -257,13 +257,16 @@ struct ZCDroidLaunch: Decodable {
     /// Optional (core 1.0.29+): the host's font-size setting, applied as
     /// Configuration.fontScale. Absent means 1.0.
     var fontScale: Double?
+    /// Optional (core 1.0.29+): "settings" opens the core's built-in
+    /// settings page instead of an app. Absent means a normal app launch.
+    var mode: String?
     /// Fields present in the file but with an unexpected JSON type; they
     /// were ignored. Filled by the decoder, never a JSON key itself.
     var mismatchedFields: [String] = []
 
     private enum CodingKeys: String, CodingKey {
         case package, apkFiles, dataDir, displayName, iconPath, edgeBack
-        case locale, appearance, contractVersion, hostVersion, minCoreVersion, fontScale
+        case locale, appearance, contractVersion, hostVersion, minCoreVersion, fontScale, mode
     }
 
     init(from decoder: Decoder) throws {
@@ -290,6 +293,7 @@ struct ZCDroidLaunch: Decodable {
         hostVersion = field(String.self, .hostVersion)
         minCoreVersion = field(String.self, .minCoreVersion)
         fontScale = field(Double.self, .fontScale)
+        mode = field(String.self, .mode)
         mismatchedFields = mismatches
     }
 }
@@ -434,6 +438,7 @@ final class ZCDroidModel: ObservableObject {
         case scanning(String)
         case running(ZCDroidRunSpec)
         case failed(String)
+        case settings
     }
 
     @Published var phase: Phase = .waiting("等待 ZC 启动安卓应用…")
@@ -496,6 +501,14 @@ final class ZCDroidModel: ObservableObject {
             try? FileManager.default.createDirectory(at: scanCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: scanCacheURL, options: .atomic)
         }
+    }
+
+    /// Drop scan-cache entries for an uninstalled package (1.0.29).
+    static func pruneScanCache(package: String) {
+        guard let data = try? Data(contentsOf: scanCacheURL),
+              var dict = try? JSONDecoder().decode([String: String].self, from: data) else { return }
+        dict = dict.filter { !$0.key.contains("/\(package)/") }
+        if let out = try? JSONEncoder().encode(dict) { try? out.write(to: scanCacheURL, options: .atomic) }
     }
 
     /// The package a running app asked to switch to (1.0.29), from the
@@ -594,6 +607,15 @@ final class ZCDroidModel: ObservableObject {
         if let expectedPackage, !expectedPackage.isEmpty,
            let staged = launch.package, !staged.isEmpty, staged != expectedPackage {
             fail("启动配置与要打开的应用不一致：ZC 请求 \(expectedPackage)，配置里是 \(staged)。\n请关闭窗口后从 ZC 桌面重新打开。")
+            return
+        }
+        // The built-in settings page (1.0.29): the host opens the core
+        // with mode=settings from its ZCDroid settings. It opens ahead
+        // of the compatibility gate -- settings is where the user goes
+        // when something is wrong, so it must always be reachable.
+        if launch.mode == "settings" {
+            HuskLog.log("zcdroid", "opening built-in settings")
+            phase = .settings
             return
         }
         // Compatibility gate (1.0.28): judge the contract before any scan
@@ -741,12 +763,17 @@ final class ZCDroidModel: ObservableObject {
             husk_java_set_runtime((Bundle.main.resourcePath ?? "") + "/java-runtime", Float(UIScreen.main.scale))
             husk_java_prepare(dataDir)
         }
-        // The host's font-size setting (1.0.29) reaches the app as
+        // The font-size setting (1.0.29) reaches the app as
         // Configuration.fontScale; set before the engine starts so the
-        // first Configuration the app reads already carries it.
+        // first Configuration the app reads already carries it. The
+        // launch config wins; the built-in settings page's stored
+        // value is the fallback.
         if let fontScale {
             husk_java_set_font_scale(Float(fontScale))
             HuskLog.log("zcdroid", "fontScale=\(fontScale) from launch config")
+        } else if let stored = ZCDroidSettingsStore.fontScale {
+            husk_java_set_font_scale(Float(stored))
+            HuskLog.log("zcdroid", "fontScale=\(stored) from core settings")
         }
         // JIT gate (Husk's rule, restored): ZCJIT's attach lands a few seconds
         // after spawn, and starting the engine before the region is claimed
@@ -844,6 +871,8 @@ struct ZCDroidRootView: View {
                 ZCDroidRunView(spec: spec, model: model)
             case .failed(let text):
                 failureView(text: text)
+            case .settings:
+                ZCDroidSettingsView(model: model)
             }
         }
         .statusBarHidden(true)
