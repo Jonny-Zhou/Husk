@@ -487,9 +487,17 @@ final class ZCDroidModel: ObservableObject {
             .appendingPathComponent("Android", isDirectory: true)
     }
 
-    /// One package's Android data folder under the root.
-    nonisolated static func androidDataDir(package: String) -> URL {
+    /// One package's folder under the root: base.apk,
+    /// icon.png and the data subfolder live here
+    /// (1.0.38, ZC 2.0.0.57).
+    nonisolated static func androidPackageDir(package: String) -> URL {
         androidDataRoot.appendingPathComponent(package, isDirectory: true)
+    }
+
+    /// One package's Android data folder: the `data`
+    /// subfolder of its package folder (1.0.38).
+    nonisolated static func androidDataDir(package: String) -> URL {
+        androidPackageDir(package: package).appendingPathComponent("data", isDirectory: true)
     }
 
     /// Scan-cache helpers (1.0.29). The cache file lives with the core's
