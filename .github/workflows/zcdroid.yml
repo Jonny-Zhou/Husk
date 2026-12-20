@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.34.ipa as
-# the zcdroid-1.0.34 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.35.ipa as
+# the zcdroid-1.0.35 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.34.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.35.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.34 build report"
+            echo "## ZC Droid core 1.0.35 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,28 +102,17 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新版本：1.0.34
-          更新时间：2026-12-21 04:12
+          notes = f"""更新版本：1.0.35
+          更新时间：2026-12-21 05:30
 
-          ZC Droid 安卓转译核心 1.0.34（ZC 客体包，com.jonny.zcdroid）。
+          ZC Droid 安卓转译核心 1.0.35（ZC 客体包，com.jonny.zcdroid）。
 
           修复：
-          - 返回键退出：应用在根界面按返回结束时干净退出回桌面，不再弹出「应用已退出」失败窗。
-          - 隐藏状态栏后内容铺开：系统栏按单栏计算内边距，只藏状态栏时顶部空间立即让出；横屏沉浸与顶部白条随之消除。
-          - 安全区跟随：启动即下发安全区（首帧弹窗不再压住底部按钮）、横屏刘海两侧安全区补齐、稳定内边距与栏可见性如实上报。
-          - 旋转不再丢状态：配置变化重建时保存并恢复界面层级与应用状态（计算器类应用旋转后内容保留）；被遮挡的界面回来时按新配置重建。
-          - 对话框尺寸：浮动窗口按内容包裹，不再被撑到屏幕三分之一高；底部弹层按钮不再落入导航栏区域。
-          - 旋转呈现去抖：转向过程中的中间尺寸不再逐个生效，表面只转一次，内边距不再毫秒级翻转；传感器横屏加迟滞，平放不再反复翻面。
-          - 分辨率与密度统一：固定原生 3 倍渲染（1290×2796、480dpi、430×932dp），Java 与原生两条上报路径口径一致；物理 ppi 如实上报。
-          - 视频：系统播放器拒绝的格式（原始 TS 流、部分 HLS、MP4）改走核心解复用+硬解回退；原生 AMediaCodec 接口补齐（原生播放器可硬解）；AC3/EAC3 音轨支持；视频按宽高比等比呈现不再拉伸压缩。
-          - 全屏与方向：传感器/全传感器/未指定/锁定等方向请求完整生效，播放器进出全屏不再卡死；应用隐藏系统栏时通知宿主同步隐藏其导航栏；启动早期隐藏系统栏的请求不再丢失。
-          - 原生图形竞态：原生 EGL 建面等待合成器就绪（修复某模拟器应用闪退）；窗口尺寸变化后原生窗口与合成面同步重建（修复旋转后画面压缩）；零尺寸建面改为拒绝等待。
-          - 启动闪退簇：应用读取自身库文件时拿到真实字节（不再是空占位文件，自检类应用不再误判被篡改而自杀）；库路径在 maps 与 dl_iterate_phdr 中统一为安卓形态；异进程 Provider 改为首次使用时才创建（不再在主进程拉起整套内核）；服务绑定失败必回空绑定（IPC 客户端不再无限等待）；隔离进程服务干净降级；系统广播异常不再穿透主线程；fd 方式加载库（android_dlopen_ext）补齐；壳扫描类根（VisitRoots）补齐。
-          - 实时信号补齐：34-64 号实时信号以软件队列承载（sigaction/pthread_kill/tgkill/sigqueue/sigwait 全通），崩溃监控的信号攻击与阻塞线程中断不再失败，线程级定向与屏蔽语义如实。
-          - 32 位游戏预加载：首帧看门狗认解释器进度为存活信号，预加载资源期间不再误判卡死；解释器内存访问与对象句柄转换提速。
-          - 性能：扫描缓存不再随核心版本失效、按最近使用淘汰（更新核心后打开不再普遍变慢）；类索引查找改为无锁快路径；库文件卫生检查加标记、未变跳过；资源查找加备忘；重资源类改为首次使用时初始化；视频帧呈现去掉整帧回拷。
+          - 长时间运行被系统杀进程：核心此前不回收 Java 对象内存，高频分配的应用（如每帧生成大量对象的游戏）运行数分钟后内存耗尽被系统终止、进度丢失。本版加入标记-清除垃圾回收：对象分配登记、按可达性回收，回收的内存与对象壳复用；分配累计 48 MiB 或系统可用内存紧张时自动回收，System.gc() 同步生效。
+          - 回收安全：回收时冻结全部线程后从类静态字段、解释器帧、待处理异常与 C 侧持有引用等根集精确标记，并保守扫描线程寄存器、栈与数据段；连续两轮不可达才释放，任一线程状态读不到时本轮不释放。
+          - C 侧持有对象的引用计数补齐（输入事件队列、签名密钥、绑定代理、列表与存储回调等），回收不会误放仍被原生代码使用的对象。
 
-          说明：本版为 1.0.33 真机测试轮的集中修复。注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；回滚 1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
+          说明：本版为 1.0.34 真机反馈的内存修复。注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；日志 Documents/Logs/zcdroid.log 出现「gc: collected」行即回收生效。回滚 1.0.34/1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
 
           构建报告：
           ```
@@ -183,19 +172,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.34
+          name: ZCDroid-1.0.35
           path: |
-            ZCDroid-1.0.34.ipa
+            ZCDroid-1.0.35.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.34
+      - name: Publish GitHub release zcdroid-1.0.35
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.34 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.34 --title "ZC Droid core 1.0.34" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.35 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.35 --title "ZC Droid core 1.0.35" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.34 ZCDroid-1.0.34.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.34 --notes-file notes.md
-          gh release view zcdroid-1.0.34 --json url,assets
+          gh release upload zcdroid-1.0.35 ZCDroid-1.0.35.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.35 --notes-file notes.md
+          gh release view zcdroid-1.0.35 --json url,assets

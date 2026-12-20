@@ -359,7 +359,7 @@ void tl_ga_touch(int phase, int id, float x, float y)
         action = T.n == 1 ? 1 /* ACTION_UP */ : (6 /* ACTION_POINTER_UP */ | (idx << 8));
     }
     touch_job *t = calloc(1, sizeof(*t));
-    t->ev = tl_input_motion_event(action, T.n, T.ids, T.x, T.y, T.down_ms, now);
+    t->ev = tl_jni_ref(tl_input_motion_event(action, T.n, T.ids, T.x, T.y, T.down_ms, now));   /* the job holds it until touch_run unrefs it (1.0.35: the collector roots counted references) */
     t->pointers = T.n; t->action = action; t->device = 0; t->source = 0x1002 /* SOURCE_TOUCHSCREEN */; t->down_ms = T.down_ms; t->event_ms = now;
     /* An ended touch leaves the set after the event that reports it. */
     if (phase == 2 && idx >= 0) {
@@ -543,7 +543,7 @@ static void pad_key(jobj *ev, int device, int action, int keycode, int64_t down_
 {
     (void)device; (void)keycode; (void)down_ms; (void)event_ms;
     key_job *k = calloc(1, sizeof(*k));
-    k->ev = ev; k->down = action == 0;
+    k->ev = tl_jni_ref(ev); k->down = action == 0;
     tl_ga_post(key_run, k);
 }
 
@@ -556,9 +556,9 @@ void tl_ga_key(int keycode, bool down)
     int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
     if (down) key_down_ms = now;
     key_job *k = calloc(1, sizeof(*k));
-    k->ev = tl_input_key_event(down ? 0 /* ACTION_DOWN */ : 1 /* ACTION_UP */, keycode,
+    k->ev = tl_jni_ref(tl_input_key_event(down ? 0 /* ACTION_DOWN */ : 1 /* ACTION_UP */, keycode,
                                -1 /* virtual keyboard */, 0x101 /* SOURCE_KEYBOARD */, 0,
-                               key_down_ms, now);
+                               key_down_ms, now));
     k->down = down;
     tl_ga_post(key_run, k);
 }
@@ -567,7 +567,7 @@ void tl_ga_key(int keycode, bool down)
 static void pad_motion(jobj *ev, int device, int source, int64_t down_ms, int64_t event_ms)
 {
     touch_job *t = calloc(1, sizeof(*t));
-    t->ev = ev; t->pointers = 1; t->action = 2 /* ACTION_MOVE */; t->device = device; t->source = source; t->down_ms = down_ms; t->event_ms = event_ms;
+    t->ev = tl_jni_ref(ev); t->pointers = 1; t->action = 2 /* ACTION_MOVE */; t->device = device; t->source = source; t->down_ms = down_ms; t->event_ms = event_ms;
     tl_ga_post(touch_run, t);
 }
 

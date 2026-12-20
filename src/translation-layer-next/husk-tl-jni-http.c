@@ -232,7 +232,7 @@ static void LP_dnsServers(tl_jcall *c)
         jobj *ia = tl_jni_new_object(tl_jni_class("java/net/InetAddress"));
         jvalue v; v.j = 0; v.l = tl_jni_new_string(servers[i]);
         tl_jni_set_field(ia, "host", "Ljava/lang/String;", v);
-        a->items[a->n++] = ia;
+        a->items[a->n++] = tl_jni_ref(ia);
     }
     l->native = a;
     c->ret = vl(l);

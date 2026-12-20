@@ -14,6 +14,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <os/proc.h>
+
 #include "husk-tl-bionic.h"
 #include "husk-tl-internal.h"
 #include "husk-tl-arm32.h"
@@ -348,7 +350,7 @@ const uint16_t *tl_dvm_string_chars(jobj *s, int32_t *n)
     if (!s->str.u16) {
         int32_t len; uint16_t *u = utf8_to_u16(s->str.utf8 ? s->str.utf8 : "", &len);
         pthread_mutex_lock(&g_lock);
-        if (!s->str.u16) { s->str.u16 = u; s->str.len16 = len; u = NULL; }
+        if (!s->str.u16) { s->str.u16 = u; s->str.len16 = len; u = NULL; tl_gc_account((size_t)(len > 0 ? len : 0) * 2); }
         pthread_mutex_unlock(&g_lock);
         free(u);
     }
@@ -774,6 +776,7 @@ jvalue *dvm_slots(jobj *o)
     uint32_t n = c ? c->nslots : 0;
     if (!n) n = 1;
     jvalue *f = calloc(n, sizeof(jvalue));
+    tl_gc_account((size_t)n * sizeof(jvalue));
     pthread_mutex_lock(&g_lock);
     bool mine = !o->fields;
     if (mine) { __atomic_store_n(&o->fields, f, __ATOMIC_RELEASE); __atomic_store_n(&o->nfields, n, __ATOMIC_RELEASE); f = NULL; }
@@ -794,6 +797,7 @@ jvalue *dvm_grow_slots(jobj *o, uint32_t need)
         uint32_t nn = need;
         if (c && c->nslots > nn) nn = c->nslots;
         jvalue *f = calloc(nn, sizeof(jvalue));
+        tl_gc_account((size_t)nn * sizeof(jvalue));
         if (o->fields && o->nfields) memcpy(f, o->fields, (size_t)o->nfields * sizeof(jvalue));
         __atomic_store_n(&o->fields, f, __ATOMIC_RELEASE);
         __atomic_store_n(&o->nfields, nn, __ATOMIC_RELEASE);
@@ -1175,6 +1179,17 @@ static int arg_words(const dvm_method *m)
 _Thread_local dvm_method *t_frames[8192];
 _Thread_local uint32_t t_pcs[8192];             /* each frame's pc at its last call out: the line a stack trace shows */
 _Thread_local int t_depth;
+/* Each frame's registers, beside the frames: the collector's precise root set (1.0.35). A frame
+ * whose registers live in a heap block (more than 64) is invisible to a stack scan, so the
+ * interpreter publishes every frame's register array here while it runs. */
+_Thread_local tl_gc_regset t_regsets[8192];
+static _Thread_local bool t_gc_registered;
+static void gc_register_self(void)
+{
+    if (t_gc_registered) return;
+    t_gc_registered = true;
+    tl_gc_register_thread(t_regsets, &t_depth);
+}
 
 /* ================================================================== stall watchdog
  *
@@ -1256,6 +1271,9 @@ static void *stall_watchdog(void *arg)
     (void)arg;
     for (;;) {
         struct timespec ts = { 1, 0 }; nanosleep(&ts, NULL);
+        /* The collector's pressure valve (1.0.35): allocation asks at 48 MiB, but a heap that is
+         * mostly live garbage near the jetsam line needs a collection even when allocation slows. */
+        if (os_proc_available_memory() < (192u << 20)) tl_gc_collect();
         uint64_t now = stall_mono_ns();
         for (int i = 0; i < STALL_SLOTS; i++) {
             uint64_t ws = atomic_load(&g_stall[i].wait_start_ns);
@@ -1449,7 +1467,9 @@ static bool watch_hit(const char *w, const dvm_method *m)
 
 bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
-    if (t_depth < 8192) { t_frames[t_depth] = m; t_pcs[t_depth] = 0; }
+    gc_register_self();
+    tl_gc_maybe_collect();                     /* a safepoint: every Java call passes here */
+    if (t_depth < 8192) { t_frames[t_depth] = m; t_pcs[t_depth] = 0; t_regsets[t_depth].regs = NULL; t_regsets[t_depth].n = 0; }
     t_depth++;
     /* past 8000 frames: StackOverflowError, which is made with calls of its own, so those get 200 frames more (a deeper one
        throwing again would recurse without end) */
@@ -1589,6 +1609,7 @@ static bool dvm_call_resolved(dvm_method *m, jobj *self, const jvalue *params, j
     uint64_t small[64];
     uint64_t *regs = m->regs <= 64 ? small : calloc(m->regs, sizeof(uint64_t));
     if (regs == small) memset(small, 0, sizeof(uint64_t) * m->regs);
+    if (t_depth >= 1 && t_depth <= 8192) { t_regsets[t_depth - 1].regs = regs; t_regsets[t_depth - 1].n = m->regs; }
     int r = m->regs - m->ins;
     if (!(m->flags & 8)) regs[r++] = (uint64_t)(uintptr_t)self;
     for (int i = 0; i < m->nparams; i++) {
@@ -2317,6 +2338,7 @@ static bool interpret(dvm_method *m, uint64_t *regs, jvalue *ret)
 
 dispatch:;
     { static _Thread_local uint32_t t_insn_tick; if (++t_insn_tick >= (1u << 20)) { t_insn_tick = 0; stall_publish_java(m, pc); } }
+    { static _Thread_local uint32_t t_gc_tick; if (++t_gc_tick >= 4096) { t_gc_tick = 0; tl_gc_maybe_collect(); } }
     uint16_t w = insns[pc];
     switch (w & 0xFF) {
     case 0x00: {                                                   /* nop, and the data payloads (skipped by size) */
@@ -2789,7 +2811,34 @@ static bool hook_find_field(tl_jclass *jc, const char *name, const char *sig, bo
 }
 static uint32_t hook_slots(tl_jclass *jc) { dvm_class *c = dvm_class_of(jc); return c ? c->nslots : 0; }
 
-static const tl_dvm_hooks k_hooks = { hook_attach, hook_ensure_init, hook_find_method, hook_invoke, hook_find_field, hook_slots };
+/* The collector's interpreter-side roots (1.0.35): interned constant strings and class loaders
+ * per dex, the app loader, and the natives' own tables. Called with every other thread
+ * suspended: no allocation, no locking that a suspended thread could hold. */
+static jobj *g_app_loader;
+static void hook_gc_roots(void (*mark)(jobj *o))
+{
+    for (int i = 0; i < g_ndex && i < 256; i++) {
+        dvm_dex *d = g_dex[i];
+        if (!d) continue;
+        mark(d->loader);
+        if (d->scache) for (uint32_t j = 0; j < d->nstr; j++) mark(d->scache[j]);
+    }
+    mark(g_app_loader);
+    void dvm_natives_gc_roots(void (*)(jobj *));
+    dvm_natives_gc_roots(mark);
+}
+static void hook_gc_class_roots(tl_jclass *jc, void (*mark)(jobj *o))
+{
+    /* No dvm_class_of here: it waits on the link lock for a class still linking, and the linking
+     * thread is suspended holding it. A linking class has no proxy methods yet. */
+    if (jc->linking) return;
+    dvm_class *c = (dvm_class *)jc->dvm;
+    if (!c) return;
+    for (int i = 0; i < c->ndm; i++) { mark(c->dm[i].proxy_method); mark(c->dm[i].proxy_throws); }
+    for (int i = 0; i < c->nvm; i++) { mark(c->vm[i].proxy_method); mark(c->vm[i].proxy_throws); }
+}
+
+static const tl_dvm_hooks k_hooks = { hook_attach, hook_ensure_init, hook_find_method, hook_invoke, hook_find_field, hook_slots, hook_gc_roots, hook_gc_class_roots };
 
 static bool g_running;
 

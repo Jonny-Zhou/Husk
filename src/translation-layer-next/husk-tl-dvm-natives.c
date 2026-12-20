@@ -150,6 +150,13 @@ NAT(String_getCharsNoCheck)
 }
 static jobj **g_interned;                 /* open addressing, kept at most half full */
 static uint32_t g_icap, g_icount;
+
+/* Interned strings live as long as the runtime (String.intern's contract): the collector roots
+ * the whole table (1.0.35). Called with every other thread suspended. */
+void dvm_natives_gc_roots(void (*mark)(jobj *o))
+{
+    if (g_interned) for (uint32_t i = 0; i < g_icap; i++) mark(g_interned[i]);
+}
 static pthread_mutex_t g_intern_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t str_hash(const uint16_t *s, int32_t n) { uint32_t h = 0; for (int32_t i = 0; i < n; i++) h = h * 31 + s[i]; return h; }
 NAT(String_intern)
@@ -584,6 +591,7 @@ jobj *dvm_current_thread(void)
     jobj *t = dvm_new_object(tc);
     dvm_slots(t);
     t_thread = t;
+    tl_gc_set_root(2, t);
     pthread_mutex_lock(&g_tid_lock);
     pthread_mutex_unlock(&g_tid_lock);
     dvm_class *tg = dvm_class_of(dvm_class_named("java/lang/ThreadGroup"));
@@ -716,6 +724,7 @@ static void *thread_main(void *p)
     void tl_thread_altstack(void); tl_thread_altstack();
     start_arg *s = p;
     t_thread = s->thread;
+    tl_gc_set_root(2, t_thread);
     free(s);
     jobj *t = t_thread;
     jvalue nm; dvm_class *c = dvm_class_of(dvm_object_class(t));
@@ -848,7 +857,7 @@ NAT(Throwable_getStack)
 
 NAT(Runtime_freeMemory) { UNUSED; *ret = J(256ll << 20); return true; }
 NAT(Runtime_maxMemory) { UNUSED; *ret = J(512ll << 20); return true; }
-NAT(Runtime_gc) { UNUSED; return true; }
+NAT(Runtime_gc) { UNUSED; tl_gc_collect(); return true; }
 NAT(Runtime_exit) { (void)self; (void)ret; tl_log_line("dvm: Runtime.exit(%d)", a[0].i); _exit(a[0].i); }
 NAT(Runtime_nativeLoad)
 {

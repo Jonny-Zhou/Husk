@@ -8,6 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-dvm.h"
@@ -38,28 +43,66 @@ static uint32_t hash_str(const char *s) { uint32_t h = 2166136261u; while (*s) {
 
 /* --------------------------------------------------------------- objects */
 
+/* The collector's registry (1.0.35): every object is linked here at allocation. The list is
+ * walked only by a collection, with every other thread suspended; allocation links under the
+ * list lock, and the pre-runtime free path (no Java runtime, no collector) unlinks under it. */
+static jobj *g_gc_all;
+static pthread_mutex_t g_gc_list_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint32_t g_gc_count;
+static _Atomic size_t g_gc_bytes;               /* allocated since the last collection */
+static _Atomic int g_gc_wanted;
+#define GC_THRESHOLD (48u << 20)
+
+void tl_gc_account(size_t bytes)
+{
+    if (!tl_dvm) return;
+    if (atomic_fetch_add_explicit(&g_gc_bytes, bytes, memory_order_relaxed) + bytes > GC_THRESHOLD)
+        atomic_store_explicit(&g_gc_wanted, 1, memory_order_relaxed);
+}
+
 static jobj *obj_alloc(uint8_t kind, tl_jclass *cls)
 {
     /* From the object arena when it stands: guest code that reads ART's
        compressed references (declaring_class in an ArtMethod header, say)
        needs every object at a 32-bit offset from one base. */
-    jobj *o = tl_arena_alloc(sizeof(*o));
+    jobj *o = tl_arena_alloc_jobj();
     if (!o) o = calloc(1, sizeof(*o));
     o->refs = 1;
     o->kind = kind;
     o->cls = cls;
+    pthread_mutex_lock(&g_gc_list_lock);
+    o->gc_next = g_gc_all;
+    g_gc_all = o;
+    pthread_mutex_unlock(&g_gc_list_lock);
+    atomic_fetch_add_explicit(&g_gc_count, 1, memory_order_relaxed);
+    tl_gc_account(sizeof(*o));
     return o;
 }
 
-jobj *tl_jni_ref(jobj *o) { if (o) __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED); return o; }
+jobj *tl_jni_ref(jobj *o)
+{
+    if (o) {
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&o->nrefs, 1, __ATOMIC_RELAXED);
+    }
+    return o;
+}
 
 void tl_jni_unref(jobj *o)
 {
     if (!o || o->kind == TL_K_CLASS) return;
+    /* The C-side reference count the collector roots on: it tracks tl_jni_ref/tl_jni_unref pairs
+     * (JNI global and local refs, HLE structures that keep an object), clamped at zero because
+     * the creating reference is not counted. */
+    if (__atomic_load_n(&o->nrefs, __ATOMIC_RELAXED) > 0) __atomic_sub_fetch(&o->nrefs, 1, __ATOMIC_RELAXED);
     /* With the Java runtime up, objects live as long as Java can reach them, which reference counts from native code do not
-     * know about: nothing is freed here (a tracing collector's job). */
+     * know about: the tracing collector below frees them. */
     if (tl_dvm) return;
     if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    pthread_mutex_lock(&g_gc_list_lock);
+    for (jobj **pp = &g_gc_all; *pp; pp = &(*pp)->gc_next) if (*pp == o) { *pp = o->gc_next; break; }
+    pthread_mutex_unlock(&g_gc_list_lock);
+    atomic_fetch_sub_explicit(&g_gc_count, 1, memory_order_relaxed);
     switch (o->kind) {
     case TL_K_STRING: free(o->str.utf8); free(o->str.u16); break;
     case TL_K_PRIM_ARRAY: free(o->arr.data); break;
@@ -67,7 +110,338 @@ void tl_jni_unref(jobj *o)
     default: break;
     }
     free(o->fields);
-    if (!tl_in_arena(o)) free(o);   /* arena shells are never reclaimed; their buffers are */
+    if (tl_in_arena(o)) tl_arena_recycle_jobj(o);   /* arena shells go back for reuse; heap shells are freed */
+    else free(o);
+}
+
+/* --------------------------------------------------------------- the collector (1.0.35)
+ *
+ * The interpreter never freed a Java object: tl_jni_unref returned at once with the runtime up,
+ * and the arena handed shells out bump-only, so a frame-allocating app (2048, KorGE) grew until
+ * iOS jetsam killed the process. This is the tracing collector that comment always promised.
+ *
+ * A collection suspends every thread in the process (mach thread_suspend), so no allocation,
+ * field store or buffer growth is in flight while it reads the graph; it allocates nothing and
+ * logs nothing until the threads run again (a suspended thread may hold the malloc or log lock).
+ * Roots are precise where the runtime knows them -- class mirrors and statics, detached field
+ * values, the interpreter's frame registers, dex string caches and proxy methods, pending
+ * exceptions, Thread objects, and every object C code holds a counted reference to -- and
+ * conservative where it cannot be: suspended threads' registers and stacks, and the writable
+ * data segments of every loaded image (C statics that keep an object). An object is freed only
+ * after two consecutive cycles found it unreachable, so a pointer the conservative scan somehow
+ * missed (a thread whose state could not be read, a reference in flight between threads) gets a
+ * second chance; a cycle that could not read some thread's state frees nothing at all. Weak
+ * references are never cleared and finalizers never run, exactly as before the collector. */
+
+typedef struct gc_thread {
+    pthread_t th;
+    _Atomic int alive;
+    jobj *roots[4];
+    tl_gc_regset *sets;
+    int *depth;
+    struct gc_thread *next;
+} gc_thread;
+static gc_thread *g_gc_threads;
+static pthread_mutex_t g_gc_threads_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread gc_thread *t_gc_thread;
+static pthread_key_t g_gc_key;
+static pthread_once_t g_gc_key_once = PTHREAD_ONCE_INIT;
+
+static void gc_thread_died(void *p)
+{
+    gc_thread *t = p;
+    t->roots[0] = t->roots[1] = t->roots[2] = t->roots[3] = NULL;
+    atomic_store_explicit(&t->alive, 0, memory_order_relaxed);
+}
+static void gc_key_make(void) { pthread_key_create(&g_gc_key, gc_thread_died); }
+
+void tl_gc_register_thread(tl_gc_regset *sets, int *depth)
+{
+    if (t_gc_thread) {
+        if (sets) { t_gc_thread->sets = sets; t_gc_thread->depth = depth; }
+        return;
+    }
+    pthread_once(&g_gc_key_once, gc_key_make);
+    gc_thread *t = calloc(1, sizeof(*t));
+    t->th = pthread_self();
+    atomic_store_explicit(&t->alive, 1, memory_order_relaxed);
+    t->sets = sets;
+    t->depth = depth;
+    pthread_mutex_lock(&g_gc_threads_lock);
+    t->next = g_gc_threads;
+    g_gc_threads = t;
+    pthread_mutex_unlock(&g_gc_threads_lock);
+    t_gc_thread = t;
+    pthread_setspecific(g_gc_key, t);
+}
+
+void tl_gc_set_root(int slot, jobj *o)
+{
+    if (!t_gc_thread) tl_gc_register_thread(NULL, NULL);
+    if (slot >= 0 && slot < 4) t_gc_thread->roots[slot] = o;
+}
+
+static pthread_mutex_t g_gc_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_gc_cycle;
+static jobj **g_gc_hash;
+static size_t g_gc_hash_cap;                    /* a power of two */
+static jobj **g_gc_work;
+static size_t g_gc_work_cap, g_gc_work_n;
+static uint32_t g_gc_mark_cycle;
+static struct { const uint8_t *p; size_t n; } g_gc_data[512];
+static int g_gc_ndata;
+
+static bool gc_in_set(jobj *o)
+{
+    if (!o || !g_gc_hash_cap) return false;
+    size_t mask = g_gc_hash_cap - 1;
+    size_t i = ((uintptr_t)o >> 4) * 2654435761u & mask;
+    while (g_gc_hash[i]) {
+        if (g_gc_hash[i] == o) return true;
+        i = (i + 1) & mask;
+    }
+    return false;
+}
+
+static void gc_mark(jobj *o)
+{
+    if (!gc_in_set(o)) return;
+    if (o->gc_mark == g_gc_mark_cycle) return;
+    o->gc_mark = g_gc_mark_cycle;
+    if (g_gc_work_n < g_gc_work_cap) g_gc_work[g_gc_work_n++] = o;
+}
+
+static void gc_scan_word(uintptr_t v)
+{
+    if (v && !(v & 15)) gc_mark((jobj *)v);
+}
+
+static void gc_scan_range(const void *p, size_t n)
+{
+    const uintptr_t *w = p;
+    for (size_t i = 0; i < n / sizeof(uintptr_t); i++) gc_scan_word(w[i]);
+}
+
+static void gc_scan_object(jobj *o)
+{
+    if (o->cls) gc_mark(o->cls->mirror);
+    jvalue *f = __atomic_load_n(&o->fields, __ATOMIC_ACQUIRE);
+    uint32_t nf = __atomic_load_n(&o->nfields, __ATOMIC_ACQUIRE);
+    if (f) for (uint32_t i = 0; i < nf; i++) gc_mark((jobj *)f[i].l);
+    if (o->kind == TL_K_OBJ_ARRAY && o->oarr.v)
+        for (uint32_t i = 0; i < o->oarr.len; i++) gc_mark(o->oarr.v[i]);
+}
+
+static size_t gc_obj_bytes(const jobj *o)
+{
+    size_t n = sizeof(*o) + (size_t)o->nfields * sizeof(jvalue);
+    switch (o->kind) {
+    case TL_K_STRING: n += (o->str.utf8 ? strlen(o->str.utf8) + 1 : 0) + (size_t)(o->str.len16 > 0 ? o->str.len16 * 2 : 0); break;
+    case TL_K_PRIM_ARRAY: n += (size_t)o->arr.len * o->arr.esz; break;
+    case TL_K_OBJ_ARRAY: n += (size_t)o->oarr.len * sizeof(jobj *); break;
+    default: break;
+    }
+    return n;
+}
+
+static void gc_free_object(jobj *o)
+{
+    switch (o->kind) {
+    case TL_K_STRING: free(o->str.utf8); free(o->str.u16); break;
+    case TL_K_PRIM_ARRAY: free(o->arr.data); break;
+    case TL_K_OBJ_ARRAY: free(o->oarr.v); break;
+    default: break;
+    }
+    free(o->fields);
+    /* o->native is abandoned, not freed: its shape is each subsystem's own, and anything that
+     * still pointed at the object from C held a counted reference, which rooted it. */
+    if (tl_in_arena(o)) tl_arena_recycle_jobj(o);
+    else free(o);
+}
+
+static uint64_t gc_mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void tl_gc_maybe_collect(void)
+{
+    if (atomic_load_explicit(&g_gc_wanted, memory_order_relaxed)) tl_gc_collect();
+}
+
+void tl_gc_collect(void)
+{
+    if (!tl_dvm) return;
+    pthread_mutex_lock(&g_gc_mutex);
+    uint64_t t0 = gc_mono_ns();
+    uint32_t cycle = ++g_gc_cycle;
+    g_gc_mark_cycle = cycle;
+    atomic_store_explicit(&g_gc_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_gc_wanted, 0, memory_order_relaxed);
+
+    /* Buffers sized before any thread is suspended: the marking below allocates nothing. */
+    uint32_t count = atomic_load_explicit(&g_gc_count, memory_order_relaxed);
+    size_t hcap = 1024;
+    while (hcap < (size_t)count * 2 + 1024) hcap *= 2;
+    if (hcap != g_gc_hash_cap) {
+        jobj **h = calloc(hcap, sizeof(*h));
+        if (!h) { pthread_mutex_unlock(&g_gc_mutex); return; }
+        free(g_gc_hash);
+        g_gc_hash = h;
+        g_gc_hash_cap = hcap;
+    } else {
+        memset(g_gc_hash, 0, g_gc_hash_cap * sizeof(*g_gc_hash));
+    }
+    if (g_gc_work_cap < hcap) {
+        jobj **w = realloc(g_gc_work, hcap * sizeof(*w));
+        if (!w) { pthread_mutex_unlock(&g_gc_mutex); return; }
+        g_gc_work = w;
+        g_gc_work_cap = hcap;   /* pushes are bounded by the marked count, itself bounded by the hash capacity */
+    }
+    g_gc_work_n = 0;
+
+    /* Writable data segments of every image: C statics that keep an object (a cached activity, a
+     * handle table) are roots the precise set cannot name. */
+    g_gc_ndata = 0;
+    for (uint32_t i = 0; i < _dyld_image_count() && g_gc_ndata < 512; i++) {
+        const struct mach_header *h = _dyld_get_image_header(i);
+        if (!h || h->magic != MH_MAGIC_64) continue;
+        unsigned long sz = 0;
+        uint8_t *p = getsegmentdata((const struct mach_header_64 *)h, "__DATA", &sz);
+        if (p && sz) { g_gc_data[g_gc_ndata].p = p; g_gc_data[g_gc_ndata].n = sz; g_gc_ndata++; }
+    }
+
+    /* The class lock is held across the suspension: a thread may be suspended waiting for it,
+     * never holding it, so the class tables are stable while they are read. */
+    pthread_mutex_lock(&g_lock);
+
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t nthreads = 0;
+    thread_t self = mach_thread_self();
+    bool listed = task_threads(mach_task_self(), &threads, &nthreads) == KERN_SUCCESS;
+    bool state_ok = listed;
+    if (listed)
+        for (mach_msg_type_number_t i = 0; i < nthreads; i++)
+            if (threads[i] != self && thread_suspend(threads[i]) != KERN_SUCCESS) state_ok = false;
+
+    /* The snapshot is taken only once every thread is suspended: an allocation linked between
+     * the snapshot and the suspension would be lost when the live list replaces the registry. */
+    jobj *snapshot = g_gc_all;
+
+    bool overflow = false;
+    if (listed) {
+        size_t mask = g_gc_hash_cap - 1;
+        for (jobj *o = snapshot; o; o = o->gc_next) {
+            size_t i = ((uintptr_t)o >> 4) * 2654435761u & mask;
+            size_t probes = 0;
+            while (g_gc_hash[i]) {
+                if (++probes > g_gc_hash_cap) { overflow = true; break; }
+                i = (i + 1) & mask;
+            }
+            if (overflow) break;
+            g_gc_hash[i] = o;
+        }
+    }
+
+    jobj *garbage = NULL;
+    uint32_t nlive = 0, ngarb = 0;
+    size_t garb_bytes = 0;
+    if (listed && !overflow) {
+        /* Precise roots: classes, statics, detached field values. */
+        for (int b = 0; b < NBUCKETS; b++)
+            for (tl_jclass *c = g_classes[b]; c; c = c->next) {
+                gc_mark(c->mirror);
+                if (c->statics) for (int i = 0; i < c->nstatics; i++) gc_mark((jobj *)c->statics[i].l);
+                for (int i = 0; i < c->nfields; i++) gc_mark((jobj *)c->fields[i]->dval.l);
+                if (c->dvm && tl_dvm->gc_class_roots) tl_dvm->gc_class_roots(c, gc_mark);
+            }
+        if (tl_dvm->gc_roots) tl_dvm->gc_roots(gc_mark);
+        /* Per-object roots: class mirrors, C-held references, monitors in use. */
+        for (jobj *o = snapshot; o; o = o->gc_next)
+            if (o->kind == TL_K_CLASS || o->nrefs > 0 || o->monitor) gc_mark(o);
+        /* Thread roots and interpreter frame registers. */
+        for (gc_thread *t = g_gc_threads; t; t = t->next) {
+            if (!atomic_load_explicit(&t->alive, memory_order_relaxed)) continue;
+            for (int i = 0; i < 4; i++) gc_mark(t->roots[i]);
+            if (t->sets && t->depth) {
+                int d = *t->depth;
+                if (d > 8192) d = 8192;
+                for (int i = 0; i < d; i++)
+                    if (t->sets[i].regs) for (int j = 0; j < t->sets[i].n; j++) gc_scan_word(t->sets[i].regs[j]);
+            }
+        }
+        /* Conservative roots: every suspended thread's registers and stack. */
+        for (mach_msg_type_number_t i = 0; i < nthreads; i++) {
+            if (threads[i] == self) continue;
+            arm_thread_state64_t st;
+            mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+            if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) != KERN_SUCCESS) {
+                state_ok = false;
+                continue;
+            }
+            for (int r = 0; r < 29; r++) gc_scan_word(st.__x[r]);
+            gc_scan_word(st.__fp);
+            gc_scan_word(st.__lr);
+            pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+            if (pt) {
+                uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pt);
+                size_t ssize = pthread_get_stacksize_np(pt);
+                uintptr_t sp = (uintptr_t)st.__sp;
+                if (top && sp >= top - ssize && sp < top) gc_scan_range((const void *)sp, (size_t)(top - sp));
+            }
+        }
+        for (int i = 0; i < g_gc_ndata; i++) gc_scan_range(g_gc_data[i].p, g_gc_data[i].n);
+        /* The collector thread's own stack and registers: it runs the safepoint from inside the
+         * interpreter or a native call, and its frames hold references too. */
+        {
+            volatile uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+            pthread_t pt = pthread_self();
+            uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pt);
+            if (top && here < top && top - here < (64u << 20)) gc_scan_range((const void *)here, (size_t)(top - here));
+        }
+        while (g_gc_work_n) gc_scan_object(g_gc_work[--g_gc_work_n]);
+
+        /* Partition: marked live; unmarked twice running (and every thread read) is garbage. */
+        jobj *live = NULL;
+        for (jobj *o = snapshot; o;) {
+            jobj *next = o->gc_next;
+            if (o->gc_mark == cycle) {
+                o->gc_next = live; live = o; nlive++;
+            } else if (state_ok && cycle > 1 && o->gc_candidate == cycle - 1) {
+                o->gc_next = garbage; garbage = o; ngarb++;
+                garb_bytes += gc_obj_bytes(o);
+            } else {
+                o->gc_candidate = cycle;
+                o->gc_next = live; live = o; nlive++;
+            }
+            o = next;
+        }
+        g_gc_all = live;
+        atomic_store_explicit(&g_gc_count, nlive, memory_order_relaxed);
+    }
+
+    if (listed) {
+        for (mach_msg_type_number_t i = 0; i < nthreads; i++) {
+            if (threads[i] != self) thread_resume(threads[i]);
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)threads, nthreads * sizeof(thread_t));
+    }
+    mach_port_deallocate(mach_task_self(), self);
+    pthread_mutex_unlock(&g_lock);
+
+    for (jobj *o = garbage; o;) {
+        jobj *next = o->gc_next;
+        gc_free_object(o);
+        o = next;
+    }
+    pthread_mutex_unlock(&g_gc_mutex);
+    tl_log_line("gc: collected %u objects, %.1f MiB (live %u, cycle %u, %s, %.1f ms)",
+                ngarb, (double)garb_bytes / 1048576.0, nlive, cycle,
+                state_ok ? "all threads read" : "a thread unread, freed nothing",
+                (double)(gc_mono_ns() - t0) / 1e6);
 }
 
 static tl_jclass *find_class_locked(const char *name)
@@ -160,7 +534,7 @@ jobj *tl_jni_new_object(tl_jclass *cls)
     jobj *o = obj_alloc(TL_K_OBJECT, cls);
     if (tl_dvm && cls && cls->dvm) {
         uint32_t n = tl_dvm->instance_slots(cls);
-        if (n) { o->fields = calloc(n, sizeof(jvalue)); o->nfields = n; }
+        if (n) { o->fields = calloc(n, sizeof(jvalue)); o->nfields = n; tl_gc_account((size_t)n * sizeof(jvalue)); }
     }
     return o;
 }
@@ -169,6 +543,7 @@ jobj *tl_jni_new_string(const char *utf8)
 {
     jobj *o = obj_alloc(TL_K_STRING, tl_jni_class("java/lang/String"));
     o->str.utf8 = strdup(utf8 ? utf8 : "");
+    tl_gc_account(strlen(o->str.utf8) + 1);
     return o;
 }
 
@@ -186,6 +561,7 @@ jobj *tl_jni_new_prim_array(char etype, uint32_t len)
     jobj *o = obj_alloc(TL_K_PRIM_ARRAY, tl_jni_class(cn));
     o->arr.esz = esz_of(etype); o->arr.etype = etype; o->arr.len = len;
     o->arr.data = calloc(len ? len : 1, o->arr.esz);
+    tl_gc_account((size_t)len * o->arr.esz);
     return o;
 }
 
@@ -196,6 +572,7 @@ jobj *tl_jni_new_obj_array(tl_jclass *elem, uint32_t len)
     jobj *o = obj_alloc(TL_K_OBJ_ARRAY, tl_jni_class(cn));
     o->oarr.len = len;
     o->oarr.v = calloc(len ? len : 1, sizeof(jobj *));
+    tl_gc_account((size_t)len * sizeof(jobj *));
     return o;
 }
 
@@ -466,12 +843,13 @@ void tl_jni_throw(const char *cls, const char *msg)
     jvalue v; v.l = tl_jni_new_string(msg ? msg : "");
     tl_jni_set_field(e, "detailMessage", "Ljava/lang/String;", v);
     t_pending = e;
+    tl_gc_set_root(0, e);
     tl_log_line("jni: throwing %s: %s", cls, msg ? msg : "");
 }
 bool tl_jni_pending(void) { return t_pending != NULL; }
 jobj *tl_jni_pending_object(void) { return t_pending; }
-void tl_jni_set_pending(jobj *e) { t_pending = e; }
-void tl_jni_clear(void) { t_pending = NULL; }
+void tl_jni_set_pending(jobj *e) { t_pending = e; tl_gc_set_root(0, e); }
+void tl_jni_clear(void) { t_pending = NULL; tl_gc_set_root(0, NULL); }
 
 /* --------------------------------------------------------------- calling */
 
@@ -700,13 +1078,13 @@ static uint8_t jni_IsInstanceOf(void *env, jo obj, jo cls)
     return assignable(oc, cls->klass.jc);
 }
 
-static int32_t jni_Throw(void *env, jo t) { (void)env; t_pending = t; return 0; }
+static int32_t jni_Throw(void *env, jo t) { (void)env; t_pending = t; tl_gc_set_root(0, t); return 0; }
 static int32_t jni_ThrowNew(void *env, jo cls, const char *msg) { (void)env; tl_jni_throw(cls && cls->kind == TL_K_CLASS ? cls->klass.jc->name : "java/lang/Error", msg); return 0; }
 static void jni_ExceptionDescribe(void *env);
 static jo jni_ExceptionOccurred(void *env)
 {
     static __thread jobj *t_seen;
-    if (t_pending && g_trace >= 1 && t_pending != t_seen) { t_seen = t_pending; jni_ExceptionDescribe(env); }
+    if (t_pending && g_trace >= 1 && t_pending != t_seen) { t_seen = t_pending; tl_gc_set_root(1, t_seen); jni_ExceptionDescribe(env); }
     return tl_jni_ref(t_pending);
 }
 static void jni_ExceptionDescribe(void *env)
@@ -716,7 +1094,7 @@ static void jni_ExceptionDescribe(void *env)
     jvalue m = tl_jni_get_field(t_pending, "detailMessage", "Ljava/lang/String;");
     tl_log_line("jni: pending exception %s: %s", t_pending->cls->name, tl_jni_string(m.l) ? tl_jni_string(m.l) : "");
 }
-static void jni_ExceptionClear(void *env) { if (t_pending && g_trace >= 2) { tl_log_line("jni: ExceptionClear of:"); jni_ExceptionDescribe(env); } t_pending = NULL; }
+static void jni_ExceptionClear(void *env) { if (t_pending && g_trace >= 2) { tl_log_line("jni: ExceptionClear of:"); jni_ExceptionDescribe(env); } t_pending = NULL; tl_gc_set_root(0, NULL); }
 static void jni_FatalError(void *env, const char *msg) { (void)env; tl_log_line("jni: FatalError: %s", msg); abort(); }
 static int32_t jni_PushLocalFrame(void *env, int32_t cap) { (void)env; (void)cap; return 0; }
 static jo jni_PopLocalFrame(void *env, jo r) { (void)env; return r; }
@@ -1379,7 +1757,7 @@ static void build_tables(void)
 static uint8_t jni_ExceptionCheck(void *env)
 {
     static __thread jobj *t_seen;
-    if (t_pending && g_trace >= 1 && t_pending != t_seen) { t_seen = t_pending; jni_ExceptionDescribe(env); }
+    if (t_pending && g_trace >= 1 && t_pending != t_seen) { t_seen = t_pending; tl_gc_set_root(1, t_seen); jni_ExceptionDescribe(env); }
     return t_pending != NULL;
 }
 

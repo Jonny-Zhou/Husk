@@ -233,6 +233,7 @@ static jobj *proxy_for(uint32_t handle)
     set_field_j(o, "mNativeData", (int64_t)handle);
     set_field_j(o, "mObject", (int64_t)handle);
     husk_binder_set_ptr(handle, o);
+    tl_jni_ref(o);   /* the binder table keeps it (1.0.35: the collector roots counted references) */
     return o;
 }
 

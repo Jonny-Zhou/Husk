@@ -210,7 +210,7 @@ static void ID_getMotionRanges(tl_jcall *c)
     jobj *l = tl_jni_new_object(tl_jni_class("java/util/ArrayList"));
     alist *a = calloc(1, sizeof(*a));
     a->items = calloc(sizeof(axes) / sizeof(axes[0]), sizeof(jobj *));
-    for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); i++) if ((a->items[a->n] = make_range(axes[i]))) a->n++;
+    for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); i++) if ((a->items[a->n] = make_range(axes[i]))) { tl_jni_ref(a->items[a->n]); a->n++; }
     l->native = a;
     c->ret = vl(l);
 }

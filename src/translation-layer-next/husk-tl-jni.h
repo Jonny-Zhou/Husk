@@ -48,6 +48,13 @@ struct jobj {
     uint32_t nfields;
     void *native;                       /* an implementation's own state */
     void *monitor;
+    /* The tracing collector (1.0.35): every object is on the collector's list from allocation;
+     * nrefs counts references held from C (tl_jni_ref minus tl_jni_unref), which the collector
+     * treats as roots -- the interpreter's own reachability is traced, not counted. */
+    jobj *gc_next;
+    uint32_t gc_mark;                   /* the cycle that last marked this object live */
+    uint32_t gc_candidate;              /* the cycle that last found it unreachable (freed on the next) */
+    uint32_t nrefs;
 };
 
 /* What an implemented Java method receives. */
@@ -91,6 +98,17 @@ jobj *tl_jni_new_prim_array(char etype, uint32_t len);
 jobj *tl_jni_new_obj_array(tl_jclass *elem, uint32_t len);
 jobj *tl_jni_ref(jobj *o);                                    /* a new reference to the same object */
 void  tl_jni_unref(jobj *o);
+
+/* The tracing collector (1.0.35). Allocation accounts bytes and asks for a collection past a
+ * threshold; the collection itself runs at interpreter safepoints, on System.gc(), or from the
+ * stall watchdog when memory runs low. A collection suspends every thread (mach), marks from
+ * the precise roots (classes and statics, the interpreter's frames, pending exceptions, C-held
+ * references) plus a conservative scan of thread registers, stacks and image data segments, and
+ * frees what two consecutive cycles found unreachable. */
+void tl_gc_collect(void);                                     /* run a collection now (no-op without the Java runtime) */
+void tl_gc_maybe_collect(void);                               /* a safepoint: collect when asked */
+void tl_gc_account(size_t bytes);                             /* charge an allocation to the trigger */
+void tl_gc_set_root(int slot, jobj *o);                       /* a per-thread root: 0 pending exception, 1 last described, 2 the Thread object */
 
 /* Fields by name; created on first use. */
 void tl_jni_set_field(jobj *o, const char *name, const char *sig, jvalue v);

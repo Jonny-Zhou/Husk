@@ -91,6 +91,30 @@ bool tl_in_arena(const void *p)
     uintptr_t v = (uintptr_t)p - (uintptr_t)g_arena;
     return v < arena_used();
 }
+
+/* Dead jobj shells, handed back by the collector (1.0.35): the arena is bump-only, so without
+ * reuse every shell ever allocated stays resident and the bump never stops. A recycled shell is
+ * the same size class as every other (obj_alloc is the arena's only client), zeroed on the way
+ * out because the fresh pages' zero guarantee no longer holds. */
+static _Atomic void *g_arena_jobj_free;
+void *tl_arena_alloc_jobj(void)
+{
+    void *p = atomic_load_explicit(&g_arena_jobj_free, memory_order_relaxed);
+    while (p) {
+        void *next = *(void **)p;
+        if (atomic_compare_exchange_weak_explicit(&g_arena_jobj_free, &p, next, memory_order_relaxed, memory_order_relaxed)) {
+            memset(p, 0, sizeof(jobj));
+            return p;
+        }
+    }
+    return tl_arena_alloc(sizeof(jobj));
+}
+void tl_arena_recycle_jobj(void *p)
+{
+    if (!p) return;
+    void *head = atomic_load_explicit(&g_arena_jobj_free, memory_order_relaxed);
+    do { *(void **)p = head; } while (!atomic_compare_exchange_weak_explicit(&g_arena_jobj_free, &head, p, memory_order_relaxed, memory_order_relaxed));
+}
 uint32_t tl_compress(const void *p)
 {
     if (!tl_in_arena(p)) return 0;

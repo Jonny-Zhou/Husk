@@ -65,8 +65,16 @@ typedef struct tl_dvm_hooks {
     bool (*find_field)(tl_jclass *jc, const char *name, const char *sig, bool is_static, tl_jclass **decl, uint32_t *slot);
     /* Instance slots an object of the class needs. */
     uint32_t (*instance_slots)(tl_jclass *jc);
+    /* Mark the interpreter's own roots (dex string caches, class loaders, proxy methods) with the collector's mark. */
+    void (*gc_roots)(void (*mark)(jobj *o));
+    /* Mark one class's interpreter-side roots (its methods' proxy Method objects). Called with the class lock held. */
+    void (*gc_class_roots)(tl_jclass *jc, void (*mark)(jobj *o));
 } tl_dvm_hooks;
 extern const tl_dvm_hooks *tl_dvm;
+
+/* One interpreter frame's registers, for the collector: the DVM keeps an array of these beside its frame stack. */
+typedef struct tl_gc_regset { uint64_t *regs; uint16_t n; } tl_gc_regset;
+void tl_gc_register_thread(tl_gc_regset *sets, int *depth);   /* this thread's frame registers (NULL sets: none) */
 
 /* Exceptions, for the interpreter. */
 jobj *tl_jni_pending_object(void);
