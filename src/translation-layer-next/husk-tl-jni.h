@@ -54,6 +54,7 @@ struct jobj {
     jobj *gc_next;
     uint32_t gc_mark;                   /* the cycle that last marked this object live */
     uint32_t gc_candidate;              /* the cycle that last found it unreachable (freed on the next) */
+    uint32_t gc_birth_s;                /* monotonic seconds at allocation: young objects are never freed (1.0.40) */
     uint32_t nrefs;
 };
 

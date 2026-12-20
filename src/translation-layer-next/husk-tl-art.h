@@ -56,7 +56,9 @@ enum {
 void tl_arena_init(void);
 void *tl_arena_alloc(size_t n);                 /* zeroed, 16-byte aligned; NULL when exhausted */
 void *tl_arena_alloc_jobj(void);                /* a jobj shell: a recycled one (zeroed) when the collector freed any, else fresh */
-void tl_arena_recycle_jobj(void *p);            /* hand a dead jobj shell back for reuse */
+void tl_arena_recycle_jobj(void *p);            /* hand a dead jobj shell back (quarantined until the next collection) */
+void tl_arena_gc_rotate(void);                  /* end the quarantine: last cycle's shells become reusable */
+void tl_arena_range(const void **base, size_t *used); /* the arena's live range, for conservative scans */
 bool tl_in_arena(const void *p);
 uint32_t tl_compress(const void *p);            /* 0 for NULL / outside the arena */
 void *tl_expand(uint32_t v);                    /* NULL for 0 / out of range */

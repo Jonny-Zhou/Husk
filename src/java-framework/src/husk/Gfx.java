@@ -12,6 +12,12 @@ public final class Gfx {
     public static native void bmRaw(long bm, long address, boolean set);
     public static native long bmAddress(long bm);
     public static native long bmDecode(byte[] data, int offset, int length, int sample, int[] outWH, boolean boundsOnly);
+    public static native int bmOrientation(byte[] data, int offset, int length);
+    public static native long gifOpen(byte[] data, int offset, int length);
+    public static native void gifInfo(long gif, int[] outWHCountDuration);
+    public static native long gifFrameAt(long gif, int ms);
+    public static native int gifFrameStart(long gif, int frame);
+    public static native void gifFree(long gif);
     public static native byte[] bmCompress(long bm, int format, int quality);
     public static native long bmCopy(long bm, int x, int y, int w, int h, float[] matrix, boolean filter);
 

@@ -60,6 +60,13 @@ void tl_gc_account(size_t bytes)
         atomic_store_explicit(&g_gc_wanted, 1, memory_order_relaxed);
 }
 
+static uint32_t gc_now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)ts.tv_sec;
+}
+
 static jobj *obj_alloc(uint8_t kind, tl_jclass *cls)
 {
     /* From the object arena when it stands: guest code that reads ART's
@@ -70,6 +77,7 @@ static jobj *obj_alloc(uint8_t kind, tl_jclass *cls)
     o->refs = 1;
     o->kind = kind;
     o->cls = cls;
+    o->gc_birth_s = gc_now_s();
     pthread_mutex_lock(&g_gc_list_lock);
     o->gc_next = g_gc_all;
     g_gc_all = o;
@@ -190,6 +198,8 @@ static size_t g_gc_work_cap, g_gc_work_n;
 static uint32_t g_gc_mark_cycle;
 static struct { const uint8_t *p; size_t n; } g_gc_data[512];
 static int g_gc_ndata;
+static struct { const uint8_t *p; size_t n; } g_gc_heap[1024];
+static int g_gc_nheap;
 
 static bool gc_in_set(jobj *o)
 {
@@ -211,9 +221,26 @@ static void gc_mark(jobj *o)
     if (g_gc_work_n < g_gc_work_cap) g_gc_work[g_gc_work_n++] = o;
 }
 
+/* The arena range for this cycle: the fast filter for conservative words, and the base a
+ * compressed reference counts from. Set before the threads suspend. */
+static uintptr_t g_gc_arena_base;
+static size_t g_gc_arena_used;
+
 static void gc_scan_word(uintptr_t v)
 {
-    if (v && !(v & 15)) gc_mark((jobj *)v);
+    if (!v) return;
+    if (!(v & 15)) gc_mark((jobj *)v);
+    /* Interior pointers (1.0.40): C code that keeps &o->fields or a pointer into a shell
+     * holds no exact object address; aligning an in-arena word down to the shell it points
+     * into finds the object it keeps alive. */
+    if (g_gc_arena_base && v - g_gc_arena_base < g_gc_arena_used)
+        gc_mark((jobj *)(v & ~(uintptr_t)15));
+    /* Compressed references (1.0.40): guest ART code stores 32-bit arena offsets, in
+     * registers, stacks and native structures alike. A low word that lands on a shell
+     * keeps that shell alive exactly as a full pointer would. */
+    uint32_t c = (uint32_t)v;
+    if (c && !(c & 15) && g_gc_arena_base && c < g_gc_arena_used)
+        gc_mark((jobj *)(g_gc_arena_base + c));
 }
 
 static void gc_scan_range(const void *p, size_t n)
@@ -313,6 +340,45 @@ void tl_gc_collect(void)
         if (p && sz) { g_gc_data[g_gc_ndata].p = p; g_gc_data[g_gc_ndata].n = sz; g_gc_ndata++; }
     }
 
+    /* The arena range this cycle's conservative scans filter on, and the shell quarantine
+     * rotation: shells freed by earlier cycles become reusable now, this cycle's stay out. */
+    {
+        const void *base = NULL;
+        tl_arena_range(&base, &g_gc_arena_used);
+        g_gc_arena_base = (uintptr_t)base;
+    }
+    tl_arena_gc_rotate();
+
+    /* Heap regions (1.0.40): C and Swift heap structures that keep an object -- a queued
+     * input event, a listener table, a native peer's back-pointer -- live in malloc regions,
+     * which neither the precise roots nor the __DATA scan can see. The region list is taken
+     * now, before the suspension (vm_region walks no malloc lock); the scan itself runs with
+     * every thread suspended, when no region can be unmapped under it. The arena fast filter
+     * in gc_scan_word keeps the walk at memory speed. */
+    g_gc_nheap = 0;
+    {
+        vm_address_t addr = 0;
+        vm_size_t size = 0;
+        uint32_t depth = 0;
+        for (;;) {
+            vm_region_submap_info_data_64_t info;
+            mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+            if (vm_region_recurse_64(mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+            if (info.is_submap) { depth++; continue; }
+            uint32_t tag = info.user_tag;
+            if ((tag == VM_MEMORY_MALLOC_SMALL || tag == VM_MEMORY_MALLOC_LARGE || tag == VM_MEMORY_MALLOC_HUGE ||
+                 tag == VM_MEMORY_MALLOC_TINY || tag == VM_MEMORY_MALLOC_MEDIUM || tag == VM_MEMORY_MALLOC_LARGE_REUSED ||
+                 tag == VM_MEMORY_MALLOC_LARGE_REUSABLE) &&
+                (info.protection & VM_PROT_READ) && size && g_gc_nheap < 1024) {
+                g_gc_heap[g_gc_nheap].p = (const uint8_t *)(uintptr_t)addr;
+                g_gc_heap[g_gc_nheap].n = size;
+                g_gc_nheap++;
+            }
+            addr += size;
+            if (!size) break;
+        }
+    }
+
     /* The class lock is held across the suspension: a thread may be suspended waiting for it,
      * never holding it, so the class tables are stable while they are read. */
     pthread_mutex_lock(&g_lock);
@@ -385,14 +451,19 @@ void tl_gc_collect(void)
             gc_scan_word(st.__fp);
             gc_scan_word(st.__lr);
             pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+            bool stack_scanned = false;
             if (pt) {
                 uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pt);
                 size_t ssize = pthread_get_stacksize_np(pt);
                 uintptr_t sp = (uintptr_t)st.__sp;
-                if (top && sp >= top - ssize && sp < top) gc_scan_range((const void *)sp, (size_t)(top - sp));
+                if (top && sp >= top - ssize && sp < top) { gc_scan_range((const void *)sp, (size_t)(top - sp)); stack_scanned = true; }
             }
+            /* A thread whose stack could not be read keeps its objects for this cycle
+             * (1.0.40): freeing on a partial root set is how live objects died. */
+            if (!stack_scanned) state_ok = false;
         }
         for (int i = 0; i < g_gc_ndata; i++) gc_scan_range(g_gc_data[i].p, g_gc_data[i].n);
+        for (int i = 0; i < g_gc_nheap; i++) gc_scan_range(g_gc_heap[i].p, g_gc_heap[i].n);
         /* The collector thread's own stack and registers: it runs the safepoint from inside the
          * interpreter or a native call, and its frames hold references too. */
         {
@@ -403,13 +474,18 @@ void tl_gc_collect(void)
         }
         while (g_gc_work_n) gc_scan_object(g_gc_work[--g_gc_work_n]);
 
-        /* Partition: marked live; unmarked twice running (and every thread read) is garbage. */
+        /* Partition: marked live; unmarked twice running (and every thread read) is garbage.
+         * Young objects are exempt (1.0.40): an app's first seconds build object graphs
+         * through native init code whose half-linked structures no root set can name yet,
+         * and freeing into that churn is how previously-working apps stopped launching.
+         * Twenty seconds of age plus two unreachable cycles is the price of a free. */
+        uint32_t now_s = gc_now_s();
         jobj *live = NULL;
         for (jobj *o = snapshot; o;) {
             jobj *next = o->gc_next;
             if (o->gc_mark == cycle) {
                 o->gc_next = live; live = o; nlive++;
-            } else if (state_ok && cycle > 1 && o->gc_candidate == cycle - 1) {
+            } else if (state_ok && cycle > 1 && o->gc_candidate == cycle - 1 && now_s - o->gc_birth_s >= 20) {
                 o->gc_next = garbage; garbage = o; ngarb++;
                 garb_bytes += gc_obj_bytes(o);
             } else {

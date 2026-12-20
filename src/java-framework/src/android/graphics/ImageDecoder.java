@@ -149,7 +149,11 @@ public final class ImageDecoder implements AutoCloseable {
         o.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(b, 0, b.length, o);
         if (o.outWidth <= 0 || o.outHeight <= 0) throw new DecodeException(DecodeException.SOURCE_MALFORMED_DATA, "Failed to create image decoder with message 'unimplemented'Input contained an error.", null, s);
-        ImageDecoder d = new ImageDecoder(s, new ImageInfo(o.outWidth, o.outHeight, o.outMimeType));
+        // ImageDecoder orients by EXIF (BitmapFactory does not): a sideways phone photo
+        // stands upright, and the reported size is the oriented size.
+        int orientation = husk.Gfx.bmOrientation(b, 0, b.length);
+        boolean swap = orientation >= 5 && orientation <= 8;
+        ImageDecoder d = new ImageDecoder(s, new ImageInfo(swap ? o.outHeight : o.outWidth, swap ? o.outWidth : o.outHeight, o.outMimeType));
         if (l != null) l.onHeaderDecoded(d, d.mInfo, s);
         // the largest power-of-two sample that stays at or above the target, then an exact scale
         int sample = 1;
@@ -158,6 +162,20 @@ public final class ImageDecoder implements AutoCloseable {
         decode.inSampleSize = sample;
         Bitmap bm = BitmapFactory.decodeByteArray(b, 0, b.length, decode);
         if (bm == null) throw new DecodeException(DecodeException.SOURCE_MALFORMED_DATA, "Failed to decode the image", null, s);
+        if (orientation > 1) {
+            Matrix m = new Matrix();
+            switch (orientation) {
+                case 2: m.setScale(-1, 1); break;
+                case 3: m.setRotate(180); break;
+                case 4: m.setScale(1, -1); break;
+                case 5: m.setRotate(90); m.postScale(-1, 1); break;
+                case 6: m.setRotate(90); break;
+                case 7: m.setRotate(270); m.postScale(-1, 1); break;
+                case 8: m.setRotate(270); break;
+            }
+            Bitmap oriented = Bitmap.createBitmap(bm, 0, 0, bm.getWidth(), bm.getHeight(), m, true);
+            if (oriented != bm) { bm.recycle(); bm = oriented; }
+        }
         if (bm.getWidth() != d.mTargetW || bm.getHeight() != d.mTargetH) {
             Bitmap scaled = Bitmap.createScaledBitmap(bm, d.mTargetW, d.mTargetH, true);
             if (scaled != bm) bm.recycle();
@@ -181,6 +199,25 @@ public final class ImageDecoder implements AutoCloseable {
 
     public static Drawable decodeDrawable(Source s) throws IOException { return decodeDrawable(s, null); }
     public static Drawable decodeDrawable(Source s, OnHeaderDecodedListener l) throws IOException {
+        // Animated sources (GIF, animated WebP) decode to an AnimatedImageDrawable (1.0.40);
+        // they used to come back as a still first frame.
+        byte[] b = read(s);
+        long gif = husk.Gfx.gifOpen(b, 0, b.length);
+        if (gif != 0) {
+            int[] info = new int[4];
+            husk.Gfx.gifInfo(gif, info);
+            if (info[2] > 1) {
+                if (l != null) {
+                    BitmapFactory.Options o = new BitmapFactory.Options();
+                    o.inJustDecodeBounds = true;
+                    BitmapFactory.decodeByteArray(b, 0, b.length, o);
+                    ImageDecoder d = new ImageDecoder(s, new ImageInfo(info[0], info[1], o.outMimeType));
+                    l.onHeaderDecoded(d, d.mInfo, s);
+                }
+                return new android.graphics.drawable.AnimatedImageDrawable(gif);
+            }
+            husk.Gfx.gifFree(gif);
+        }
         Bitmap bm = decodeBitmap(s, l);
         android.content.res.Resources r = s.resources();
         return r != null ? new BitmapDrawable(r, bm) : new BitmapDrawable(bm);

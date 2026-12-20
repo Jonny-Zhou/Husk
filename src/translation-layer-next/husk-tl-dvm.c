@@ -1272,8 +1272,18 @@ static void *stall_watchdog(void *arg)
     for (;;) {
         struct timespec ts = { 1, 0 }; nanosleep(&ts, NULL);
         /* The collector's pressure valve (1.0.35): allocation asks at 48 MiB, but a heap that is
-         * mostly live garbage near the jetsam line needs a collection even when allocation slows. */
-        if (os_proc_available_memory() < (192u << 20)) tl_gc_collect();
+         * mostly live garbage near the jetsam line needs a collection even when allocation slows.
+         * Rate-limited (1.0.40): a launch-time allocation storm under the old 192 MiB line ran
+         * a collection every second, and two cycles a second apart could free objects a
+         * half-built startup graph still needed. */
+        {
+            static uint64_t last_gc_ns;
+            uint64_t now_ns = stall_mono_ns();
+            if (os_proc_available_memory() < (128u << 20) && now_ns - last_gc_ns >= 5000000000ull) {
+                last_gc_ns = now_ns;
+                tl_gc_collect();
+            }
+        }
         uint64_t now = stall_mono_ns();
         for (int i = 0; i < STALL_SLOTS; i++) {
             uint64_t ws = atomic_load(&g_stall[i].wait_start_ns);

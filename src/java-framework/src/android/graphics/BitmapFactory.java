@@ -24,6 +24,13 @@ public class BitmapFactory {
         if (d.length - o > 3 && (d[o] & 255) == 0xFF && (d[o + 1] & 255) == 0xD8) return "image/jpeg";
         if (d.length - o > 12 && d[o] == 'R' && d[o + 8] == 'W') return "image/webp";
         if (d.length - o > 3 && d[o] == 'G' && d[o + 1] == 'I') return "image/gif";
+        if (d.length - o > 2 && d[o] == 'B' && d[o + 1] == 'M') return "image/bmp";
+        if (d.length - o > 4 && ((d[o] == 'I' && d[o + 1] == 'I') || (d[o] == 'M' && d[o + 1] == 'M'))) return "image/tiff";
+        if (d.length - o > 12 && d[o + 4] == 'f' && d[o + 5] == 't' && d[o + 6] == 'y' && d[o + 7] == 'p') {
+            String brand = new String(d, o + 8, 4, java.nio.charset.StandardCharsets.US_ASCII);
+            if (brand.startsWith("avif") || brand.startsWith("avis")) return "image/avif";
+            if (brand.startsWith("heic") || brand.startsWith("heix") || brand.startsWith("hevc") || brand.startsWith("mif1") || brand.startsWith("msf1")) return "image/heif";
+        }
         return "image/png";
     }
     public static Bitmap decodeByteArray(byte[] data, int offset, int length, Options o) {

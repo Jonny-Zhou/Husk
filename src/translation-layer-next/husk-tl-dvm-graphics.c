@@ -888,25 +888,180 @@ NAT(G_bmDecode)
     CFRelease(data);
     if (!src) return true;
     if (a[5].z) {
+        /* Bounds (1.0.40): a header ImageIO cannot read reports -1, as Android does;
+         * 0 read as a real 0x0 image to apps sizing their decode from it. */
+        if (wh) { wh[0] = -1; wh[1] = -1; }
         CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
         if (props && wh) {
             int w = 0, h = 0;
             CFNumberRef nw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth), nh = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
             if (nw) CFNumberGetValue(nw, kCFNumberIntType, &w);
             if (nh) CFNumberGetValue(nh, kCFNumberIntType, &h);
-            wh[0] = w / (sample > 1 ? sample : 1); wh[1] = h / (sample > 1 ? sample : 1);
+            if (w > 0 && h > 0) { wh[0] = w / (sample > 1 ? sample : 1); wh[1] = h / (sample > 1 ? sample : 1); }
         }
         if (props) CFRelease(props);
         CFRelease(src);
         return true;
     }
-    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CGImageRef img = NULL;
+    if (sample > 1) {
+        /* Sampled decode through the thumbnail channel (1.0.40): the decoder subsamples
+         * during decode (JPEG DCT scaling, PNG row skipping) instead of materialising the
+         * full-resolution image first -- a 100 MP photo at sample 8 used to spike ~400 MB
+         * before the downscale, which is how photo apps died on open. */
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        int w = 0, h = 0;
+        if (props) {
+            CFNumberRef nw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth), nh = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+            if (nw) CFNumberGetValue(nw, kCFNumberIntType, &w);
+            if (nh) CFNumberGetValue(nh, kCFNumberIntType, &h);
+            CFRelease(props);
+        }
+        if (w > 0 && h > 0) {
+            int maxpx = (w > h ? w : h) / sample;
+            if (maxpx < 1) maxpx = 1;
+            CFNumberRef mp = CFNumberCreate(NULL, kCFNumberIntType, &maxpx);
+            const void *k[] = { kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceThumbnailMaxPixelSize, kCGImageSourceCreateThumbnailWithTransform };
+            const void *v[] = { kCFBooleanTrue, mp, kCFBooleanFalse };
+            CFDictionaryRef opt = CFDictionaryCreate(NULL, k, v, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            img = CGImageSourceCreateThumbnailAtIndex(src, 0, opt);
+            CFRelease(opt);
+            CFRelease(mp);
+            /* the thumbnail is already at the sampled size: bm_from_image must not divide again */
+            if (img) sample = 1;
+        }
+    }
+    if (!img) img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
     CFRelease(src);
     if (!img) return true;
     gbitmap *b = bm_from_image(img, sample);
     CGImageRelease(img);
     if (b && wh) { wh[0] = b->w; wh[1] = b->h; }
     *ret = J((int64_t)(uintptr_t)b);
+    return true;
+}
+/* (byte[] data, int offset, int length) -> int: the EXIF orientation (1-8), 0 when the
+ * header carries none. ImageDecoder applies it (Android's decoder orients; BitmapFactory
+ * does not), so a phone photo decoded through ImageDecoder stands upright (1.0.40). */
+NAT(G_bmOrientation)
+{
+    (void)self;
+    uint8_t *d = arr_data(a[0].l); uint32_t len = arr_len(a[0].l);
+    int off = a[1].i, n = a[2].i;
+    *ret = I(0);
+    if (!d || off < 0 || n <= 0 || (uint32_t)off + (uint32_t)n > len) return true;
+    CFDataRef data = CFDataCreate(NULL, d + off, n);
+    CGImageSourceRef src = CGImageSourceCreateWithData(data, NULL);
+    CFRelease(data);
+    if (!src) return true;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    if (props) {
+        CFNumberRef no = CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+        int o = 0;
+        if (no && CFNumberGetValue(no, kCFNumberIntType, &o) && o >= 1 && o <= 8) *ret = I(o);
+        CFRelease(props);
+    }
+    CFRelease(src);
+    return true;
+}
+/* --------------------------------------------------------------- GIF (Movie, 1.0.40)
+ * android.graphics.Movie was a stub returning null, so every GIF an app played through
+ * it showed nothing. ImageIO hands back each GIF frame composited onto the logical
+ * canvas; the frames and their delays are decoded once here and Movie picks by time. */
+typedef struct {
+    gbitmap **frames;
+    int *start_ms;                      /* cumulative frame start times */
+    int count, w, h, duration_ms;
+} ggif;
+
+NAT(G_gifOpen)
+{
+    (void)self;
+    uint8_t *d = arr_data(a[0].l); uint32_t len = arr_len(a[0].l);
+    int off = a[1].i, n = a[2].i;
+    *ret = J(0);
+    if (!d || off < 0 || n <= 0 || (uint32_t)off + (uint32_t)n > len) return true;
+    CFDataRef data = CFDataCreate(NULL, d + off, n);
+    CGImageSourceRef src = CGImageSourceCreateWithData(data, NULL);
+    CFRelease(data);
+    if (!src) return true;
+    size_t count = CGImageSourceGetCount(src);
+    if (count == 0 || count > 512) { CFRelease(src); return true; }
+    ggif *g = calloc(1, sizeof(*g));
+    g->frames = calloc(count, sizeof(gbitmap *));
+    g->start_ms = calloc(count, sizeof(int));
+    int t = 0;
+    for (size_t i = 0; i < count; i++) {
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, i, NULL);
+        if (!img) break;
+        gbitmap *b = bm_from_image(img, 1);
+        CGImageRelease(img);
+        if (!b) break;
+        if (g->count == 0) { g->w = b->w; g->h = b->h; }
+        g->frames[g->count] = b;
+        g->start_ms[g->count] = t;
+        g->count++;
+        int delay_ms = 100;
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, i, NULL);
+        if (props) {
+            CFDictionaryRef gif = CFDictionaryGetValue(props, kCGImagePropertyGIFDictionary);
+            if (gif) {
+                CFNumberRef nd = CFDictionaryGetValue(gif, kCGImagePropertyGIFUnclampedDelayTime);
+                if (!nd) nd = CFDictionaryGetValue(gif, kCGImagePropertyGIFDelayTime);
+                double s = 0;
+                if (nd && CFNumberGetValue(nd, kCFNumberDoubleType, &s) && s > 0) delay_ms = (int)(s * 1000);
+            }
+            CFRelease(props);
+        }
+        if (delay_ms < 10) delay_ms = 100;              /* as browsers and Android do */
+        t += delay_ms;
+    }
+    g->duration_ms = t;
+    CFRelease(src);
+    if (g->count == 0) { free(g->frames); free(g->start_ms); free(g); return true; }
+    *ret = J((int64_t)(uintptr_t)g);
+    return true;
+}
+NAT(G_gifInfo)
+{
+    (void)self;
+    ggif *g = (ggif *)(uintptr_t)a[0].j;
+    int32_t *out = arr_data(a[1].l);
+    if (g && out && arr_len(a[1].l) >= 4) { out[0] = g->w; out[1] = g->h; out[2] = g->count; out[3] = g->duration_ms; }
+    return true;
+}
+NAT(G_gifFrameAt)
+{
+    (void)self;
+    ggif *g = (ggif *)(uintptr_t)a[0].j;
+    int ms = a[1].i;
+    *ret = J(0);
+    if (!g || g->count == 0) return true;
+    if (g->duration_ms > 0) ms %= g->duration_ms;
+    if (ms < 0) ms = 0;
+    int idx = 0;
+    for (int i = 0; i < g->count; i++) if (g->start_ms[i] <= ms) idx = i;
+    *ret = J((int64_t)(uintptr_t)g->frames[idx]);
+    return true;
+}
+NAT(G_gifFrameStart)
+{
+    (void)self;
+    ggif *g = (ggif *)(uintptr_t)a[0].j;
+    int i = a[1].i;
+    *ret = I(0);
+    if (!g) return true;
+    if (i < 0) i = 0;
+    *ret = I(i < g->count ? g->start_ms[i] : g->duration_ms);
+    return true;
+}
+NAT(G_gifFree)
+{
+    (void)self; (void)ret;
+    ggif *g = (ggif *)(uintptr_t)a[0].j;
+    if (!g) return true;
+    for (int i = 0; i < g->count; i++) bm_free(g->frames[i]);
+    free(g->frames); free(g->start_ms); free(g);
     return true;
 }
 /* (long bm, int format 0 jpeg 1 png 2 webp, int quality) -> byte[] */
@@ -918,7 +1073,9 @@ NAT(G_bmCompress)
     if (!b) return true;
     CGImageRef img = bm_image(b);
     CFMutableDataRef out = CFDataCreateMutable(NULL, 0);
-    CFStringRef type = a[1].i == 0 ? CFSTR("public.jpeg") : CFSTR("public.png");
+    /* WebP (1.0.40): format 2 used to fall through to PNG bytes under a WebP name;
+     * ImageIO writes real WebP (lossy honours the quality, 100 is lossless). */
+    CFStringRef type = a[1].i == 0 ? CFSTR("public.jpeg") : a[1].i == 2 ? CFSTR("org.webmproject.webp") : CFSTR("public.png");
     CGImageDestinationRef dst = CGImageDestinationCreateWithData(out, type, 1, NULL);
     if (dst) {
         float q = a[2].i / 100.0f;
@@ -1547,6 +1704,12 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "bmRaw", "(JJZ)V", G_bmRaw },
     { "bmAddress", "(J)J", G_bmAddress },
     { "bmDecode", "([BIII[IZ)J", G_bmDecode },
+    { "bmOrientation", "([BII)I", G_bmOrientation },
+    { "gifOpen", "([BII)J", G_gifOpen },
+    { "gifInfo", "(J[I)V", G_gifInfo },
+    { "gifFrameAt", "(JI)J", G_gifFrameAt },
+    { "gifFrameStart", "(JI)I", G_gifFrameStart },
+    { "gifFree", "(J)V", G_gifFree },
     { "bmCompress", "(JII)[B", G_bmCompress },
     { "bmCopy", "(JIIII[FZ)J", G_bmCopy },
     { "cvNew", "(J)J", G_cvNew },

@@ -95,8 +95,24 @@ bool tl_in_arena(const void *p)
 /* Dead jobj shells, handed back by the collector (1.0.35): the arena is bump-only, so without
  * reuse every shell ever allocated stays resident and the bump never stops. A recycled shell is
  * the same size class as every other (obj_alloc is the arena's only client), zeroed on the way
- * out because the fresh pages' zero guarantee no longer holds. */
+ * out because the fresh pages' zero guarantee no longer holds.
+ *
+ * Quarantine (1.0.40): a freed shell is not handed out again until the next collection has run.
+ * Guest native code can hold a compressed reference to a shell in memory the collector's scans
+ * do not reach (a JIT code constant, an interior pointer in a native structure); instant reuse
+ * would alias that stale reference onto a different object. The collector rotates the lists at
+ * the start of each cycle: last cycle's quarantine becomes this cycle's free list. */
 static _Atomic(void *) g_arena_jobj_free;
+static _Atomic(void *) g_arena_jobj_quarantine;
+void tl_arena_gc_rotate(void)
+{
+    void *q = atomic_exchange_explicit(&g_arena_jobj_quarantine, NULL, memory_order_relaxed);
+    if (!q) return;
+    void *tail = q;
+    while (*(void **)tail) tail = *(void **)tail;
+    void *head = atomic_load_explicit(&g_arena_jobj_free, memory_order_relaxed);
+    do { *(void **)tail = head; } while (!atomic_compare_exchange_weak_explicit(&g_arena_jobj_free, &head, q, memory_order_relaxed, memory_order_relaxed));
+}
 void *tl_arena_alloc_jobj(void)
 {
     void *p = atomic_load_explicit(&g_arena_jobj_free, memory_order_relaxed);
@@ -112,8 +128,14 @@ void *tl_arena_alloc_jobj(void)
 void tl_arena_recycle_jobj(void *p)
 {
     if (!p) return;
-    void *head = atomic_load_explicit(&g_arena_jobj_free, memory_order_relaxed);
-    do { *(void **)p = head; } while (!atomic_compare_exchange_weak_explicit(&g_arena_jobj_free, &head, p, memory_order_relaxed, memory_order_relaxed));
+    void *head = atomic_load_explicit(&g_arena_jobj_quarantine, memory_order_relaxed);
+    do { *(void **)p = head; } while (!atomic_compare_exchange_weak_explicit(&g_arena_jobj_quarantine, &head, p, memory_order_relaxed, memory_order_relaxed));
+}
+/* The arena's live range, for the collector's conservative scans (1.0.40). */
+void tl_arena_range(const void **base, size_t *used)
+{
+    *base = g_arena;
+    *used = g_arena ? arena_used() : 0;
 }
 uint32_t tl_compress(const void *p)
 {

@@ -99,6 +99,12 @@ enum { EV_NONE = 0, EV_ENDED = 1, EV_ERROR = 2, EV_SEEK_DONE = 3, EV_BUFFERING_S
         if (self.item.status == AVPlayerItemStatusFailed) {
             NSError *e = self.item.error;
             tl_log_line("mediaplayer: playback failed (%s %ld)", e ? e.domain.UTF8String : "?", e ? (long)e.code : 0L);
+            /* The error log names the segment or playlist AVPlayer choked on (1.0.40):
+             * without it an HLS failure is undiagnosable from the core log. */
+            for (AVPlayerItemErrorLogEvent *ev in self.item.errorLog.events)
+                tl_log_line("mediaplayer: errorLog %s (%s %ld) %s", ev.URI ? ev.URI.UTF8String : "-",
+                            ev.errorDomain.UTF8String, (long)ev.errorStatusCode,
+                            ev.errorComment ? ev.errorComment.UTF8String : "");
             [self push:EV_ERROR];
         }
     } else if ([keyPath isEqualToString:@"presentationSize"]) {
@@ -214,7 +220,15 @@ NAT(P_open)
         *ret = I(result);
         return true;
     }
+    /* Re-open (1.0.40): the previous item's observers come off before it is replaced.
+     * Assigning over mp.item released the old item with KVO still registered, which
+     * aborts the process when the item deallocates -- a second video in one session
+     * (next episode, ad then content) killed the app. */
+    if (mp.item) [mp teardown];
     AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+    /* A paused live stream keeps buffering (1.0.40), as Android players do: the
+     * default stops segment fetches while paused and resume stalls on an empty buffer. */
+    item.canUseNetworkResourcesForLiveStreamingWhilePaused = YES;
     NSDictionary *vattrs = @{ (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
     AVPlayerItemVideoOutput *out = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:vattrs];
     [item addOutput:out];
@@ -268,6 +282,15 @@ NAT(P_play)
 {
     (void)self; (void)ret; HuskMP *mp = MP(a[0]);
     if (mp) {
+        /* Playback category (1.0.40): without it the session stays in the ambient
+         * default and the silent switch mutes every video the app plays. */
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSError *e = nil;
+            [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&e];
+            if (e) tl_log_line("mediaplayer: audio session category failed (%s %ld)", e.domain.UTF8String, (long)e.code);
+        });
+        [[AVAudioSession sharedInstance] setActive:YES error:nil];
         [mp.player play];
         if (mp.rate > 0 && mp.rate != 1) mp.player.rate = mp.rate;
         if (mp.item && !mp.item.playbackLikelyToKeepUp) [mp setBuffering:YES];

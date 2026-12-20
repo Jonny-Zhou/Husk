@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.39.ipa as
-# the zcdroid-1.0.39 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.40.ipa as
+# the zcdroid-1.0.40 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.39.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.40.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.39 build report"
+            echo "## ZC Droid core 1.0.40 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,16 +102,20 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新版本：1.0.39
-          更新时间：2026-12-21 06:25
+          notes = f"""更新版本：1.0.40
+          更新时间：2026-12-21 06:50
 
-          ZC Droid 安卓转译核心 1.0.39（ZC 客体包，com.jonny.zcdroid）。
+          ZC Droid 安卓转译核心 1.0.40（ZC 客体包，com.jonny.zcdroid）。
+
+          修复：
+          - 启动回归（1.0.35 垃圾回收误杀）：回收的根集补齐 C/Swift 堆结构、压缩引用与内指针，线程栈读不到时本轮不释放，20 秒内的年轻对象不回收，回收的壳隔离一轮再复用；内存压力回收限频。原来能启动的应用恢复启动，2048 长时间运行的内存回收保留。
+          - 视频：连续播放第二个视频不再崩溃（旧播放项观察者未摘除）；播放走媒体音频会话，静音开关下也有声；暂停时直播流继续缓冲；播放失败日志写明出错的分片。
+          - 图片：采样解码改走系统缩略图通道，大图不再先全量解码占内存；损坏图片的边界查询返回 -1；WebP 压缩写出真 WebP；ImageDecoder 按 EXIF 方向摆正照片；GIF 动图可播（Movie 与 AnimatedImageDrawable，原为空实现）。
 
           更新：
-          - 安卓文件目录分离（配合 ZC 2.0.0.57）：安卓应用的壳包与 APK 放 Android/Apps，数据放 Android/data/<包名>，与 iOS 应用的 Applications、Data/Application 分开。已装应用在打开时一次性迁移（同卷改名，失败回退旧目录、下次打开重试，数据不丢）；新装应用直接进新目录。核心的安卓设置页（应用列表、数据大小、清除数据、卸载）同时覆盖新旧两处目录。
-          - 包含 1.0.36 的文字标签裁剪修复与 1.0.35 的标记-清除垃圾回收。
+          - 包含 1.0.39 的安卓文件目录分离（Android/Apps + Android/data，配合 ZC 2.0.0.57）。
 
-          说明：本版未经真机测试（CI 构建通过，需 ZC 2.0.0.57 真机验证）；核心低于 1.0.39 时 ZC 保持旧目录布局，更新核心后打开应用即迁移。回滚 1.0.38/1.0.37/1.0.36/1.0.35/1.0.34/1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
+          说明：本版未经真机测试（CI 构建通过，需真机验证）；回滚 1.0.39/1.0.36/1.0.35/1.0.34/1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
 
           构建报告：
           ```
@@ -171,19 +175,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.39
+          name: ZCDroid-1.0.40
           path: |
-            ZCDroid-1.0.39.ipa
+            ZCDroid-1.0.40.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.39
+      - name: Publish GitHub release zcdroid-1.0.40
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.39 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.39 --title "ZC Droid core 1.0.39" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.40 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.40 --title "ZC Droid core 1.0.40" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.39 ZCDroid-1.0.39.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.39 --notes-file notes.md
-          gh release view zcdroid-1.0.39 --json url,assets
+          gh release upload zcdroid-1.0.40 ZCDroid-1.0.40.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.40 --notes-file notes.md
+          gh release view zcdroid-1.0.40 --json url,assets
