@@ -165,12 +165,18 @@ static int b_pthread_getcpuclockid(pthread_t t, int *clk) { (void)t; *clk = 3 /*
 static int b_tgkill(int tgid, int tid, int sig)
 {
     (void)tgid;
-    uint64_t self = 0;
-    pthread_threadid_np(NULL, &self);
-    if ((uint64_t)(uint32_t)tid != (uint32_t)self) { tl_set_guest_errno(3 /* ESRCH */); return -1; }
+    pthread_t t = tl_rt_thread_by_tid((uint32_t)tid);
+    if (!t) {
+        uint64_t self = 0;
+        pthread_threadid_np(NULL, &self);
+        if ((uint64_t)(uint32_t)tid == (uint32_t)self) t = pthread_self();
+    }
+    if (!t) { tl_set_guest_errno(3 /* ESRCH */); return -1; }
+    if (sig >= 34 && sig <= 64) return tl_rt_send_thread(t, sig, 0, 0) ? -1 : 0;
+    if (sig == 10) tl_rt_mark_usr1(t);
     int d = tl_signal_to_darwin(sig);
     if (d <= 0) { tl_set_guest_errno(22); return -1; }
-    return pthread_kill(pthread_self(), d) ? -1 : 0;
+    return pthread_kill(t, d) ? -1 : 0;
 }
 
 static int b_waitid(int idtype, int id, void *info, int options) { (void)idtype; (void)id; (void)info; (void)options; tl_set_guest_errno(10 /* ECHILD */); return -1; }
@@ -188,12 +194,69 @@ static long b_process_vm_readv(int pid, const void *l, unsigned long ln, const v
 static int b___libc_current_sigrtmin(void) { return 35; }
 static int b___libc_current_sigrtmax(void) { return 64; }
 
-/* sigwaitinfo: ART's signal catcher thread waits here for SIGQUIT and SIGUSR1, which nothing sends on iOS. */
-static int b_sigwaitinfo(const uint64_t *set, void *info)
+/* sigwaitinfo: ART's signal catcher thread waits here for SIGQUIT and
+   SIGUSR1; crash monitors wait on real-time signals. The RT half waits
+   on the software queue; standard signals in the set wait on the host
+   (the caller blocks them first, as sigwait requires), in 100 ms
+   slices so either side can win. */
+static int sigwait_common(const uint64_t *set, void *info, const struct timespec *timeout)
 {
-    (void)set; (void)info;
-    for (;;) sleep(3600);
-    return -1;
+    if (!set) { tl_set_guest_errno(22); return -1; }
+    uint64_t rt_bits = 0;
+    for (int s2 = 34; s2 <= 64; s2++) if (*set & (1ull << (s2 - 1))) rt_bits |= 1ull << (s2 - 1);
+    uint32_t dm = 0;
+    for (int s2 = 1; s2 < 32; s2++) if (*set & (1ull << (s2 - 1))) { int d = tl_signal_to_darwin(s2); if (d > 0) dm |= 1u << (d - 1); }
+    struct timespec deadline = { 0, 0 };
+    if (timeout) { clock_gettime(CLOCK_REALTIME, &deadline); deadline.tv_sec += timeout->tv_sec; deadline.tv_nsec += timeout->tv_nsec; if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; } }
+    for (;;) {
+        if (rt_bits) {
+            struct timespec slice = { 0, 100000000 };
+            int sig = tl_rt_sigwait(set, info, &slice);
+            if (sig > 0) return sig;
+        }
+        if (dm) {
+            sigset_t ds; memcpy(&ds, &dm, sizeof(dm));
+            siginfo_t hi;
+            struct timespec slice = { 0, 100000000 };
+            TL_ERRNO_BEGIN(); int r = sigtimedwait(&ds, &hi, &slice); int e = errno; TL_ERRNO_END();
+            if (r > 0) {
+                int gsig = tl_signal_from_darwin(r);
+                if (info) {
+                    memset(info, 0, 128);
+                    *(int *)((char *)info + 0) = gsig;
+                    *(int *)((char *)info + 8) = hi.si_code;
+                    *(int *)((char *)info + 16) = hi.si_pid;
+                    *(int *)((char *)info + 20) = hi.si_uid;
+                }
+                return gsig;
+            }
+            if (e != EAGAIN && e != EINTR) { tl_set_guest_errno(tl_errno_to_guest(e)); return -1; }
+        }
+        if (!rt_bits && !dm) { struct timespec slice = { 0, 100000000 }; nanosleep(&slice, NULL); }
+        if (timeout) {
+            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+            if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) { tl_set_guest_errno(11); return -1; }
+        }
+    }
+}
+static int b_sigwaitinfo(const uint64_t *set, void *info) { return sigwait_common(set, info, NULL); }
+static int b_sigtimedwait(const uint64_t *set, void *info, const struct timespec *timeout) { return sigwait_common(set, info, timeout); }
+static int b_sigwait(const uint64_t *set, int *sig)
+{
+    int r = sigwait_common(set, NULL, NULL);
+    if (r < 0) return *tl_guest_errno_ptr();
+    if (sig) *sig = r;
+    return 0;
+}
+static int b_sigqueue(int pid, int sig, int64_t val)
+{
+    (void)pid;
+    if (sig >= 34 && sig <= 64) return tl_rt_send_process(sig, val, -1) ? -1 : 0;
+    if (sig == 10) tl_rt_mark_usr1(pthread_self());
+    int d = tl_signal_to_darwin(sig);
+    if (d <= 0) { tl_set_guest_errno(22); return -1; }
+    TL_ERRNO_BEGIN(); int r = kill(getpid(), d); TL_ERRNO_END();
+    return r;
 }
 
 /* thread_local destructors (libc++'s __cxa_thread_atexit): a list per thread, run when the thread ends. */
@@ -465,6 +528,8 @@ const tl_bionic_entry tl_tab_sys[] = {
     TL_WRAP("pidfd_open", b_pidfd_open), TL_WRAP("process_vm_readv", b_process_vm_readv),
     TL_WRAP("__libc_current_sigrtmin", b___libc_current_sigrtmin), TL_WRAP("__libc_current_sigrtmax", b___libc_current_sigrtmax),
     TL_WRAP("sigwaitinfo", b_sigwaitinfo), TL_WRAP("sigwaitinfo64", b_sigwaitinfo),
+    TL_WRAP("sigtimedwait", b_sigtimedwait), TL_WRAP("sigtimedwait64", b_sigtimedwait),
+    TL_WRAP("sigwait", b_sigwait), TL_WRAP("sigqueue", b_sigqueue),
     TL_WRAP("__cxa_thread_atexit_impl", b___cxa_thread_atexit_impl),
     TL_DIRECT(adler32_combine), TL_DIRECT(strndup), TL_DIRECT(erff), TL_DIRECT(fabsf), TL_DIRECT(remainder), TL_DIRECT(round),
     TL_WRAP("setsid", b_setsid), TL_WRAP("wait", b_wait), TL_WRAP("execvp", b_execvp), TL_WRAP("posix_madvise", b_posix_madvise),

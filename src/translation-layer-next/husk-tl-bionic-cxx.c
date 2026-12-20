@@ -102,18 +102,17 @@ static int b_kill(int pid, int sig)
        child process that never started hands in 0, and Resticopia took the whole harness down with SIGKILL). An app is in a sandbox
        on Android and may not signal those either. */
     if (pid <= 0) { tl_log_line("cxx: kill(%d, %d) of a process group refused", pid, sig); tl_set_guest_errno(1); return -1; }   /* EPERM */
+    if (sig >= 34 && sig <= 64) return tl_rt_send_process(sig, 0, 0) ? -1 : 0;
+    if (sig == 10) tl_rt_mark_usr1(pthread_self());
     int ds = sig == 0 ? 0 : tl_signal_to_darwin(sig);
     if (sig != 0 && ds <= 0) { tl_set_guest_errno(22); return -1; }
     TL_ERRNO_BEGIN(); int r = kill(pid, ds); TL_ERRNO_END();
     return r;
 }
 
-/* The process-wide mask means nothing to a guest that cannot receive signals; report an empty mask. */
 static int b_sigprocmask(int how, const uint64_t *set, uint64_t *old)
 {
-    (void)how; (void)set;
-    if (old) *old = 0;
-    return 0;
+    return tl_rt_sigmask(how, set, old) ? -1 : 0;
 }
 
 /* ------------------------------------------------------- limits, scheduling, threads */

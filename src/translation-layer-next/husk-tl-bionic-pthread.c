@@ -496,6 +496,7 @@ static void *start_thunk(void *p)
     start_ctx c = *(start_ctx *)p;
     free(p);
     thread_register();
+    tl_rt_thread_init();
     /* a stack of its own for fault handlers: a crash that leaves the thread's stack unusable is then still reported (macOS kills a
        thread it can not deliver a signal to with SIGILL, and nothing is said) */
     tl_thread_altstack();
@@ -535,6 +536,8 @@ static int b_create(pthread_t *out, const guest_attr *attr, void *(*fn)(void *),
 static int b_kill(pthread_t t, int sig)
 {
     if (getenv("TL_SIGNAL_TRACE")) { char nm[32] = "", tn[32] = ""; pthread_getname_np(pthread_self(), nm, sizeof(nm)); pthread_getname_np(t, tn, sizeof(tn)); tl_log_line("signal[%s]: pthread_kill(%s, %d)", nm, tn, sig); }
+    if (sig >= 34 && sig <= 64) return tl_rt_send_thread(t, sig, 0, 0);
+    if (sig == 10) tl_rt_mark_usr1(t);
     int d = tl_signal_to_darwin(sig);
     if (d < 0) return 22;
     return rc(pthread_kill(t, d));
@@ -564,12 +567,7 @@ static uint64_t sigset_from_darwin(uint32_t d)
 }
 static int b_sigmask(int how, const uint64_t *set, uint64_t *old)
 {
-    sigset_t ds, od;
-    int dh = how == 0 ? SIG_BLOCK : how == 1 ? SIG_UNBLOCK : SIG_SETMASK;
-    if (set) { uint32_t m = sigset_to_darwin(*set); memcpy(&ds, &m, sizeof(m)); }
-    int r = pthread_sigmask(dh, set ? &ds : NULL, old ? &od : NULL);
-    if (old) { uint32_t m; memcpy(&m, &od, sizeof(m)); *old = sigset_from_darwin(m); }
-    return rc(r);
+    return rc(tl_rt_sigmask(how, set, old));
 }
 
 const tl_bionic_entry tl_tab_pthread[] = {

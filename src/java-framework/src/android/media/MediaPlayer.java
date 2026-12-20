@@ -395,7 +395,7 @@ public class MediaPlayer implements AudioRouting {
                         } catch (Exception e) { mDemux.tsEos(); mTsStream = null; }
                         pending = mDemux.next();
                     }
-                    if (pending == null && mDemux.tsEnded() || pending == null && mHlsSource == null && mTsStream == null && mDemux.next() == null && eosReady()) {
+                    if (pending == null && (mDemux.tsEnded() || (mHlsSource == null && mTsStream == null))) {
                         queueEos(mVCodec); queueEos(mACodec); eosQueued = true;
                     }
                 }
@@ -430,7 +430,6 @@ public class MediaPlayer implements AudioRouting {
             if (!progressed) { try { Thread.sleep(5); } catch (InterruptedException e) { return; } }
         }
     }
-    private boolean eosReady() { return mHlsSource == null && mTsStream == null; }
     private void queueEos(MediaCodec c) {
         if (c == null) return;
         try {

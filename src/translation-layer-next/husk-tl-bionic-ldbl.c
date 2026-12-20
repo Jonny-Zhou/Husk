@@ -219,7 +219,7 @@ const tl_bionic_entry tl_tab_ldbl[] = {
     TL_WRAP("getrandom", b_getrandom), TL_WRAP("getentropy", b_getentropy), TL_WRAP("random", b_random), TL_WRAP("srandom", b_srandom),
     TL_WRAP("timer_create", b_timer_create), TL_WRAP("timer_settime", b_timer_settime), TL_WRAP("timer_gettime", b_timer_gettime),
     TL_WRAP("timer_delete", b_timer_delete), TL_WRAP("timer_getoverrun", b_timer_getoverrun),
-    TL_WRAP("siginterrupt", b_posix_ok), TL_WRAP("sigpending", b_sigpending), TL_WRAP("sigwait", b_enosys),
+    TL_WRAP("siginterrupt", b_posix_ok), TL_WRAP("sigpending", b_sigpending),
     TL_WRAP("ttyname_r", b_ttyname_r), TL_WRAP("hstrerror", b_hstrerror), TL_WRAP("getprotobyname", b_null_lookup),
     TL_WRAP("getservbyport", b_null_lookup), TL_WRAP("getpwnam_r", b_getpwnam_r),
     TL_WRAP("posix_fadvise", b_posix_ok), TL_WRAP("posix_fallocate", b_posix_fallocate), TL_WRAP("posix_fallocate64", b_posix_fallocate),

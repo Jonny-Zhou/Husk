@@ -534,7 +534,6 @@ NAT(N_setBarsHidden) { (void)self; (void)ret; if (A.cfg.set_bars_hidden) A.cfg.s
 NAT(N_nightMode) { (void)self; (void)a; jvalue v; v.j = A.cfg.night_mode ? 1 : 0; *ret = v; return true; }
 NAT(N_hostLocale) { (void)self; (void)a; *ret = L(jstr(tl_host_locale())); return true; }
 NAT(N_uiModeType) { (void)self; (void)a; *ret = I(A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1); return true; }
-NAT(N_hostLocale) { (void)self; (void)a; *ret = L(jstr(tl_host_locale())); return true; }
 /* The phone's location for LocationManager: {latitude, longitude, accuracy metres,
    fix time epoch ms} as doubles, or null when the host has no authorized fix. */
 NAT(N_hostLocation)
@@ -549,7 +548,6 @@ NAT(N_hostLocation)
     *ret = L(arr);
     return true;
 }
-NAT(N_uiModeType) { (void)self; (void)a; *ret = I(A.cfg.ui_mode_type ? A.cfg.ui_mode_type : 1); return true; }
 void tl_javaapp_set_rotation(int rotation) { atomic_store(&A.display_rotation, rotation & 3); }
 NAT(N_displayRotation) { (void)self; (void)a; *ret = I(atomic_load(&A.display_rotation)); return true; }
 void tl_javaapp_set_font_scale(float scale)
@@ -1616,11 +1614,11 @@ static void log_pending_stack(void)
  * brings EGL up and loads resources; the app's main thread waits here
  * for the natives instead of the whole launch serialising on them. */
 void tl_javaapp_set_runtime_state(int state) { atomic_store(&A.runtime_state, state); }
+bool tl_javaapp_clean_exit(void) { return atomic_load(&A.clean_exit); }
 static void *app_main(void *arg)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
     (void)arg;
-bool tl_javaapp_clean_exit(void) { return atomic_load(&A.clean_exit); }
     pthread_setname_np("main");
     {
         long tl_boot_elapsed_ms(void);

@@ -18,6 +18,7 @@
  */
 #ifndef HUSK_TL_BIONIC_H
 #define HUSK_TL_BIONIC_H
+#include <pthread.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -88,6 +89,13 @@ void tl_set_guest_errno(int guest_errno);
 /* Signal numbers: Linux <-> Darwin. 0 and negative on no equivalent. */
 int tl_signal_to_darwin(int linux_sig);
 int tl_signal_from_darwin(int darwin_sig);
+int tl_rt_send_thread(pthread_t t, int sig, int64_t val, int code);
+int tl_rt_send_process(int sig, int64_t val, int code);
+void tl_rt_mark_usr1(pthread_t t);
+pthread_t tl_rt_thread_by_tid(uint32_t gtid);
+void tl_rt_thread_init(void);
+int tl_rt_sigmask(int how, const uint64_t *set, uint64_t *old);
+int tl_rt_sigwait(const uint64_t *set, void *ginfo, const struct timespec *timeout);
 
 /* Android system properties, for __system_property_get and Java's Build. */
 const char *tl_sysprop(const char *name);

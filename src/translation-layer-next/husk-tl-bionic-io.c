@@ -25,6 +25,7 @@ bool tl_ld_covers(const void *addr, size_t bytes);
 #include <execinfo.h>
 #include <TargetConditionals.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <arpa/inet.h>
@@ -2053,7 +2054,139 @@ static int b_clock_nanosleep(int clock, int flags, const struct timespec *req, s
 typedef struct { int sa_flags; int pad; void *handler; uint64_t sa_mask; void *restorer; } guest_sigaction;
 typedef void (*guest_handler)(int, void *, void *);
 
-static struct { void *handler; int flags; } g_guest_sig[32];
+static struct { void *handler; int flags; } g_guest_sig[65];
+
+/* Real-time signals (34-64): Darwin has none, so they are carried in
+   software. A send enqueues the signal on the target thread's queue and
+   pokes it with Darwin SIGUSR1; the carrier's entry delivers queued RT
+   signals (with a guest siginfo and the interrupted context, as a phone
+   would) before any guest SIGUSR1 delivery. Crash/ANR monitors
+   (NPTH's signal attack) and libcore's AsynchronousCloseMonitor depend
+   on these; refusing them at sigaction left both crippled. */
+#define RT_FIRST 34
+typedef struct rtq {
+    pthread_t tid;
+    uint32_t gtid;                    /* the guest tid (pthread_threadid_np's low word) */
+    struct { int sig; int64_t val; int code; } e[32];
+    int n;
+    bool usr1;
+    int carriers;                     /* SIGUSR1 pokes that are RT carriers, not guest SIGUSR1 */
+    uint64_t blocked;                 /* bit (sig-34) */
+    struct rtq *next;
+} rtq;
+static _Atomic(rtq *) g_rt_head;
+static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_rt_cv = PTHREAD_COND_INITIALIZER;
+static pthread_key_t g_rt_key;
+static pthread_once_t g_rt_once = PTHREAD_ONCE_INIT;
+static __thread rtq *t_rtq;
+/* A queue outlives its thread on a retire list (never freed): the signal
+   entry walks the registry without the mutex, so a node must stay valid
+   while any walk may be reading it. */
+static void rtq_retire(void *v)
+{
+    rtq *q = v;
+    if (!q) return;
+    pthread_mutex_lock(&g_rt_mu);
+    rtq *head = atomic_load_explicit(&g_rt_head, memory_order_relaxed);
+    if (head == q) {
+        atomic_store_explicit(&g_rt_head, q->next, memory_order_release);
+    } else {
+        for (rtq *p = head; p; p = p->next) if (p->next == q) { p->next = q->next; break; }
+    }
+    q->next = NULL;
+    q->n = 0; q->usr1 = false;
+    pthread_mutex_unlock(&g_rt_mu);
+    t_rtq = NULL;
+}
+static void rt_key_init(void) { pthread_key_create(&g_rt_key, rtq_retire); }
+static rtq *rtq_find(pthread_t t)
+{
+    for (rtq *q = atomic_load_explicit(&g_rt_head, memory_order_acquire); q; q = q->next)
+        if (pthread_equal(q->tid, t)) return q;
+    return NULL;
+}
+static rtq *rtq_self(void)
+{
+    if (t_rtq) return t_rtq;
+    pthread_once(&g_rt_once, rt_key_init);
+    rtq *q = rtq_find(pthread_self());
+    if (!q) {
+        q = calloc(1, sizeof(*q));
+        if (!q) return NULL;
+        q->tid = pthread_self();
+        { uint64_t t64 = 0; pthread_threadid_np(NULL, &t64); q->gtid = (uint32_t)t64; }
+        pthread_mutex_lock(&g_rt_mu);
+        q->next = atomic_load_explicit(&g_rt_head, memory_order_relaxed);
+        atomic_store_explicit(&g_rt_head, q, memory_order_release);
+        pthread_mutex_unlock(&g_rt_mu);
+    }
+    pthread_setspecific(g_rt_key, q);
+    t_rtq = q;
+    return q;
+}
+void tl_rt_thread_init(void) { (void)rtq_self(); }
+static rtq *rtq_for(pthread_t t)
+{
+    rtq *q = rtq_find(t);
+    if (q) return q;
+    pthread_mutex_lock(&g_rt_mu);
+    q = rtq_find(t);
+    pthread_mutex_unlock(&g_rt_mu);
+    return q;
+}
+/* process-directed RT signals wait here for a sigwait or an unblocked thread */
+static struct { int sig; int64_t val; int code; } g_rt_proc[32];
+static int g_rt_proc_n;
+static void rt_enqueue(rtq *q, int sig, int64_t val, int code)
+{
+    pthread_mutex_lock(&g_rt_mu);
+    if (q) { if (q->n < 32) { q->e[q->n].sig = sig; q->e[q->n].val = val; q->e[q->n].code = code; q->n++; } }
+    else if (g_rt_proc_n < 32) { g_rt_proc[g_rt_proc_n].sig = sig; g_rt_proc[g_rt_proc_n].val = val; g_rt_proc[g_rt_proc_n].code = code; g_rt_proc_n++; }
+    pthread_cond_broadcast(&g_rt_cv);
+    pthread_mutex_unlock(&g_rt_mu);
+}
+int tl_rt_send_thread(pthread_t t, int sig, int64_t val, int code)
+{
+    rtq *q = pthread_equal(t, pthread_self()) ? rtq_self() : rtq_for(t);
+    if (!q) return 3;                 /* ESRCH: no such guest thread */
+    rt_enqueue(q, sig, val, code);
+    pthread_mutex_lock(&g_rt_mu); q->carriers++; pthread_mutex_unlock(&g_rt_mu);
+    pthread_kill(t, SIGUSR1);
+    return 0;
+}
+pthread_t tl_rt_thread_by_tid(uint32_t gtid)
+{
+    for (rtq *q = atomic_load_explicit(&g_rt_head, memory_order_acquire); q; q = q->next)
+        if (q->gtid == gtid) return q->tid;
+    return NULL;
+}
+void tl_rt_mark_usr1(pthread_t t)
+{
+    rtq *q = pthread_equal(t, pthread_self()) ? rtq_self() : rtq_for(t);
+    if (q) { pthread_mutex_lock(&g_rt_mu); q->usr1 = true; pthread_mutex_unlock(&g_rt_mu); }
+}
+int tl_rt_send_process(int sig, int64_t val, int code)
+{
+    rt_enqueue(NULL, sig, val, code);
+    /* deliver on this thread if it can take it now; otherwise the queue
+       waits for a sigwait or an unblock */
+    rtq *q = rtq_self();
+    if (q && !(q->blocked & (1ull << (sig - RT_FIRST)))) {
+        pthread_mutex_lock(&g_rt_mu); q->carriers++; pthread_mutex_unlock(&g_rt_mu);
+        pthread_kill(pthread_self(), SIGUSR1);
+    }
+    return 0;
+}
+static void rt_fill_siginfo(uint8_t out[128], int sig, int64_t val, int code)
+{
+    memset(out, 0, 128);
+    *(int *)(out + 0) = sig;                       /* si_signo */
+    *(int *)(out + 8) = code;                      /* si_code */
+    *(int *)(out + 16) = getpid();                 /* si_pid */
+    *(int *)(out + 20) = TL_APP_UID;               /* si_uid */
+    *(int64_t *)(out + 24) = val;                  /* si_value */
+}
 
 static int g_sig_trace = -1;
 static void sig_trace(const char *what, int g)
@@ -2077,14 +2210,13 @@ typedef struct {
 _Static_assert(__builtin_offsetof(guest_ucontext, uc_mcontext) == 176, "bionic's ucontext_t puts uc_mcontext at 176");
 _Static_assert(__builtin_offsetof(guest_sigcontext, reserved) == 288, "the kernel's sigcontext puts __reserved at 288");
 
-static void host_signal_entry(int dsig, siginfo_t *info, void *uctx)
+static void deliver_guest(int gsig, void *ginfo, void *uctx, siginfo_t *info)
 {
-    int gsig = tl_signal_from_darwin(dsig);
     sig_trace("delivered", gsig);
-    void *h = g_guest_sig[gsig < 32 ? gsig : 0].handler;
+    void *h = g_guest_sig[gsig < 65 ? gsig : 0].handler;
     if (!h || h == (void *)1) return;
     ucontext_t *uc = uctx;
-    if (!uc || !uc->uc_mcontext) { ((guest_handler)h)(gsig, info, uctx); return; }
+    if (!uc || !uc->uc_mcontext) { ((guest_handler)h)(gsig, ginfo, uctx); return; }
     static __thread guest_ucontext *g;     /* 4.5 KiB: too much for a small signal stack */
     if (!g) g = calloc(1, sizeof(*g));
     if (!g) { ((guest_handler)h)(gsig, info, uctx); return; }
@@ -2100,7 +2232,7 @@ static void host_signal_entry(int dsig, siginfo_t *info, void *uctx)
     g->uc_mcontext.fault_address = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
     guest_ucontext *mine = g;
     g = NULL;                              /* a signal arriving inside the handler gets a buffer of its own */
-    ((guest_handler)h)(gsig, info, mine);
+    ((guest_handler)h)(gsig, ginfo, mine);
     for (int r = 0; r < 29; r++) ss->__x[r] = mine->uc_mcontext.regs[r];
     arm_thread_state64_set_fp(*ss, mine->uc_mcontext.regs[29]);
     arm_thread_state64_set_lr_fptr(*ss, (void *)(uintptr_t)mine->uc_mcontext.regs[30]);
@@ -2109,13 +2241,61 @@ static void host_signal_entry(int dsig, siginfo_t *info, void *uctx)
     if (g) free(g);
     g = mine;
 }
+static void host_signal_entry(int dsig, siginfo_t *info, void *uctx)
+{
+    if (dsig == SIGUSR1) {
+        /* the RT carrier: queued real-time signals first, then SIGUSR1 itself.
+           Nothing here may create state: a queue is found, never made, and
+           the mutex is only try-locked (the interrupted code may hold it;
+           re-raising re-delivers the carrier once it lets go). */
+        rtq *q = t_rtq ? t_rtq : rtq_find(pthread_self());
+        if (q && !t_rtq) t_rtq = q;
+        bool carrier = false;
+        if (q) {
+            if (pthread_mutex_trylock(&g_rt_mu) != 0) { raise(SIGUSR1); return; }
+            if (q->carriers > 0) { q->carriers--; carrier = true; }
+            pthread_mutex_unlock(&g_rt_mu);
+        }
+        if (q) {
+            for (;;) {
+                int sig = 0, code = 0; int64_t val = 0;
+                if (pthread_mutex_trylock(&g_rt_mu) != 0) { raise(SIGUSR1); return; }
+                for (int i = 0; i < q->n; i++) {
+                    if (q->blocked & (1ull << (q->e[i].sig - RT_FIRST))) continue;
+                    sig = q->e[i].sig; val = q->e[i].val; code = q->e[i].code;
+                    memmove(&q->e[i], &q->e[i + 1], (size_t)(q->n - i - 1) * sizeof(q->e[0]));
+                    q->n--;
+                    break;
+                }
+                if (!sig && g_rt_proc_n) {
+                    for (int i = 0; i < g_rt_proc_n; i++) {
+                        if (q->blocked & (1ull << (g_rt_proc[i].sig - RT_FIRST))) continue;
+                        if (!g_guest_sig[g_rt_proc[i].sig].handler) continue;
+                        sig = g_rt_proc[i].sig; val = g_rt_proc[i].val; code = g_rt_proc[i].code;
+                        memmove(&g_rt_proc[i], &g_rt_proc[i + 1], (size_t)(g_rt_proc_n - i - 1) * sizeof(g_rt_proc[0]));
+                        g_rt_proc_n--;
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&g_rt_mu);
+                if (!sig) break;
+                uint8_t ginfo[128];
+                rt_fill_siginfo(ginfo, sig, val, code);
+                deliver_guest(sig, ginfo, uctx, info);
+            }
+            if (q->usr1) { q->usr1 = false; deliver_guest(10, info, uctx, info); return; }
+            if (carrier) return;
+        }
+    }
+    deliver_guest(tl_signal_from_darwin(dsig), info, uctx, info);
+}
 
 static int is_fault_signal(int g) { return g == 4 || g == 5 || g == 6 || g == 7 || g == 8 || g == 11 || g == 31; }   /* 31: SIGSYS, raw svc in generated code (husk-tl-ld.c) */
 
 static int b_sigaction(int sig, const guest_sigaction *act, guest_sigaction *old)
 {
-    if (sig <= 0 || sig >= 32) { tl_set_guest_errno(22); return -1; }
-    int d = tl_signal_to_darwin(sig);
+    if (sig <= 0 || sig > 64 || sig == 32 || sig == 33) { tl_set_guest_errno(22); return -1; }
+    int d = sig >= RT_FIRST ? SIGUSR1 : tl_signal_to_darwin(sig);
     if (d <= 0) { tl_set_guest_errno(22); return -1; }
     if (old) {
         memset(old, 0, sizeof(*old));
@@ -2133,11 +2313,32 @@ static int b_sigaction(int sig, const guest_sigaction *act, guest_sigaction *old
         tl_note_once(note);
         return 0;
     }
+    if (sig >= RT_FIRST) {
+        /* The carrier stays installed while any RT handler lives; one
+           signal's DFL/IGN is recorded only (delivery drops it). */
+        if (act->handler != (void *)0 && act->handler != (void *)1) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = host_signal_entry; sa.sa_flags = SA_SIGINFO;
+            if (act->sa_flags & 0x10000000) sa.sa_flags |= SA_RESTART;
+            sigemptyset(&sa.sa_mask);
+            TL_ERRNO_BEGIN(); int r = sigaction(SIGUSR1, &sa, NULL); TL_ERRNO_END();
+            return r;
+        }
+        return 0;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     if (act->handler == (void *)0) sa.sa_handler = SIG_DFL;
     else if (act->handler == (void *)1) sa.sa_handler = SIG_IGN;
     else { sa.sa_sigaction = host_signal_entry; sa.sa_flags = SA_SIGINFO; }
+    if (sig == 10 && (act->handler == (void *)0 || act->handler == (void *)1)) {
+        /* SIGUSR1 is also the RT carrier: ignoring it must not stop RT delivery */
+        for (int s2 = RT_FIRST; s2 <= 64; s2++) {
+            void *h = g_guest_sig[s2].handler;
+            if (h && h != (void *)1) { sa.sa_handler = NULL; sa.sa_sigaction = host_signal_entry; sa.sa_flags = SA_SIGINFO; break; }
+        }
+    }
     if (act->sa_flags & 0x10000000) sa.sa_flags |= SA_RESTART;
     sigemptyset(&sa.sa_mask);
     TL_ERRNO_BEGIN(); int r = sigaction(d, &sa, NULL); TL_ERRNO_END();
@@ -2184,7 +2385,85 @@ static void note_signal(const char *how, int sig)
 {
     if (sig == 6 || sig == 9 || sig == 11 || sig == 15 || sig == 3) tl_log_line("bionic: guest asked for signal %d (%s)", sig, how);
 }
-static int b_raise(int sig) { note_signal("raise", sig); int d = tl_signal_to_darwin(sig); if (d < 0) { tl_set_guest_errno(22); return -1; } return raise(d); }
+static int b_raise(int sig)
+{
+    note_signal("raise", sig);
+    if (sig >= RT_FIRST && sig <= 64) return tl_rt_send_thread(pthread_self(), sig, 0, 0) ? -1 : 0;
+    if (sig == 10) { rtq *q = rtq_self(); if (q) { pthread_mutex_lock(&g_rt_mu); q->usr1 = true; pthread_mutex_unlock(&g_rt_mu); } }
+    int d = tl_signal_to_darwin(sig);
+    if (d < 0) { tl_set_guest_errno(22); return -1; }
+    return raise(d);
+}
+
+/* The guest mask's RT half plus the host mask for the rest, shared by
+   pthread_sigmask and sigprocmask. */
+int tl_rt_sigmask(int how, const uint64_t *set, uint64_t *old)
+{
+    rtq *q = rtq_self();
+    uint64_t prev_rt = q ? q->blocked : 0;
+    if (set && q) {
+        uint64_t want = 0;
+        for (int s2 = RT_FIRST; s2 <= 64; s2++) if (*set & (1ull << (s2 - 1))) want |= 1ull << (s2 - RT_FIRST);
+        if (how == 0) q->blocked |= want;
+        else if (how == 1) q->blocked &= ~want;
+        else q->blocked = want;
+    }
+    uint32_t m = 0;
+    if (set) for (int s2 = 1; s2 < 32; s2++) if (*set & (1ull << (s2 - 1))) { int d = tl_signal_to_darwin(s2); if (d > 0) m |= 1u << (d - 1); }
+    sigset_t ds, od;
+    memcpy(&ds, &m, sizeof(m));
+    int dh = how == 0 ? SIG_BLOCK : how == 1 ? SIG_UNBLOCK : SIG_SETMASK;
+    int r = pthread_sigmask(dh, set ? &ds : NULL, old ? &od : NULL);
+    if (old) {
+        uint32_t om; memcpy(&om, &od, sizeof(om));
+        uint64_t g = 0;
+        for (int s2 = 1; s2 < 32; s2++) if (om & (1u << (s2 - 1))) { int gs = tl_signal_from_darwin(s2); if (gs > 0 && gs < 64) g |= 1ull << (gs - 1); }
+        for (int s2 = RT_FIRST; s2 <= 64; s2++) if (prev_rt & (1ull << (s2 - RT_FIRST))) g |= 1ull << (s2 - 1);
+        *old = g;
+    }
+    if (set && q) {
+        pthread_mutex_lock(&g_rt_mu);
+        bool pending = q->n > 0 || g_rt_proc_n > 0;
+        if (pending) q->carriers++;
+        pthread_mutex_unlock(&g_rt_mu);
+        if (pending) pthread_kill(pthread_self(), SIGUSR1);
+    }
+    return r;
+}
+
+/* sigwait for the RT half (and SIGUSR1 through its queue flag): waits on
+   the queue condvar; standard signals in the set are the caller's host
+   sigwait business (b_sigwaitinfo combines both). Returns the signal
+   number, or -1 with the guest errno set. */
+int tl_rt_sigwait(const uint64_t *set, void *ginfo, const struct timespec *timeout)
+{
+    rtq *q = rtq_self();
+    struct timespec deadline = { 0, 0 };
+    if (timeout) { clock_gettime(CLOCK_REALTIME, &deadline); deadline.tv_sec += timeout->tv_sec; deadline.tv_nsec += timeout->tv_nsec; if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; } }
+    pthread_mutex_lock(&g_rt_mu);
+    for (;;) {
+        int sig = 0, code = 0; int64_t val = 0;
+        if (q) for (int i = 0; i < q->n; i++) {
+            if (!(*set & (1ull << (q->e[i].sig - 1)))) continue;
+            sig = q->e[i].sig; val = q->e[i].val; code = q->e[i].code;
+            memmove(&q->e[i], &q->e[i + 1], (size_t)(q->n - i - 1) * sizeof(q->e[0])); q->n--;
+            break;
+        }
+        if (!sig) for (int i = 0; i < g_rt_proc_n; i++) {
+            if (!(*set & (1ull << (g_rt_proc[i].sig - 1)))) continue;
+            sig = g_rt_proc[i].sig; val = g_rt_proc[i].val; code = g_rt_proc[i].code;
+            memmove(&g_rt_proc[i], &g_rt_proc[i + 1], (size_t)(g_rt_proc_n - i - 1) * sizeof(g_rt_proc[0])); g_rt_proc_n--;
+            break;
+        }
+        if (sig) {
+            pthread_mutex_unlock(&g_rt_mu);
+            if (ginfo) rt_fill_siginfo(ginfo, sig, val, code);
+            return sig;
+        }
+        int r = timeout ? pthread_cond_timedwait(&g_rt_cv, &g_rt_mu, &deadline) : pthread_cond_wait(&g_rt_cv, &g_rt_mu);
+        if (timeout && r != 0) { pthread_mutex_unlock(&g_rt_mu); tl_set_guest_errno(11); return -1; }
+    }
+}
 
 
 /* ------------------------------------------------- raw Linux system calls */
@@ -2342,9 +2621,37 @@ static long linux_syscall_impl(long a0, long a1, long a2, long a3, long a4, long
         int sig = nr == 131 ? (int)a2 : (int)a1;
         if (sig == 0) return 0;
         note_signal("kill/tgkill system call", sig);
+        if (sig >= RT_FIRST && sig <= 64) {
+            /* a tid we can name is this thread's own (guest tids are host tids here) */
+            long tid = nr == 131 ? a1 : a0;
+            if (nr == 129) return tl_rt_send_process(sig, 0, 0) ? -3 : 0;
+            pthread_t t = tl_rt_thread_by_tid((uint32_t)tid);
+            if (t) return tl_rt_send_thread(t, sig, 0, 0) ? -3 : 0;
+            if (tid == (long)gettid()) return tl_rt_send_thread(pthread_self(), sig, 0, 0) ? -3 : 0;
+            return tl_rt_send_process(sig, 0, 0) ? -3 : 0;
+        }
+        if (sig == 10) { rtq *q = rtq_self(); if (q) { pthread_mutex_lock(&g_rt_mu); q->usr1 = true; pthread_mutex_unlock(&g_rt_mu); } }
         int d = tl_signal_to_darwin(sig);
         if (d < 0) return -22;
         return raise(d) == 0 ? 0 : -3;
+    }
+    case 240: {                                                                          /* rt_tgsigqueueinfo */
+        int sig = (int)a2;
+        if (sig >= RT_FIRST && sig <= 64) {
+            int64_t val = a3 ? *(int64_t *)((char *)a3 + 24) : 0;
+            pthread_t t = tl_rt_thread_by_tid((uint32_t)a1);
+            if (!t) t = pthread_self();
+            return tl_rt_send_thread(t, sig, val, -1) ? -3 : 0;
+        }
+        return -22;
+    }
+    case 138: {                                                                          /* rt_sigqueueinfo */
+        int sig = (int)a1;
+        if (sig >= RT_FIRST && sig <= 64) {
+            int64_t val = a2 ? *(int64_t *)((char *)a2 + 24) : 0;
+            return tl_rt_send_process(sig, val, -1) ? -3 : 0;
+        }
+        return -22;
     }
     case 56: {                                                                          /* openat: only AT_FDCWD */
         if ((int)a0 != -100) return -38;
