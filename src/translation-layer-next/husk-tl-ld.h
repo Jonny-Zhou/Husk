@@ -55,6 +55,8 @@ void tl_ld_interpose(const char *name, void *fn);
 bool tl_ld_has_lib(const char *name);
 bool tl_ld_is_arm32(const tl_lib *lib);
 int tl_ld_apk_libs(void (*cb)(const char *name, uint64_t size, void *user), void *user);
+/* Write an APK library's bytes to dest (installer-extraction semantics). */
+bool tl_ld_extract_lib(const char *name, const char *dest);
 
 /*
  * Load a library by file name or soname (already-loaded ones are returned as
@@ -63,6 +65,14 @@ int tl_ld_apk_libs(void (*cb)(const char *name, uint64_t size, void *user), void
  * logging an error, because the system is not a library this linker owns.
  */
 tl_lib *tl_ld_load(const char *name);
+/* Load a 32-bit ARM library by name (32-bit sources only: the app's
+   folders' ELF32 files, then armeabi-v7a/armeabi APK entries) and
+   run its constructors. For a32 DT_NEEDED resolution and dlopen
+   from 32-bit guests (1.0.33). */
+tl_lib *tl_ld_load32(const char *name);
+/* A library's soname (or its load name when it has none). */
+const char *tl_ld_lib_soname(const tl_lib *lib);
+const char *tl_ld_lib_name(const tl_lib *lib);
 /* Another folder to look for libraries in, by file name, after the APKs. */
 void tl_ld_add_search_dir(const char *dir);
 

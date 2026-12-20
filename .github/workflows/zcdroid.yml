@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.32.ipa as
-# the zcdroid-1.0.32 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.33.ipa as
+# the zcdroid-1.0.33 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.32.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.33.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.32 build report"
+            echo "## ZC Droid core 1.0.33 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,31 +102,23 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 22:53
+          notes = f"""更新时间：2026-12-20 23:20
 
-          ZC Droid 安卓转译核心 1.0.32（ZC 客体包，com.jonny.zcdroid）。
+ZC Droid 安卓转译核心 1.0.33（ZC 客体包，com.jonny.zcdroid）。
 
-          修复（1.0.31 真机反馈轮：奶牛/计算器/CarMore/豌豆荚/系统设置/MarcoTV/MT/OneApp/微信/myDV/TV 应用逐项定位）：
-          - 横屏拉伸与黑屏有声（计算器、myDV、TV 应用同源）：旋转重建的呈现表面误入离屏合成分支，画面永远停在旋转前一帧被拉伸。现呈现表面专用创建，旋转后正确重排并呈现。
-          - 横屏双转（CarMore）：宿主与核心各转一次叠加成两次。现旋转只有一个权威：场景已转时核心正立呈现，不再叠加。
-          - 旋转后触摸断开：横→竖后所有应用点不动的根源是触摸指针表残留与取消事件误报。旋转时重注册输入、重算坐标变换，丢失的抬起事件自愈恢复；连转多次触摸保持可用。
-          - TV 应用触摸映射：电视模式下点按移动焦点、再次点按确认，滑动发方向键，长按返回，TV 应用可直接触摸操作。
-          - 弹窗被导航栏遮挡（豌豆荚同意按钮点不到）：对话框按可用区（扣除底部导航栏）测量与放置，按钮不再落到栏下。
-          - 竖屏顶部安全区：内容不再被状态栏压住（顶部内边距按状态栏实际高度兜底）。
-          - 系统设置类应用闪退：打开系统设置页的请求改为打开核心内建设置页，不再因无处可去而退出。
-          - 奶牛仍卡启动：32 位解释器控制流两处确定性错误（导入调用与寄存器间接调用返回时不恢复 Thumb 状态）已修；longjmp 同步修正；GL 渲染改为表面就绪后才启动（消除 0×0 尺寸竞态）；优先选 ES1 可渲染配置、上下文创建失败自动重试、GL 入口解析缓存；JNI 入口调用预算放宽到 180 秒并加进度日志；互斥锁阻塞时释放解释器锁；LDREX/STREX/SWP 原子指令补齐解码。
-          - MT 管理器闪退：类索引读写锁与启动计数竞态、归档包扫描异常防护与缓存上限、类初始化环误判、签名缓存单指针发布、预热失败可重试、应用互跳只认显式目标。
-          - 微信黑屏闪退（真机日志定位）：64 位应用里误加载 32 位 libmmkv.so 被解释器接管后跑飞。现按真机 bionic 行为拒绝 64 位应用中的 32 位库，让应用回退其 64 位库；同时 32 位解释器补齐 MMKV 所需的 mmap/文件锁/目录/syscall/fortify 等真实实现，批量拷贝加边界钳制。
-          - OneApp（加固壳+Flutter 混合）启动面：补 ART DexFileLoader 与 libdexfile、JNI DefineClass、旧版 DexPathList 元素构造、Context/Resources/AssetManager 的壳反射面、原生库目录按 arm64 形状报告。
-          - 应用名称语言：资源表按简繁脚本匹配（zh-Hans/zh-Hant 不再混选）。
+修复（微信选库根修 + 32 位解释器纵深补强，紧接 1.0.32）：
+- 微信选库改走替换而非拒绝：应用目录里残留的旧 32 位库（如通用包时代的 libmmkv.so）不再胜出，改用 APK 内的 arm64 库（与真机安装提取一致）；目录里的旧 32 位副本启动时同步替换为 arm64 字节。1.0.32 的拒绝做法会让应用回退到同一文件形成死循环，现已撤销硬拒绝（无 arm64 同名库的 32 位插件仍可翻译）。
+- 32 位库依赖链：DT_NEEDED 不再丢弃，库构造前先按 32 位顺序加载并初始化其依赖（如 libc++_shared），构造期调用不再命中空桩；32 位 dlopen 同样走 32 位优先加载。
+- 32 位解释器宿主防护：read/write/fcntl 边界钳制（锁命令不再把客体地址当宿主指针）、格式化写入按余量钳制、客体内存加零尾防字符串读穿。
+- 32 位 libc 补齐：getpagesize/getauxval/系统属性、读写锁真实桥接、dl_iterate_phdr 枚举、递归/错误检查互斥锁类型、futex 真等待/唤醒、mmap 64 位偏移与映射复用、memalign 尺寸布局修正。
 
-          说明：Kiwi 等 Chromium 多进程浏览器仍不支持（需多进程架构，非本版可修）；CarMore 界面偏大是其车机界面按更高高度设计，核心报告的分辨率与密度已核对正确。
-          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；回滚 1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
+说明：本版与 1.0.32 之间只动微信选库与 32 位解释器面，1.0.32 的其余修复（旋转呈现、触摸重注册、TV 触摸映射、弹窗可用区、奶牛控制流、MT 竞态、OneApp 壳面等）全部保留。
+注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；回滚 1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
 
-          构建报告：
-          ```
-          {report}```
-          """
+构建报告：
+```
+{report}```
+"""
           open("notes.md", "w").write(notes)
           PY
       - name: Insert file-size line into release notes
@@ -175,19 +167,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.32
+          name: ZCDroid-1.0.33
           path: |
-            ZCDroid-1.0.32.ipa
+            ZCDroid-1.0.33.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.32
+      - name: Publish GitHub release zcdroid-1.0.33
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.32 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.32 --title "ZC Droid core 1.0.32" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.33 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.33 --title "ZC Droid core 1.0.33" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.32 ZCDroid-1.0.32.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.32 --notes-file notes.md
-          gh release view zcdroid-1.0.32 --json url,assets
+          gh release upload zcdroid-1.0.33 ZCDroid-1.0.33.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.33 --notes-file notes.md
+          gh release view zcdroid-1.0.33 --json url,assets

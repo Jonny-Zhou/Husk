@@ -233,14 +233,11 @@ bool tl_ld_add_apk(const char *path)
     return true;
 }
 
-static int g_app_has64 = -1;   /* the app carries arm64 libraries (see the ELF32 gate in map_library) */
-
 void tl_ld_reset_session(void)
 {
     pthread_mutex_lock(&g_big);
     for (int i = 0; i < G.napks; i++) tl_zip_close(&G.apks[i]);
     G.napks = 0;
-    g_app_has64 = -1;
     g_nsplits = 0;
     memset(g_apk_paths, 0, sizeof(g_apk_paths));
     memset(g_splits, 0, sizeof(g_splits));
@@ -310,6 +307,8 @@ bool tl_ld_has_lib(const char *name)
 }
 
 bool tl_ld_is_arm32(const tl_lib *lib) { return lib && lib->arm32; }
+const char *tl_ld_lib_soname(const tl_lib *lib) { return lib && lib->soname[0] ? lib->soname : (lib ? lib->name : ""); }
+const char *tl_ld_lib_name(const tl_lib *lib) { return lib ? lib->name : ""; }
 
 static bool fetch_from_apks(const char *name, uint8_t **out, size_t *len)
 {
@@ -2521,23 +2520,13 @@ static tl_lib *map_library(const char *name, uint8_t *file, size_t flen)
     if (G.nlibs >= MAX_LIBS) { tl_log_line("ld: too many libraries"); return NULL; }
     const elf_ehdr *eh = (const elf_ehdr *)file;
     if (tl_a32_is_elf(file, flen)) {
-        /* A 64-bit app's process cannot load a 32-bit library on
-           Android: bionic refuses and the app falls back to its
-           64-bit copy (1.0.32). WeChat extracted a 32-bit
-           libmmkv.so into data/lib and System.load'ed it; running
-           it through the a32 interpreter crashed the process,
-           where bionic's refusal would have sent WeChat to its
-           arm64 libmmkv. 32-bit-only apps (no arm64 libraries)
-           still translate. */
-        if (g_app_has64 < 0) {
-            g_app_has64 = 0;
-            for (int i = 0; i < G.napks && !g_app_has64; i++)
-                for (size_t k = 0; k < G.apks[i].count; k++) {
-                    const char *nm = G.apks[i].entries[k].name;
-                    if (!strncmp(nm, "lib/arm64-v8a/", 14) && strstr(nm, ".so")) { g_app_has64 = 1; break; }
-                }
-        }
-        if (g_app_has64) { tl_log_line("ld: %s is 32-bit in a 64-bit app; refusing as bionic does", name); return NULL; }
+        /* No hard refusal of 32-bit libraries in 64-bit apps
+           (1.0.33): the 1.0.32 gate made System.load throw, and
+           the app's fallback (loadLibrary -> findLibrary) pointed
+           at the same 32-bit file -- a dead loop. The stale-copy
+           shadow is handled by prefer_apk64 at fetch time; a
+           32-bit library with no arm64 namesake still translates,
+           as SoLoader-style guests rely on. */
         tl_lib *A = calloc(1, sizeof(*A));
         if (!A) return NULL;
         if (!tl_a32_map(A, name, file, flen)) { free(A); return NULL; }
@@ -3125,6 +3114,30 @@ static bool tl_ld_bytes_loadable(const uint8_t *file, size_t flen)
     return file[4] == 2 && file[5] == 1 && (file[18] | (file[19] << 8)) == 183;   /* ELF64, little-endian, EM_AARCH64 */
 }
 
+static bool is_elf64(const uint8_t *file, size_t flen)
+{
+    return flen >= 64 && memcmp(file, "\x7f" "ELF", 4) == 0 && file[4] == 2 && file[5] == 1 && (file[18] | (file[19] << 8)) == 183;
+}
+
+/* A 32-bit copy in the app's folder must not shadow the APK's arm64
+   copy (1.0.33): data/lib keeps files across updates, and a stale
+   ELF32 libmmkv.so from a universal-package era won over WeChat's
+   arm64 libmmkv, ran through the a32 interpreter and killed the
+   process. On Android the native library folder holds the primary
+   ABI's extraction, so the APK's arm64 bytes are the truth. A
+   32-bit candidate with no arm64 namesake in the APK (a genuine
+   32-bit plugin, a 32-bit-only app) stays as it is. */
+static void prefer_apk64(const char *name, uint8_t **file, size_t *flen)
+{
+    if (!tl_a32_is_elf(*file, *flen)) return;
+    uint8_t *af = NULL; size_t al = 0;
+    if (!fetch_from_apks(base_name(name), &af, &al)) return;
+    if (!is_elf64(af, al)) { free(af); return; }
+    tl_log_line("ld: %s is a 32-bit copy in the app's folder; using the APK's arm64-v8a copy", base_name(name));
+    free(*file);
+    *file = af; *flen = al;
+}
+
 /* A path inside one of the runtime's folders: libcore's Runtime.loadLibrary0 hands nativeLoad the full path of the APEX's copy. */
 static bool in_system_dir(const char *path)
 {
@@ -3156,6 +3169,7 @@ static tl_lib *load_locked(const char *name, int depth, bool system)
          * shadowing the app's own copy and failing the load. */
         if (strchr(name, '/') && fetch_from_file(name, &file, &flen)) {
             if (tl_ld_bytes_loadable(file, flen)) {
+                prefer_apk64(name, &file, &flen);
                 got = true;
                 /* a library the app unpacked itself (SoLoader's Superpack, an update): what it needs is next to it */
                 char dir[1024]; snprintf(dir, sizeof(dir), "%s", name);
@@ -3167,10 +3181,10 @@ static tl_lib *load_locked(const char *name, int depth, bool system)
             else { tl_log_line("ld: %s in the APK is not an ELF image (a packed stub?); trying the app's own copy", base_name(name)); free(file); }
         }
         if (!got && !strchr(name, '/') && fetch_from_file(name, &file, &flen)) {
-            if (tl_ld_bytes_loadable(file, flen)) got = true; else free(file);
+            if (tl_ld_bytes_loadable(file, flen)) { prefer_apk64(name, &file, &flen); got = true; } else free(file);
         }
         if (!got && fetch_from_dirs(name, true, &file, &flen)) {
-            if (tl_ld_bytes_loadable(file, flen)) got = true; else free(file);
+            if (tl_ld_bytes_loadable(file, flen)) { prefer_apk64(name, &file, &flen); got = true; } else free(file);
         }
         if (!got && (L = find_loaded_ns(name, NS_SYSTEM))) return L;
     }
@@ -3211,6 +3225,51 @@ tl_lib *tl_ld_load(const char *name)
 {
     pthread_mutex_lock(&g_big);
     tl_lib *L = load_locked(name, 0, false);
+    pthread_mutex_unlock(&g_big);
+    return L;
+}
+
+/* 32-bit-first load for a32 dependencies and dlopen (1.0.33): the
+   arm64-first fetch would hand a 32-bit guest a 64-bit library it
+   cannot call. Only ELF32 candidates count. */
+tl_lib *tl_ld_load32(const char *name)
+{
+    pthread_mutex_lock(&g_big);
+    tl_lib *L = find_loaded_ns(name, NS_APP);
+    if (L && !L->arm32) L = NULL;
+    if (!L) {
+        uint8_t *file = NULL; size_t flen = 0;
+        bool got = false;
+        if (fetch_from_dirs(name, true, &file, &flen)) {
+            if (tl_a32_is_elf(file, flen)) got = true; else free(file);
+        }
+        if (!got) {
+            char path[160];
+            for (int d = 1; d < 3 && !got; d++) {
+                snprintf(path, sizeof(path), "%s%s", k_lib_dirs[d], base_name(name));
+                for (int i = 0; i < G.napks && !got; i++) {
+                    const tl_zip_entry *e = tl_zip_find(&G.apks[i], path);
+                    if (!e) continue;
+                    const uint8_t *data; size_t n; bool owned; char err[160];
+                    if (!tl_zip_data(&G.apks[i], e, (size_t)1 << 30, &data, &n, &owned, err, sizeof(err))) continue;
+                    if (!owned) { uint8_t *copy = malloc(n); if (!copy) continue; memcpy(copy, data, n); data = copy; }
+                    file = (uint8_t *)data; flen = n;
+                    if (tl_a32_is_elf(file, flen)) got = true; else { free(file); file = NULL; }
+                }
+            }
+        }
+        if (!got && fetch_from_file(name, &file, &flen)) {
+            if (tl_a32_is_elf(file, flen)) got = true; else free(file);
+        }
+        if (got) {
+            L = map_library(name, file, flen);
+            free(file);
+            if (L) {
+                L->system = false;
+                tl_a32_init(L);
+            }
+        }
+    }
     pthread_mutex_unlock(&g_big);
     return L;
 }

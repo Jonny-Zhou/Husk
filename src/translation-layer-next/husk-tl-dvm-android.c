@@ -1658,7 +1658,21 @@ static void stub_lib(const char *name, uint64_t size, void *dir)
     (void)size;
     char p[1400]; snprintf(p, sizeof(p), "%s/%s", (const char *)dir, name);
     struct stat st;
-    if (stat(p, &st) != 0) { int fd = open(p, O_CREAT | O_WRONLY, 0755); if (fd >= 0) close(fd); }
+    if (stat(p, &st) != 0) { int fd = open(p, O_CREAT | O_WRONLY, 0755); if (fd >= 0) close(fd); return; }
+    /* Hygiene (1.0.33): a stale 32-bit copy from an earlier
+       universal-package install must not sit where findLibrary
+       points while the APK carries the arm64 library. Replace it
+       with the APK's bytes, as Android's installer extraction
+       would. Guest code that reads the file itself (hash checks)
+       then also sees the right library. */
+    if (st.st_size > 0) {
+        int fd = open(p, O_RDONLY);
+        uint8_t hdr[20]; ssize_t hn = fd >= 0 ? read(fd, hdr, sizeof(hdr)) : 0;
+        if (fd >= 0) close(fd);
+        bool elf32 = hn == (ssize_t)sizeof(hdr) && !memcmp(hdr, "\x7f" "ELF", 4) && hdr[4] == 1 && (hdr[18] | (hdr[19] << 8)) == 40;
+        if (elf32 && tl_ld_extract_lib(name, p))
+            tl_log_line("javaapp: %s in the library directory was a stale 32-bit copy; replaced with the APK's arm64-v8a copy", name);
+    }
 }
 
 bool tl_javaapp_start(const tl_javaapp_config *cfg)

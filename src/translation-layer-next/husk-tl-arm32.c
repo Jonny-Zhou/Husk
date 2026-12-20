@@ -350,21 +350,26 @@ static uint32_t wrap_pipe(uint32_t out, uint32_t a, uint32_t b, uint32_t c)
 }
 static uint32_t wrap_close(uint32_t fd, uint32_t a, uint32_t b, uint32_t c)
 { (void)a; (void)b; (void)c; return (uint32_t)close((int)fd); }
+static uint32_t range_clamp(uint32_t va, uint32_t n);
 static uint32_t wrap_read(uint32_t fd, uint32_t buf, uint32_t n, uint32_t a)
 {
     (void)a;
     uint8_t *p = host(buf);
-    return p ? (uint32_t)read((int)fd, p, n) : (uint32_t)-1;
+    return p ? (uint32_t)read((int)fd, p, range_clamp(buf, n)) : (uint32_t)-1;
 }
 static uint32_t wrap_write(uint32_t fd, uint32_t buf, uint32_t n, uint32_t a)
 {
     (void)a;
     uint8_t *p = host(buf);
-    return p ? (uint32_t)write((int)fd, p, n) : (uint32_t)-1;
+    return p ? (uint32_t)write((int)fd, p, range_clamp(buf, n)) : (uint32_t)-1;
 }
 static uint32_t wrap_fcntl(uint32_t fd, uint32_t cmd, uint32_t arg, uint32_t a)
 {
     (void)a;
+    /* F_GETLK/F_SETLK/F_SETLKW take a struct flock pointer: the
+       guest VA is not a host pointer (1.0.33). Byte-range locks
+       from one guest process are advisory here; grant them. */
+    if (cmd == 5 || cmd == 6 || cmd == 7) return 0;   /* bionic F_GETLK/F_SETLK/F_SETLKW */
     return (uint32_t)fcntl((int)fd, (int)cmd, (long)arg);
 }
 
@@ -383,11 +388,43 @@ static uint32_t wrap_pthread_create(uint32_t thr, uint32_t attr, uint32_t start,
     if (o) *o = id;
     return 0;
 }
+/* Recursive/errorcheck types honoured (1.0.33): MMKV's ThreadLock
+   and libc++ std::recursive_mutex set PTHREAD_MUTEX_RECURSIVE;
+   a normal host mutex deadlocks on same-thread re-entry. bionic
+   static initializers: 0 normal, 0x4000 recursive, 0x8000
+   errorcheck; intern ids stay below 512, so no ambiguity. */
+static pthread_mutex_t *make_mutex(int type)
+{
+    pthread_mutex_t *m = calloc(1, sizeof(*m));
+    pthread_mutexattr_t at;
+    pthread_mutexattr_init(&at);
+    if (type == 1) pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+    else if (type == 2) pthread_mutexattr_settype(&at, PTHREAD_MUTEX_ERRORCHECK);
+    pthread_mutex_init(m, &at);
+    pthread_mutexattr_destroy(&at);
+    return m;
+}
+static uint32_t wrap_mutexattr_init(uint32_t attr, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)a; (void)b; (void)c;
+    uint32_t *o = (uint32_t *)host(attr);
+    if (o) *o = 0;
+    return 0;
+}
+static uint32_t wrap_mutexattr_settype(uint32_t attr, uint32_t type, uint32_t a, uint32_t b)
+{
+    (void)a; (void)b;
+    uint32_t *o = (uint32_t *)host(attr);
+    if (o) *o = type;   /* bionic's attr is one int */
+    return 0;
+}
 static uint32_t wrap_mutex_init(uint32_t mu, uint32_t attr, uint32_t a, uint32_t b)
 {
-    (void)attr; (void)a; (void)b;
-    pthread_mutex_t *m = calloc(1, sizeof(*m));
-    pthread_mutex_init(m, NULL);
+    (void)a; (void)b;
+    int type = 0;
+    uint32_t *ao = attr ? (uint32_t *)host(attr) : NULL;
+    if (ao) type = (int)*ao;
+    pthread_mutex_t *m = make_mutex(type);
     uint32_t *o = (uint32_t *)host(mu);
     if (o) *o = tl_a32_intern_host(m);
     return 0;
@@ -396,14 +433,59 @@ static pthread_mutex_t *guest_mutex(uint32_t mu)
 {
     uint32_t *o = (uint32_t *)host(mu);
     if (!o) return NULL;
-    if (!*o) {
-        /* PTHREAD_MUTEX_INITIALIZER: the zeroed guest mutex gets its host twin on first use */
-        pthread_mutex_t *m = calloc(1, sizeof(*m));
-        pthread_mutex_init(m, NULL);
-        *o = tl_a32_intern_host(m);
+    if (*o == 0 || *o == 0x4000 || *o == 0x8000) {
+        int type = *o == 0x4000 ? 1 : *o == 0x8000 ? 2 : 0;
+        *o = tl_a32_intern_host(make_mutex(type));
     }
     return (pthread_mutex_t *)tl_a32_hostptr(*o);
 }
+/* rwlocks (1.0.33): MMKV guards its table with one; a stubbed
+   rdlock returning 0 fakes success until threads race. */
+static pthread_rwlock_t *guest_rwlock(uint32_t rw)
+{
+    uint32_t *o = (uint32_t *)host(rw);
+    if (!o) return NULL;
+    if (!*o) {
+        pthread_rwlock_t *m = calloc(1, sizeof(*m));
+        pthread_rwlock_init(m, NULL);
+        *o = tl_a32_intern_host(m);
+    }
+    return (pthread_rwlock_t *)tl_a32_hostptr(*o);
+}
+static uint32_t wrap_rwlock_init(uint32_t rw, uint32_t attr, uint32_t a, uint32_t b)
+{ (void)attr; (void)a; (void)b; uint32_t *o = (uint32_t *)host(rw); if (o) *o = 0; return guest_rwlock(rw) ? 0 : 0; }
+static uint32_t wrap_rwlock_rdlock(uint32_t rw, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)a; (void)b; (void)c;
+    pthread_rwlock_t *m = guest_rwlock(rw);
+    if (!m) return 0;
+    if (pthread_rwlock_tryrdlock(m) == 0) return 0;
+    int depth = Gdepth; Gdepth = 0;
+    pthread_mutex_unlock(&Glk);
+    int r = pthread_rwlock_rdlock(m);
+    pthread_mutex_lock(&Glk);
+    Gdepth = depth;
+    return (uint32_t)r;
+}
+static uint32_t wrap_rwlock_wrlock(uint32_t rw, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)a; (void)b; (void)c;
+    pthread_rwlock_t *m = guest_rwlock(rw);
+    if (!m) return 0;
+    if (pthread_rwlock_trywrlock(m) == 0) return 0;
+    int depth = Gdepth; Gdepth = 0;
+    pthread_mutex_unlock(&Glk);
+    int r = pthread_rwlock_wrlock(m);
+    pthread_mutex_lock(&Glk);
+    Gdepth = depth;
+    return (uint32_t)r;
+}
+static uint32_t wrap_rwlock_unlock(uint32_t rw, uint32_t a, uint32_t b, uint32_t c)
+{ (void)a; (void)b; (void)c; pthread_rwlock_t *m = guest_rwlock(rw); return m ? (uint32_t)pthread_rwlock_unlock(m) : 0; }
+static uint32_t wrap_rwlock_tryrdlock(uint32_t rw, uint32_t a, uint32_t b, uint32_t c)
+{ (void)a; (void)b; (void)c; pthread_rwlock_t *m = guest_rwlock(rw); return m ? (uint32_t)pthread_rwlock_tryrdlock(m) : 0; }
+static uint32_t wrap_rwlock_trywrlock(uint32_t rw, uint32_t a, uint32_t b, uint32_t c)
+{ (void)a; (void)b; (void)c; pthread_rwlock_t *m = guest_rwlock(rw); return m ? (uint32_t)pthread_rwlock_trywrlock(m) : 0; }
 static uint32_t wrap_mutex_trylock(uint32_t mu, uint32_t a, uint32_t b, uint32_t c)
 {
     (void)a; (void)b; (void)c;
@@ -963,7 +1045,7 @@ static uint32_t w_vsprintf(uint32_t buf, uint32_t fmt, uint32_t ap, uint32_t a)
     vargs v = { 1, ap, 0 };
     int n = guest_vformat(tmp, sizeof(tmp), gstr(fmt), &v);
     char *p = (char *)host(buf);
-    if (p) memcpy(p, tmp, strlen(tmp) + 1);
+    if (p) { size_t c = strlen(tmp) + 1; size_t room = (size_t)(Gcap - buf); if (c > room) c = room; memcpy(p, tmp, c); if (c) p[c - 1] = 0; }
     return (uint32_t)n;
 }
 static uint32_t w_vsnprintf(uint32_t buf, uint32_t sz, uint32_t fmt, uint32_t ap)
@@ -983,7 +1065,7 @@ static uint32_t w_sprintf(uint32_t buf, uint32_t fmt, uint32_t a, uint32_t b)
     vargs v = { 0, 0, 4 };
     int n = guest_vformat(tmp, sizeof(tmp), gstr(fmt), &v);
     char *p = (char *)host(buf);
-    if (p) memcpy(p, tmp, strlen(tmp) + 1);
+    if (p) { size_t c = strlen(tmp) + 1; size_t room = (size_t)(Gcap - buf); if (c > room) c = room; memcpy(p, tmp, c); if (c) p[c - 1] = 0; }
     return (uint32_t)n;
 }
 /* fortify *_chk: same work, the destination-size argument only
@@ -1401,10 +1483,16 @@ static uint32_t w_chdir(uint32_t path, uint32_t a, uint32_t b, uint32_t c)
    msync/munmap. MAP_FAILED is (void*)-1. */
 #define A32_MAX_MAPS 64
 static struct { uint32_t va, len; int fd; int64_t off; bool shared; } Gmaps[A32_MAX_MAPS];
+static struct { uint32_t va, cap; } Gmapfree[A32_MAX_MAPS];
 static uint32_t a32_mmap(uint32_t len, uint32_t flags, int fd, int64_t off)
 {
     if (!len) { set_gerrno(EINVAL); return 0xFFFFFFFFu; }
-    uint32_t va = halloc((len + 4095u) & ~4095u);
+    uint32_t need = (len + 4095u) & ~4095u;
+    uint32_t va = 0;
+    /* reuse a released mapping's arena (1.0.33): repeated map/unmap
+       (MMKV resize, sqlite -shm) otherwise exhausts the bump arena */
+    for (int i = 0; i < A32_MAX_MAPS; i++) if (Gmapfree[i].va && Gmapfree[i].cap >= need) { va = Gmapfree[i].va; Gmapfree[i].va = 0; break; }
+    if (!va) va = halloc(need);
     if (!va) { set_gerrno(ENOMEM); return 0xFFFFFFFFu; }
     memset(host(va), 0, len);
     bool shared = (flags & 1) != 0;   /* MAP_SHARED */
@@ -1427,9 +1515,17 @@ static void a32_map_writeback(int i)
 }
 static uint32_t w_mmap(uint32_t addr, uint32_t len, uint32_t prot, uint32_t flags)
 {
-    (void)addr; (void)prot;
+    (void)prot;
     int fd = (int)stack_word(0);
-    int64_t off = (int64_t)stack_word(1);   /* bionic off_t is 64-bit: lo word; hi word is 0 for files MMKV maps */
+    int64_t off = (int64_t)(((uint64_t)stack_word(2) << 32) | stack_word(1));   /* bionic off_t is 64-bit (1.0.33: hi word too) */
+    if ((flags & 0x10) && addr) {   /* MAP_FIXED: reuse the arena at addr when it is a live mapping */
+        for (int i = 0; i < A32_MAX_MAPS; i++) if (Gmaps[i].va && addr >= Gmaps[i].va && addr < Gmaps[i].va + Gmaps[i].len) {
+            a32_map_writeback(i);
+            Gmaps[i].va = 0;
+            for (int j = 0; j < A32_MAX_MAPS; j++) if (!Gmapfree[j].va) { Gmapfree[j].va = addr; Gmapfree[j].cap = len; break; }
+            break;
+        }
+    }
     return a32_mmap(len, flags, fd, off);
 }
 static uint32_t w_munmap(uint32_t va, uint32_t len, uint32_t a, uint32_t b)
@@ -1437,6 +1533,7 @@ static uint32_t w_munmap(uint32_t va, uint32_t len, uint32_t a, uint32_t b)
     (void)len; (void)a; (void)b;
     for (int i = 0; i < A32_MAX_MAPS; i++) if (Gmaps[i].va && va >= Gmaps[i].va && va < Gmaps[i].va + Gmaps[i].len) {
         a32_map_writeback(i);
+        for (int j = 0; j < A32_MAX_MAPS; j++) if (!Gmapfree[j].va) { Gmapfree[j].va = Gmaps[i].va; Gmapfree[j].cap = (Gmaps[i].len + 4095u) & ~4095u; break; }
         Gmaps[i].va = 0;
         return 0;
     }
@@ -1502,7 +1599,7 @@ static uint32_t w_posix_memalign(uint32_t out, uint32_t align, uint32_t size, ui
     uint32_t p = halloc(size + align + 16);
     if (!p) return ENOMEM;
     uint32_t q = (p + 16 + align - 1) & ~(align - 1);
-    store32(q - 4, size);
+    store32(q - 16, size);   /* sized_alloc layout: realloc reads the size at p-16 (1.0.33) */
     store32(out, q);
     return 0;
 }
@@ -1578,9 +1675,10 @@ static uint32_t w_dlopen(uint32_t name, uint32_t flags, uint32_t a, uint32_t b)
     const char *n = gstr(name);
     const char *base = strrchr(n, '/'); base = base ? base + 1 : n;
     tl_lib *L = tl_ld_find_lib(base);
-    if (!L) {
-        L = tl_ld_load(base);
-        if (L) tl_ld_init(L);
+    if (!L || !tl_ld_is_arm32(L)) {
+        /* a 32-bit guest dlopens 32-bit libraries (1.0.33): the
+           arm64-first load handed back a library it cannot call */
+        L = tl_ld_load32(base);
     }
     return L && tl_ld_is_arm32(L) ? dl_handle(L) : 0;
 }
@@ -1608,7 +1706,42 @@ static uint32_t w_syscall(uint32_t nr, uint32_t a1, uint32_t a2, uint32_t a3)
     case 91: return w_munmap(a1, a2, 0, 0);                    /* munmap */
     case 125: return 0;                                        /* mprotect */
     case 45: return 0;                                         /* brk: arena is fixed */
-    case 240: set_gerrno(EAGAIN); return (uint32_t)-1;         /* futex: never block the interpreter */
+    case 240: {                                                /* futex WAIT/WAKE, Glk released while waiting */
+        uint32_t uaddr = a1, op = a2 & 0x7f, val = a3;
+        static struct { uint32_t va; pthread_cond_t cv; pthread_mutex_t lk; bool live; } ft[64];
+        static pthread_mutex_t ftlk = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&ftlk);
+        int slot = -1;
+        for (int i = 0; i < 64; i++) if (ft[i].live && ft[i].va == uaddr) { slot = i; break; }
+        if (slot < 0) for (int i = 0; i < 64; i++) if (!ft[i].live) { slot = i; ft[i].live = true; ft[i].va = uaddr; pthread_cond_init(&ft[i].cv, NULL); pthread_mutex_init(&ft[i].lk, NULL); break; }
+        pthread_mutex_unlock(&ftlk);
+        if (slot < 0) { set_gerrno(EAGAIN); return (uint32_t)-1; }
+        if (op == 1) {   /* FUTEX_WAKE */
+            pthread_mutex_lock(&ft[slot].lk);
+            if (val > 1) pthread_cond_broadcast(&ft[slot].cv); else pthread_cond_signal(&ft[slot].cv);
+            pthread_mutex_unlock(&ft[slot].lk);
+            return val;
+        }
+        if (op != 0) { set_gerrno(ENOSYS); return (uint32_t)-1; }
+        uint32_t *cell = (uint32_t *)host(uaddr);
+        if (!cell || *cell != val) { set_gerrno(EAGAIN); return (uint32_t)-1; }
+        int depth = Gdepth; Gdepth = 0;
+        pthread_mutex_unlock(&Glk);
+        pthread_mutex_lock(&ft[slot].lk);
+        int r;
+        if (a4) {
+            uint32_t *ts = (uint32_t *)host(a4);
+            struct timespec dl;
+            clock_gettime(CLOCK_REALTIME, &dl);
+            if (ts) { dl.tv_sec += ts[0]; dl.tv_nsec += ts[2]; if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; } }
+            r = pthread_cond_timedwait(&ft[slot].cv, &ft[slot].lk, &dl);
+        } else r = pthread_cond_wait(&ft[slot].cv, &ft[slot].lk);
+        pthread_mutex_unlock(&ft[slot].lk);
+        pthread_mutex_lock(&Glk);
+        Gdepth = depth;
+        if (r == ETIMEDOUT) { set_gerrno(ETIMEDOUT); return (uint32_t)-1; }
+        return 0;
+    }
     case 263: {                                                /* clock_gettime */
         struct timespec ts; clock_gettime((clockid_t)a1, &ts);
         uint32_t *o = (uint32_t *)host(a2);
@@ -1907,6 +2040,39 @@ static uint32_t w_sysconf(uint32_t name, uint32_t a, uint32_t b, uint32_t c)
     default: return (uint32_t)-1;
     }
 }
+/* MMKV's page arithmetic divides by getpagesize (1.0.33): a stubbed
+   0 makes its mmap length 0 and init fails outright. */
+static uint32_t w_getpagesize(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{ (void)a; (void)b; (void)c; (void)d; return 4096; }
+static uint32_t w_getauxval(uint32_t type, uint32_t a, uint32_t b, uint32_t c)
+{
+    (void)a; (void)b; (void)c;
+    switch (type) {
+    case 6: return 4096;          /* AT_PAGESZ */
+    case 17: return 100;          /* AT_CLKTCK */
+    case 16: return 0x4;          /* AT_HWCAP: NEON */
+    case 25: {                    /* AT_RANDOM: 16 guest bytes */
+        static uint32_t va;
+        if (!va) { va = halloc(16); arc4random_buf(host(va), 16); }
+        return va;
+    }
+    default: return 0;
+    }
+}
+static uint32_t w_system_property_get(uint32_t name, uint32_t value, uint32_t a, uint32_t b)
+{
+    (void)a; (void)b;
+    const char *n = gstr(name);
+    const char *v = !strcmp(n, "ro.build.version.sdk") ? "34" : "";
+    char *p = (char *)host(value);
+    if (p) { size_t room = (size_t)(Gcap - value); size_t c = strlen(v); if (c >= room) c = room ? room - 1 : 0; memcpy(p, v, c); p[c] = 0; return (uint32_t)c; }
+    return 0;
+}
+static uint32_t w_read_chk(uint32_t fd, uint32_t buf, uint32_t n, uint32_t buflen)
+{ if (n > buflen) n = buflen; return wrap_read(fd, buf, n, 0); }
+static uint32_t w_strncpy_chk(uint32_t d, uint32_t s, uint32_t n, uint32_t dstlen)
+{ if (n > dstlen) n = dstlen; return (uint32_t)(uintptr_t)wrap_strncpy(d, s, n, 0); }
+static uint32_t w_dl_iterate_phdr(uint32_t cb, uint32_t data, uint32_t a, uint32_t b);
 static uint32_t w_arc4random(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 { (void)a; (void)b; (void)c; (void)d; return arc4random(); }
 static uint32_t w_rand(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
@@ -2110,6 +2276,15 @@ static void seed_libc(void)
     SEED("wcscpy", w_wcscpy); SEED("wcsncpy", w_wcsncpy); SEED("wmemcpy", w_wmemcpy);
     SEED("wmemmove", w_wmemmove); SEED("wmemset", w_wmemset); SEED("wmemcmp", w_wmemcmp);
     SEED("getenv", w_getenv); SEED("sysconf", w_sysconf);
+    SEED("getpagesize", w_getpagesize); SEED("getauxval", w_getauxval);
+    SEED("__system_property_get", w_system_property_get);
+    SEED("__read_chk", w_read_chk); SEED("__strncpy_chk", w_strncpy_chk);
+    SEED("dl_iterate_phdr", w_dl_iterate_phdr);
+    SEED("pthread_rwlock_init", wrap_rwlock_init); SEED("pthread_rwlock_rdlock", wrap_rwlock_rdlock);
+    SEED("pthread_rwlock_wrlock", wrap_rwlock_wrlock); SEED("pthread_rwlock_unlock", wrap_rwlock_unlock);
+    SEED("pthread_rwlock_tryrdlock", wrap_rwlock_tryrdlock); SEED("pthread_rwlock_trywrlock", wrap_rwlock_trywrlock);
+    SEED("pthread_rwlock_destroy", wrap_ok); SEED("pthread_rwlockattr_init", wrap_ok);
+    SEED("pthread_rwlockattr_destroy", wrap_ok); SEED("pthread_rwlockattr_setpshared", wrap_ok);
     SEED("arc4random", w_arc4random); SEED("rand", w_rand); SEED("srand", w_srand);
     SEED("lrand48", w_lrand48); SEED("srand48", w_srand48);
     SEED("exit", w_exit); SEED("_exit", w_exit); SEED("raise", w_raise); SEED("system", w_system);
@@ -2158,8 +2333,8 @@ static void seed_imports(void)
     intern_imp("pthread_cond_signal", (void *)(uintptr_t)wrap_cond_signal, 0);
     intern_imp("pthread_cond_broadcast", (void *)(uintptr_t)wrap_cond_broadcast, 0);
     intern_imp("pthread_cond_destroy", (void *)(uintptr_t)wrap_ok, 0);
-    intern_imp("pthread_mutexattr_init", (void *)(uintptr_t)wrap_ok, 0);
-    intern_imp("pthread_mutexattr_settype", (void *)(uintptr_t)wrap_ok, 0);
+    intern_imp("pthread_mutexattr_init", (void *)(uintptr_t)wrap_mutexattr_init, 0);
+    intern_imp("pthread_mutexattr_settype", (void *)(uintptr_t)wrap_mutexattr_settype, 0);
     intern_imp("pthread_mutexattr_destroy", (void *)(uintptr_t)wrap_ok, 0);
     intern_imp("pthread_attr_init", (void *)(uintptr_t)wrap_attr_init, 0);
     intern_imp("pthread_attr_setdetachstate", (void *)(uintptr_t)wrap_attr_set, 0);
@@ -2710,6 +2885,9 @@ typedef struct { uint32_t off, info; } rel32;
 static struct a32_mapped {
     tl_lib *L;
     uint32_t strtab, symtab, syment, slide, init, init_array, init_arraysz, nsyms;
+    uint32_t phoff, phnum;
+    char needed[16][64]; int nneeded;   /* DT_NEEDED, loaded before init (1.0.33) */
+    int init_state;                     /* 0 new, 1 loading deps, 2 done */
 } M[64];
 
 /* Relocations bound to an import stub because the defining library had not
@@ -2749,6 +2927,28 @@ static struct a32_mapped *meta(tl_lib *L)
     return NULL;
 }
 
+/* dl_iterate_phdr (1.0.33): enumerate the mapped a32 libraries so
+   unwinders find their exidx. dl_phdr_info (32-bit) is eight
+   words: dlpi_addr, dlpi_name, dlpi_phdr, dlpi_phnum, dlpi_adds,
+   dlpi_subs, dlpi_tls_modid, dlpi_tls_data. */
+static uint32_t w_dl_iterate_phdr(uint32_t cb, uint32_t data, uint32_t a, uint32_t b)
+{
+    (void)a; (void)b;
+    uint32_t info = halloc(32);
+    for (int i = 0; i < nM; i++) {
+        uint32_t *w = (uint32_t *)host(info);
+        if (!w) return 0;
+        w[0] = M[i].slide;
+        w[1] = gstrdup(tl_ld_lib_soname(M[i].L));
+        w[2] = M[i].slide + M[i].phoff;
+        w[3] = M[i].phnum;
+        w[4] = 0; w[5] = 0; w[6] = 0; w[7] = 0;
+        int32_t r = tl_a32_call(cb, info, 32, data, 0);
+        if (r) return (uint32_t)r;
+    }
+    return 0;
+}
+
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 
@@ -2761,7 +2961,10 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
 {
     if (!tl_a32_is_elf(file, flen)) return false;
     if (!Gmem) {
-        Gmem = calloc(1, GSIZE);
+        /* 64 KiB zero tail past the guest cap (1.0.33): a guest
+           string without its NUL terminator reads into zeros and
+           stops, instead of running off the arena allocation. */
+        Gmem = calloc(1, GSIZE + 65536);
         if (!Gmem) return false;
         Gcap = GSIZE; Gheap = GHEAP;
         seed_imports();
@@ -2876,7 +3079,12 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
     M[nM] = (struct a32_mapped){
         .L = L, .strtab = strtab, .symtab = symtab, .syment = syment ? syment : 16,
         .slide = slide, .init = init, .init_array = init_array, .init_arraysz = init_arraysz, .nsyms = nsyms,
+        .phoff = eh.phoff, .phnum = eh.phnum,
     };
+    for (int i = 0; i < nneeded && M[nM].nneeded < 16; i++) {
+        const char *nm = strtab ? (const char *)host(strtab + needed[i]) : NULL;
+        if (nm && nm[0]) snprintf(M[nM].needed[M[nM].nneeded++], 64, "%s", nm);
+    }
     nM++;
     Gused = true;
     for (int i = 0; i < Gnrebind; i++) {
@@ -2890,7 +3098,7 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
         Grebind[i].olds = ex;
     }
     tl_log_line("a32: mapped %s at guest %#x (%u KiB), %d imports", name, base, need / 1024, Gnimp);
-    (void)nneeded; (void)needed; (void)soname;
+    (void)soname;
     return true;
 }
 
@@ -3810,6 +4018,32 @@ bool tl_a32_init(tl_lib *L)
      * budget; a truncated one is logged, not fatal. */
     struct a32_mapped *m = meta(L);
     if (!m) return true;
+    if (m->init_state == 2) return true;
+    if (m->init_state == 1) return true;   /* dependency cycle: constructors run once, on the outer pass */
+    m->init_state = 1;
+    /* DT_NEEDED first (1.0.33): a library's constructors call into
+       its dependencies (libmmkv's std::string work needs
+       libc++_shared constructed). Dependencies were parsed and
+       dropped before, so those calls hit stubs. System libraries
+       the bridge seeds cover are skipped. */
+    for (int i = 0; i < m->nneeded; i++) {
+        const char *dn = m->needed[i];
+        static const char *const skip[] = { "libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so", "libandroid.so", "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so", "libOpenSLES.so", NULL };
+        bool s = false;
+        for (int k = 0; skip[k]; k++) if (!strcmp(dn, skip[k])) { s = true; break; }
+        if (s) continue;
+        bool have = false;
+        for (int j = 0; j < nM; j++) {
+            const char *sn = tl_ld_lib_soname(M[j].L);
+            const char *base = strrchr(sn, '/'); base = base ? base + 1 : sn;
+            if (!strcmp(base, dn)) { have = true; break; }
+        }
+        if (have) continue;
+        tl_lib *dep = tl_ld_load32(dn);
+        if (dep) tl_log_line("a32: %s: dependency %s loaded", tl_ld_lib_name(L), dn);
+        else tl_log_line("a32: %s: dependency %s not found as a 32-bit library", tl_ld_lib_name(L), dn);
+    }
+    m->init_state = 2;
     int ran = 0;
     if (m->init) { tl_a32_call(m->init, 0, 0, 0, 0); ran++; }
     if (m->init_array && m->init_arraysz >= 4) {
