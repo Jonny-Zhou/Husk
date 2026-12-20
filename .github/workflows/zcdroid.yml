@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.29.ipa as
-# the zcdroid-1.0.29 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.30.ipa as
+# the zcdroid-1.0.30 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -87,12 +87,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.29.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.30.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.29 build report"
+            echo "## ZC Droid core 1.0.30 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -102,26 +102,18 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 20:50
+          notes = f"""更新时间：2026-12-20 21:35
 
-          ZC Droid 安卓转译核心 1.0.29（ZC 客体包，com.jonny.zcdroid）。
-
-          优化：
-          - 启动速度：JIT 认领改为后台进行，不再挡住启动界面；识别结果缓存，同一应用重开免重复扫描；安卓运行时在等待 JIT 的同时并行预备（框架类索引/链接/原生库加载），认领一到即可直接启动应用。
-          - 首帧呈现：应用首帧到达前窗口显示应用图标与名称的启动界面，不再黑屏等待；首帧一到立即淡出。
-          - 类链接热路径：方法签名按原型缓存复用，大虚表覆盖查找改哈希索引，框架常用类多线程并行预热，启动期链接开销下降。
-          - 启动分段计时：日志新增 boot: 分段耗时（JIT 认领/扫描/运行时就绪/首帧），黑屏时间可直接定位到段。
-          - 中文字体：中文改走 iOS 系统苹方 SC（标准字重，粗体对应 Semibold），核心不打包字体文件、零体积增长；拉丁字体字重显式锁定 400。
-          - 字体大小：读取宿主配置的 fontScale 并应用到 Configuration，应用文字大小随设置变化。
-          - 内建设置页：核心自带安卓设置（应用管理：列表/清除数据/卸载；显示：字体大小；关于：核心版本），宿主从 ZCDroid 设置以 mode=settings 打开。
+          ZC Droid 安卓转译核心 1.0.30（ZC 客体包，com.jonny.zcdroid）。
 
           修复：
-          - 横屏方向反转：横屏旋转填充方向与安卓一致（ROTATION_90 为默认横屏，reverseLandscape 走 ROTATION_270，sensorLandscape 跟随设备转向），应用听到的 Display rotation 同步正确。
-          - 应用互读：包管理可见性补全——已装应用列表、隐式意图查询、电视启动意图均返回全部已装安卓应用（仍不暴露 iOS 应用），应用间可互相发现并拉起（拉起走宿主切换）。
-          - 旋转闪退：活动重建后新 GL 视图接管渲染（旧渲染器不再被调用），EGL 表面在帧边界按新尺寸受控重建，来回旋转不再闪退。
-          - 保留 1.0.28 全部修复：微信 hook 备份头调用、文件管理框架面、视频解码与格式、ES 密度判定、画面卡住看门狗与恢复、版本兼容门，本版不改动已修复的回归点。
+          - 应用卡在启动界面：1.0.29 的框架类预热与应用自身初始化并发运行，个别应用（电视类、游戏类）会互相等待、卡死在「正在启动…」。改为单线程顺序预热并在应用放行前完成；JIT 认领、识别缓存、运行时并行预备等启动优化保留。
+          - 类初始化环路兜底：两个线程互相等待对方的类初始化时自动打破等待并记录日志，不再永久卡死。
+          - 方法签名缓存竞态：多线程同时链接类时签名缓存改为原子发布，消除偶发空指针风险。
+          - 首帧判定补全：WebView 内容计入首帧；画面已在呈现但首帧信号未到时自动撤下启动界面，不再遮住已启动的应用。
+          - 保留 1.0.29 全部优化与 1.0.28 全部修复：启动并行化与分段计时、横屏方向、应用互读、旋转稳定、中文字体、字体大小、内建设置页、微信 hook 备份头调用、视频解码、ES 密度判定、画面卡住看门狗与恢复、版本兼容门。
 
-          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.28/1.0.27/1.0.22 回滚包保留。
+          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.29 已知卡启动请勿停留，回滚 1.0.28（电视应用可开）/1.0.27/1.0.22 保留。
 
           构建报告：
           ```
@@ -170,19 +162,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.29
+          name: ZCDroid-1.0.30
           path: |
-            ZCDroid-1.0.29.ipa
+            ZCDroid-1.0.30.ipa
             build/zcdroid-report.txt
             build/zcdroid-version.json
 
-      - name: Publish GitHub release zcdroid-1.0.29
+      - name: Publish GitHub release zcdroid-1.0.30
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.29 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.29 --title "ZC Droid core 1.0.29" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.30 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.30 --title "ZC Droid core 1.0.30" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.29 ZCDroid-1.0.29.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.29 --notes-file notes.md
-          gh release view zcdroid-1.0.29 --json url,assets
+          gh release upload zcdroid-1.0.30 ZCDroid-1.0.30.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.30 --notes-file notes.md
+          gh release view zcdroid-1.0.30 --json url,assets

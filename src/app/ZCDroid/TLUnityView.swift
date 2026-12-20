@@ -1662,6 +1662,17 @@ final class TLUnityModel: ObservableObject {
             firstFrame = true
             HuskLog.bootStage("first-frame")
         }
+        // Overlay fallback (1.0.30): swaps are completing -- something is
+        // presenting -- but the native content signal never fired (a
+        // present path the content check does not know). Lift the
+        // loading overlay rather than masking a live app forever; the
+        // 45 s no-frame watchdog below still owns the truly wedged case
+        // (completed <= 1).
+        if !firstFrame, state == Int32(HUSK_UNITY_RUNNING),
+           Date().timeIntervalSince(launchAt) > 8, tl_egl_swap_completed() >= 3 {
+            firstFrame = true
+            HuskLog.log("surface", "first-frame fallback: swaps completing (completed=\(tl_egl_swap_completed())) without a content signal; lifting the loading overlay")
+        }
         if frames != lastFrames {
             lastFrames = frames
             lastAdvance = Date()

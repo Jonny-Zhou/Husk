@@ -1392,8 +1392,12 @@ static void *gl_main(void *arg)
          * a clear frame immediately (force_present at start) so the surface
          * is live from the first tick, but only a frame carrying actual
          * content counts as a frame -- the host's loading overlay and the
-         * no-first-frame watchdog key off content, not the clear. */
-        bool content = drew || fresh || app_fresh;
+         * no-first-frame watchdog key off content, not the clear.
+         * A visible web view is content too (1.0.30): web content presents
+         * through its own host view under the GL surface, so a WebView-
+         * first app (a loading page, a web main screen) produced no GL
+         * content signal and the loading overlay never lifted. */
+        bool content = drew || fresh || app_fresh || tl_web_any_visible();
         if (content || atomic_exchange(&A.force_present, false)) {
             makeCurrent(dpy, surf, surf, ui);
             if (!app) { clearColor(0, 0, 0, tl_web_any_visible() && !app_frame_on() ? 0 : 1); clear(0x4000); }     /* web views show through from under the screen */

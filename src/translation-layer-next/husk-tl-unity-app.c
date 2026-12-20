@@ -289,9 +289,18 @@ static bool java_boot_run(const char *data_dir)
         snprintf(v, sizeof(v), "%s/aosp/lib64", r); tl_ld_add_search_dir(v);
         snprintf(v, sizeof(v), "%s/lib64", r); tl_ld_add_search_dir(v);
     }
-    tl_javaapp_set_runtime_state(1);
     tl_log_line("boot: stage=natives-ready t=%ldms", tl_boot_elapsed_ms());
+    /* Prewarm before release (1.0.30): 1.0.29 released the app thread
+     * first and let three prewarm workers initialise classes beside it;
+     * concurrent <clinit> can form a permanent class-init cycle (each
+     * thread holding one class's initialisation and waiting on the
+     * other's), which wedged MarcoTV and Cows Vs Aliens before their
+     * first frame. The prewarm is sequential now and finishes here --
+     * still overlapped with the host's JIT claim, which is where the
+     * prepare thread spent its waiting time anyway. */
     tl_dvm_prewarm_hot();
+    tl_javaapp_set_runtime_state(1);
+    tl_log_line("boot: stage=engine-running t=%ldms", tl_boot_elapsed_ms());
     return true;
 }
 

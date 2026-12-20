@@ -100,27 +100,55 @@ static void proto_sig(const dvm_dex *d, uint32_t pi, char *out, size_t n, char *
  * per method; a dex has far fewer protos than methods, and startup links
  * thousands of classes, so the per-method string building was pure repeat
  * work on the cold path. The cached strings are never freed or mutated
- * (method sig/shorty pointers were already treated as immortal). Fills race
- * benignly (a duplicate build leaks one copy): shorty and nparams are
- * written first and sig is published with release semantics, so a reader
- * that sees sig sees the rest. */
+ * (method sig/shorty pointers were already treated as immortal).
+ *
+ * Publication is CAS-based (1.0.30): the 1.0.29 fill raced -- two threads
+ * could both see psig NULL and allocate, and a reader that saw psig set
+ * but pshorty not yet allocated wrote through a NULL array. Here the
+ * three arrays are allocated into locals and psig is CAS-published last
+ * (pshorty/pnparams stored before it, so an acquire load that sees psig
+ * sees them); each proto's sig is likewise CAS-published, the loser
+ * freeing its duplicate instead of overwriting the winner's shorty. */
 static void proto_sig_cached(dvm_dex *d, uint32_t pi, const char **sig, const char **shorty, int *nparams)
 {
     if (pi >= d->nproto) { *sig = "()V"; *shorty = "V"; if (nparams) *nparams = 0; return; }
-    if (!d->psig) {
-        d->psig = calloc(d->nproto, sizeof(*d->psig));
-        d->pshorty = calloc(d->nproto, sizeof(*d->pshorty));
-        d->pnparams = calloc(d->nproto, sizeof(*d->pnparams));
+    if (!__atomic_load_n(&d->psig, __ATOMIC_ACQUIRE)) {
+        const char **psig = calloc(d->nproto, sizeof(*psig));
+        const char **pshorty = calloc(d->nproto, sizeof(*pshorty));
+        int *pnparams = calloc(d->nproto, sizeof(*pnparams));
+        if (!psig || !pshorty || !pnparams) {   /* allocation failed: uncached build, as before 1.0.29 */
+            free(psig); free(pshorty); free(pnparams);
+            char sg[8192], sh[300]; int np = 0;
+            proto_sig(d, pi, sg, sizeof(sg), sh, sizeof(sh), &np);
+            *sig = strdup(sg); *shorty = strdup(sh); if (nparams) *nparams = np;
+            return;
+        }
+        d->pshorty = pshorty;
+        d->pnparams = pnparams;
+        const char **expected = NULL;
+        if (!__atomic_compare_exchange_n(&d->psig, &expected, psig, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            free(psig); free(pshorty); free(pnparams);   /* another thread published first */
+        }
     }
     const char *s = __atomic_load_n(&d->psig[pi], __ATOMIC_ACQUIRE);
     if (!s) {
         char sg[8192], sh[300];
         int np = 0;
         proto_sig(d, pi, sg, sizeof(sg), sh, sizeof(sh), &np);
-        d->pshorty[pi] = strdup(sh);
+        char *my_sig = strdup(sg), *my_shorty = strdup(sh);
+        /* shorty/nparams land before the CAS publishes sig (release), so
+         * an acquire reader that sees sig sees them too. A racing fill
+         * writes its own identical copies to the same slots; whichever
+         * CAS wins, the slots hold a valid copy (the loser's leaks). */
+        d->pshorty[pi] = my_shorty;
         d->pnparams[pi] = np;
-        s = strdup(sg);
-        __atomic_store_n(&d->psig[pi], s, __ATOMIC_RELEASE);   /* published last */
+        const char *expected = NULL;
+        if (__atomic_compare_exchange_n(&d->psig[pi], &expected, my_sig, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            s = my_sig;
+        } else {
+            free(my_sig);
+            s = expected;
+        }
     }
     *sig = s;
     *shorty = d->pshorty[pi];
@@ -950,6 +978,58 @@ void dvm_monitor_notify(jobj *o, bool all) { mon *m = monitor_of(o); if (all) pt
 
 /* ================================================================== class initialisation */
 
+/* Who waits on whose <clinit> (1.0.30): a circular pair of class-init
+ * waits is a permanent stall -- thread A holds class X's initialisation
+ * and waits on Y, thread B holds Y and waits on X, and neither can ever
+ * proceed. The JVM forbids nothing here either (the JLS calls it a
+ * deadlock), but a wedged app with a spinning loading overlay is worse
+ * than proceeding: when the wait chain loops back to this thread, the
+ * wait is broken and the caller proceeds with the class partially
+ * initialised, exactly as a same-thread reentrant <clinit> already
+ * does. The holder's <clinit> still completes and marks the class
+ * initialised for everyone after. The registry is the chain the walk
+ * follows: waiter -> class waited on -> its init thread -> ... */
+#define INIT_WAITER_SLOTS 64
+static struct { pthread_t th; dvm_class *on; } g_init_waiters[INIT_WAITER_SLOTS];
+static pthread_mutex_t g_init_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void init_wait_register(dvm_class *c)
+{
+    pthread_mutex_lock(&g_init_wait_lock);
+    for (int i = 0; i < INIT_WAITER_SLOTS; i++)
+        if (!g_init_waiters[i].on) { g_init_waiters[i].th = pthread_self(); g_init_waiters[i].on = c; break; }
+    pthread_mutex_unlock(&g_init_wait_lock);
+}
+static void init_wait_unregister(void)
+{
+    pthread_mutex_lock(&g_init_wait_lock);
+    for (int i = 0; i < INIT_WAITER_SLOTS; i++)
+        if (g_init_waiters[i].on && pthread_equal(g_init_waiters[i].th, pthread_self())) g_init_waiters[i].on = NULL;
+    pthread_mutex_unlock(&g_init_wait_lock);
+}
+static dvm_class *init_waiting_on(pthread_t th)
+{
+    dvm_class *on = NULL;
+    pthread_mutex_lock(&g_init_wait_lock);
+    for (int i = 0; i < INIT_WAITER_SLOTS; i++)
+        if (g_init_waiters[i].on && pthread_equal(g_init_waiters[i].th, th)) { on = g_init_waiters[i].on; break; }
+    pthread_mutex_unlock(&g_init_wait_lock);
+    return on;
+}
+static bool init_cycle_back_to_me(dvm_class *c)
+{
+    pthread_t holder;
+    pthread_mutex_lock(&c->init_lock); holder = c->init_thread; pthread_mutex_unlock(&c->init_lock);
+    for (int hop = 0; hop < 8; hop++) {
+        dvm_class *on = init_waiting_on(holder);
+        if (!on) return false;                       /* holder is running, not waiting: no cycle through it */
+        if (on == c) return true;
+        pthread_mutex_lock(&on->init_lock); holder = on->init_thread; pthread_mutex_unlock(&on->init_lock);
+        if (pthread_equal(holder, pthread_self())) return true;
+    }
+    return false;
+}
+
 bool dvm_ensure_init(dvm_class *c)
 {
     if (!c || c->state == CS_INITIALIZED) return true;
@@ -963,12 +1043,28 @@ bool dvm_ensure_init(dvm_class *c)
         if (mine) return true;
         /* another thread holds the initialisation: name the wait (a circular
            pair of these is a permanent stall, and the watchdog dump shows
-           both sides) */
+           both sides). If the chain loops back to this thread the wait
+           can never end, so break it and proceed partially initialised
+           (see the registry above). */
         char label[256];
         snprintf(label, sizeof(label), "class-init wait %s", c->name);
         tl_stall_wait_begin(label);
-        while (c->state == CS_INITIALIZING) usleep(200);
+        init_wait_register(c);
+        int waited_ms = 0;
+        bool broke = false;
+        while (c->state == CS_INITIALIZING) {
+            usleep(200);
+            waited_ms += 1;   /* usleep(200) plus loop overhead: close enough for a 500ms gate */
+            if (waited_ms >= 2500 && (waited_ms % 250) == 0 && init_cycle_back_to_me(c)) { broke = true; break; }
+        }
+        init_wait_unregister();
         tl_stall_wait_end();
+        if (broke) {
+            static atomic_int breaks_logged;
+            if (atomic_fetch_add(&breaks_logged, 1) < 20)
+                tl_log_line("dvm: class-init cycle broken on %s: proceeding with partial init (holder still running its <clinit>)", c->name);
+            return true;
+        }
         return c->state == CS_INITIALIZED;
     }
     c->state = CS_INITIALIZING;
@@ -2694,16 +2790,14 @@ bool tl_dvm_start(const char *const *boot, int nboot)
 
 /* Hot framework classes (1.0.29): the classes every Java app's startup
  * links and mostly initialises before its first frame (AppRunner, the
- * activity bring-up, resources, the view system). Linking is serialized
- * by the JNI link lock, so the workers below do not parallelise linking
- * itself; what they buy is overlap -- the linking and the pure-data
- * <clinit>s run while the app thread is still loading natives, parsing
- * resources and bringing EGL up, instead of all of it queueing on the
- * app thread between Activity launch and the first frame. Only the
- * pure-data subset (java.*, org.json, a few android value classes) is
- * initialised here; classes with thread-affinity (Looper, Activity,
- * View...) are link-only, their <clinit> still runs on whichever thread
- * first uses them, exactly as without prewarm. */
+ * activity bring-up, resources, the view system). The prewarm buys
+ * overlap with the host's JIT claim and APK scan, which run beside it;
+ * it is deliberately sequential and finishes before the app thread is
+ * released (see tl_dvm_prewarm_hot for why concurrent <clinit> wedged
+ * 1.0.29). Only the pure-data subset (java.*, org.json, a few android
+ * value classes) is initialised here; classes with thread-affinity
+ * (Looper, Activity, View...) are link-only, their <clinit> still runs
+ * on whichever thread first uses them, exactly as without prewarm. */
 static const char *const k_prewarm_link[] = {
     "android/app/Activity", "android/app/Application", "android/app/ContextImpl",
     "android/content/ComponentName", "android/content/Context", "android/content/ContextWrapper",
@@ -2746,57 +2840,38 @@ static const char *const k_prewarm_init[] = {
     NULL
 };
 
-static atomic_int g_prewarm_left;
-static void *prewarm_worker(void *arg)
-{
-    (void)arg;
-    dvm_current_thread();   /* attach: <clinit> runs interpreted bytecode */
-    for (;;) {
-        int i = atomic_fetch_sub(&g_prewarm_left, 1);
-        if (i <= 0) break;
-        /* The init list is walked first (its classes are also linked by
-         * the init), then the link-only list: indices run over both. */
-        int ninit = (int)(sizeof(k_prewarm_init) / sizeof(k_prewarm_init[0])) - 1;
-        int idx = i - 1;
-        if (idx < ninit) {
-            dvm_class *c = dvm_class_of(dvm_class_named(k_prewarm_init[idx]));
-            if (c) dvm_ensure_init(c);
-            if (tl_jni_pending()) tl_jni_clear();
-        } else {
-            tl_jni_class(k_prewarm_link[idx - ninit]);
-        }
-    }
-    return NULL;
-}
-
-static pthread_t g_prewarm_th[3];
-static int g_prewarm_made;
-static void *prewarm_joiner(void *arg)
-{
-    (void)arg;
-    for (int i = 0; i < g_prewarm_made; i++) pthread_join(g_prewarm_th[i], NULL);
-    tl_log_line("boot: stage=prewarm-done t=%ldms", tl_boot_elapsed_ms());
-    return NULL;
-}
-
+/* Prewarm runs sequentially on the caller's thread (1.0.30). 1.0.29 ran
+ * it on three workers concurrently with the app thread, and concurrent
+ * <clinit> is a deadlock hazard this runtime cannot survive: two threads
+ * initialising two classes whose initialisers reach for each other spin
+ * forever in dvm_ensure_init's wait (the wait has no cycle breaking of
+ * its own -- see the breaker below -- and a monitor held inside one
+ * <clinit> can close the same cycle). MarcoTV and Cows Vs Aliens wedged
+ * at the loading overlay on 1.0.29 exactly this way: the app's main
+ * thread never got past class initialisation to its first frame.
+ *
+ * ART initialises its core classes single-threaded at boot, in a safe
+ * order, before any app code runs; the prewarm now does the same. The
+ * caller (java_boot_run) runs it before releasing the app thread, so
+ * the only overlap left is with the host's JIT claim and the scan --
+ * which is where the time was actually saved. The init list is walked
+ * in list order (java.lang first, as ART's order leans on it). */
 void tl_dvm_prewarm_hot(void)
 {
     static atomic_int once;
     if (atomic_exchange(&once, 1)) return;
-    int total = (int)(sizeof(k_prewarm_init) / sizeof(k_prewarm_init[0])) - 1
-              + (int)(sizeof(k_prewarm_link) / sizeof(k_prewarm_link[0])) - 1;
-    atomic_store(&g_prewarm_left, total);
+    dvm_current_thread();   /* attach: <clinit> runs interpreted bytecode */
+    int ninit = (int)(sizeof(k_prewarm_init) / sizeof(k_prewarm_init[0])) - 1;
+    int nlink = (int)(sizeof(k_prewarm_link) / sizeof(k_prewarm_link[0])) - 1;
     long t0 = tl_boot_elapsed_ms();
-    for (int i = 0; i < 3; i++) {
-        pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 32u << 20);
-        if (pthread_create(&g_prewarm_th[i], &at, prewarm_worker, NULL) == 0) g_prewarm_made++;
-        pthread_attr_destroy(&at);
+    tl_log_line("boot: stage=prewarm-start t=%ldms classes=%d sequential", t0, ninit + nlink);
+    for (int i = 0; i < ninit; i++) {
+        dvm_class *c = dvm_class_of(dvm_class_named(k_prewarm_init[i]));
+        if (c) dvm_ensure_init(c);
+        if (tl_jni_pending()) tl_jni_clear();
     }
-    if (!g_prewarm_made) { prewarm_worker(NULL); tl_log_line("boot: stage=prewarm-done t=%ldms (inline)", tl_boot_elapsed_ms()); return; }
-    /* The joiner only logs: the app thread never waits on prewarm. */
-    pthread_t j;
-    if (pthread_create(&j, NULL, prewarm_joiner, NULL) == 0) pthread_detach(j);
-    tl_log_line("boot: stage=prewarm-start t=%ldms classes=%d workers=%d", t0, total, g_prewarm_made);
+    for (int i = 0; i < nlink; i++) tl_jni_class(k_prewarm_link[i]);
+    tl_log_line("boot: stage=prewarm-done t=%ldms took=%ldms", tl_boot_elapsed_ms(), tl_boot_elapsed_ms() - t0);
 }
 
 bool tl_dvm_defines_class(const char *jni_name) { return jni_name && cdef_find(jni_name) != NULL; }
