@@ -1146,11 +1146,16 @@ static int32_t jni_RegisterNatives(void *env, jo cls, const native_method *m, in
     pthread_mutex_unlock(&g_lock);
     __atomic_add_fetch(&g_natives_generation, 1, __ATOMIC_RELEASE);
     /* and into each method's ART header, through libart's RegisterNative as on a phone: a hook framework
-       that replaced that function sees the registration and can re-apply its hook to a re-registered method */
+       that replaced that function sees the registration and can re-apply its hook to a re-registered method.
+       The lookup must NOT initialise the class: RegisterNatives runs inside JNI_OnLoad, and ART does not
+       run <clinit> there -- doing so poisons core classes whose natives a later library has not registered
+       yet (FileDescriptor.getAppend during libjavacore's JNI_OnLoad killed every app in 1.0.23). The
+       headers already exist from class linking, so the writeback needs no initialisation. */
     if (tl_dvm) {
+        void *tl_dvm_find_method_noinit(tl_jclass *, const char *, const char *, bool);
         for (int32_t i = 0; i < n; i++) {
-            void *dm = tl_dvm->find_method(given, m[i].name, m[i].sig, true);
-            if (!dm) dm = tl_dvm->find_method(given, m[i].name, m[i].sig, false);
+            void *dm = tl_dvm_find_method_noinit(given, m[i].name, m[i].sig, true);
+            if (!dm) dm = tl_dvm_find_method_noinit(given, m[i].name, m[i].sig, false);
             if (dm) tl_art_jni_registered(dm, m[i].fn);
         }
     }
@@ -1191,9 +1196,10 @@ static int32_t jni_UnregisterNatives(void *env, jo cls)
     pthread_mutex_unlock(&g_lock);
     __atomic_add_fetch(&g_natives_generation, 1, __ATOMIC_RELEASE);
     if (tl_dvm) {
+        void *tl_dvm_find_method_noinit(tl_jclass *, const char *, const char *, bool);
         for (int i = 0; i < n; i++) {
-            void *dm = tl_dvm->find_method(given, names[i], sigs[i], true);
-            if (!dm) dm = tl_dvm->find_method(given, names[i], sigs[i], false);
+            void *dm = tl_dvm_find_method_noinit(given, names[i], sigs[i], true);
+            if (!dm) dm = tl_dvm_find_method_noinit(given, names[i], sigs[i], false);
             if (dm) tl_art_jni_unregistered(dm);
         }
     }

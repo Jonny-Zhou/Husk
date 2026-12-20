@@ -172,6 +172,7 @@ NAT(Proxy_generateProxy)
     c->dm = calloc(1, sizeof(dvm_method));
     dvm_method *init = &c->dm[c->ndm++];
     init->cls = c; init->name = "<init>"; init->vidx = -1;
+    init->idx = 0xFFFF0000u;    /* synthetic dex index: ART headers resolve by (class, idx), 0 would collide */
     init->sig = "(Ljava/lang/reflect/InvocationHandler;)V";
     init->shorty = "VL";
     init->nparams = 1;
@@ -188,6 +189,7 @@ NAT(Proxy_generateProxy)
         dvm_method *m = &c->vm[c->nvm++];
         method_like(m, src);
         m->cls = c; m->vidx = -1;
+        m->idx = 0xFFFF0001u + i;   /* synthetic dex index, unique per proxy method (see <init> above) */
         m->flags = 0x1 | 0x10;                                /* public final */
         m->proxy_method = methods->oarr.v[i];
         m->proxy_throws = throws && i < throws->oarr.len ? throws->oarr.v[i] : NULL;

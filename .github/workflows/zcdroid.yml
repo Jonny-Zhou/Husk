@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.23.ipa as
-# the zcdroid-1.0.23 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.24.ipa as
+# the zcdroid-1.0.24 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.23.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.24.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.23 build report"
+            echo "## ZC Droid core 1.0.24 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,25 +101,19 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 16:30
+          notes = f"""更新时间：2026-12-20 16:14
 
-          ZC Droid 安卓转译核心 1.0.23（ZC 客体包，com.jonny.zcdroid）。
-
-          更新：
-          - 运行时结构与真机 ART 对齐：方法与字段交出前预填 ART 布局头（声明类、标志、索引、入口点），反射、JNI 与 hook 框架看到的结构与真机一致；新增 ART 库面（libart.so 与其符号），LSPlant 类 hook 框架可完成初始化与 hook 安装，backup 方法按原实现分发不递归。
-          - 设备画像收敛为单表同源：/proc 内容、maps 段布局、dl_iterate_phdr、Build 字段、ro.* 属性、uname、CPU 与内存信息、uid/gid 全部同源生成，消除跨面矛盾；新增 /proc/self/fd 与 /proc/self/task 合成。
-          - 视频播放：MediaPlayer 走 AVPlayer 硬解（HLS 清单与分片、请求头透传、帧呈现到 Surface），不再整包下载只放声音；MediaCodec 放开奇数尺寸、补 ByteBuffer 模式 NV12 输出、旋转元数据生效、csd 解析补裸 NAL 与配置记录、重排缓冲加深、会话失效重试；WebView 增加页面资源观察，嗅探类应用可拿到媒体地址。
-          - ES 文件浏览器布局修复：密度与 smallestWidth 按手机形态自洽报告，配置随窗口尺寸刷新，抽屉不再常驻展开、图标恢复正常大小；状态栏高度与 inset 对齐，消除顶栏白条；日志新增 display 行报告密度与尺寸类。
+          ZC Droid 安卓转译核心 1.0.24（ZC 客体包，com.jonny.zcdroid）。
 
           修复：
-          - 微信 Matrix hook 入口点经结构头实时读取，注册后立即生效，不再被缓存旁路。
-          - MT管理器：Os.access 布尔版补真实现（虚拟路径语义），daemon 补良性桩。
-          - 日志新增未实现聚合汇总：未实现类、方法、符号按命中次数与首个调用方汇总输出，停滞时同步输出。
+          - 修复 1.0.23 所有安卓应用黑屏回桌面的回归：JNI 注册回写 ART 结构头时不再提前初始化类，恢复与真机一致的注册语义（此前核心类在注册阶段被提前初始化、因后续库的原生方法尚未注册而初始化失败，启动随即崩溃）。
+          - 动态代理方法分发防串：合成方法的结构头索引改为唯一值，解析结果与目标方法不一致时回落到目标方法本身，代理调用不再串到同类的其他方法。
+          - ART 库面文件写入增加失败原因日志与临时目录回退，写入失败不再锁死，hook 框架的 ART 符号面恢复可用。
 
-          优化：
-          - 保留 1.0.22 停滞看门狗与慢调用记录；视频解码增加首帧与周期统计日志、解析停点日志。
+          更新：
+          - 保留 1.0.23 全部更新：ART 结构头与 libart 符号面、单表同源设备画像、MediaPlayer 硬解与 MediaCodec 补强、ES 文件浏览器密度与白条修复、微信与 MT管理器的兼容补强、未实现聚合日志。
 
-          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）。
+          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.22 回滚包保留。
 
           构建报告：
           ```
@@ -130,18 +124,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.23
+          name: ZCDroid-1.0.24
           path: |
-            ZCDroid-1.0.23.ipa
+            ZCDroid-1.0.24.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.23
+      - name: Publish GitHub release zcdroid-1.0.24
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.23 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.23 --title "ZC Droid core 1.0.23" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.24 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.24 --title "ZC Droid core 1.0.24" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.23 ZCDroid-1.0.23.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.23 --notes-file notes.md
-          gh release view zcdroid-1.0.23 --json url,assets
+          gh release upload zcdroid-1.0.24 ZCDroid-1.0.24.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.24 --notes-file notes.md
+          gh release view zcdroid-1.0.24 --json url,assets

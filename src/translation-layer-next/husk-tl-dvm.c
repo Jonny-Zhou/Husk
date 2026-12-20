@@ -2318,6 +2318,16 @@ static void *hook_find_method(tl_jclass *jc, const char *name, const char *sig, 
     if (m) dvm_ensure_init(c);
     return m;
 }
+/* The same lookup WITHOUT initialising: RegisterNatives runs inside JNI_OnLoad, where ART does not
+   initialise the class -- running <clinit> there poisons core classes whose natives a later library
+   has not registered yet (FileDescriptor.getAppend during libjavacore's JNI_OnLoad, 1.0.23). */
+void *tl_dvm_find_method_noinit(tl_jclass *jc, const char *name, const char *sig, bool is_static)
+{
+    dvm_class *c = dvm_class_of(jc);
+    dvm_method *m = c ? dvm_find_method(c, name, sig, is_static) : NULL;
+    if (c && !m) { dvm_method *dvm_shim_method(dvm_class *, const char *, const char *, bool); m = dvm_shim_method(c, name, sig, is_static); }
+    return m;
+}
 static jvalue hook_invoke(void *method, jobj *self, bool nonvirtual, const jvalue *args)
 {
     dvm_method *m = method;

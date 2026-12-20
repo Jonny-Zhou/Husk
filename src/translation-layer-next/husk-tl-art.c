@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "husk-tl-dvm-internal.h"
@@ -276,6 +277,10 @@ dvm_method *tl_art_resolve(dvm_method *owner, tl_art_method *h)
     if (owner && owner->art_impl && owner->art_dc == h->declaring_class && owner->art_idx == h->dex_method_index)
         return owner->art_impl;
     dvm_method *impl = tl_art_resolve_header(h);
+    /* a header whose (declaring_class, dex_method_index) resolves to a different method than the owner
+       is a synthetic-index collision (proxy methods all carried idx 0), never a retargeting: hook
+       frameworks retarget through the entry point and their backups keep name and signature */
+    if (impl && owner && (strcmp(impl->name, owner->name) || strcmp(impl->sig, owner->sig))) impl = NULL;
     if (!impl) impl = owner;
     if (owner && impl) {
         owner->art_impl = impl;
@@ -1077,8 +1082,9 @@ static bool art_write_libart(const char *path)
         w64(b, o + 56, secs[i].entsize);
     }
     FILE *f = fopen(path, "wb");
-    if (!f) { free(b); return false; }
+    if (!f) { tl_log_line("art: fopen %s failed: %s", path, strerror(errno)); free(b); return false; }
     bool ok = fwrite(b, 1, total, f) == total;
+    if (!ok) tl_log_line("art: fwrite %s failed: %s", path, strerror(errno));
     fclose(f);
     free(b);
     return ok;
@@ -1107,11 +1113,17 @@ void tl_art_init(void)
 {
     tl_arena_init();
     art_ensure_runtime();
-    if (atomic_exchange(&g_art_ready, 1)) return;
+    if (atomic_load(&g_art_ready)) return;
+    mkdir(tl_data_dir(), 0755);
     if (!art_write_libart(tl_art_libart_host_path())) {
-        tl_log_line("art: could not write libart.so");
-        return;
+        /* the data dir write failed on device in 1.0.23 (no libart, hook frameworks saw no ART symbols):
+           fall back to the process temp dir, and leave g_art_ready clear so a later call retries */
+        const char *tmp = getenv("TMPDIR");
+        if (!tmp || !tmp[0]) { tl_log_line("art: could not write libart.so"); return; }
+        snprintf(g_libart_path, sizeof(g_libart_path), "%s/.husk-libart.so", tmp);
+        if (!art_write_libart(g_libart_path)) { tl_log_line("art: could not write libart.so"); return; }
     }
+    atomic_store(&g_art_ready, 1);
     g_libart = tl_ld_load("/apex/com.android.art/lib64/libart.so");
     if (!g_libart) {
         tl_log_line("art: libart.so did not load; hook frameworks will see no ART symbols");
