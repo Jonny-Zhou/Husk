@@ -628,11 +628,11 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             if husk_java_ended() != 0 {
                 if husk_java_clean_exit() != 0 {
                     HuskLog.markCleanExit("app-finished")
-                    exit(0)
+                    Darwin._exit(0)
                 }
                 let reason = husk_java_fatal_reason().map { String(cString: $0) } ?? "java main thread ended"
                 HuskLog.markFatalExit(reason)
-                exit(70)
+                Darwin._exit(70)
             }
         }
         lastFramesSample = husk_unity_frames()
