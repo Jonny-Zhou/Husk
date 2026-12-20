@@ -145,7 +145,7 @@ with zipfile.ZipFile(ipa) as z:
         fail(f"bundle id {info.get('CFBundleIdentifier')}")
     if info.get("CFBundleShortVersionString") != "1.0.33":
         fail(f"version {info.get('CFBundleShortVersionString')}")
-    if info.get("CFBundleVersion") != "33":
+    if info.get("CFBundleVersion") != "34":
         fail(f"build {info.get('CFBundleVersion')}")
     if info.get("ZCDroidContractVersion") != 1:
         fail(f"contract version {info.get('ZCDroidContractVersion')}")
@@ -166,7 +166,7 @@ with zipfile.ZipFile(ipa) as z:
     manifest = json.loads(z.read(APP + "core-manifest.json"))
     if manifest.get("version") != "1.0.33":
         fail(f"manifest version {manifest.get('version')}")
-    if manifest.get("build") != 33:
+    if manifest.get("build") != 34:
         fail(f"manifest build {manifest.get('build')}")
     if manifest.get("contractVersion") != 1:
         fail(f"manifest contractVersion {manifest.get('contractVersion')}")
