@@ -1813,7 +1813,13 @@ static bool varhandle(const char *mode, const char *shorty, jobj *vh, const uint
     if (strstr(cn, "FieldVarHandle")) {
         dvm_field *af = NULL;
         for (dvm_class *k = c; k && !af; k = k->super) { dvm_field *x = dvm_find_field(k, "artField", false); if (x) af = x; }
-        dvm_field *f = af ? (dvm_field *)(uintptr_t)dvm_slots(vh)[af->slot].j : NULL;
+        /* artField holds an ArtField header address (Field.getArtField since 1.0.23), or an ArtField
+           object whose native is the field: resolve either, never cast the slot to dvm_field directly
+           (that read header/object bytes as a field and crashed every app in 1.0.24) */
+        void *p = af ? (void *)(uintptr_t)dvm_slots(vh)[af->slot].j : NULL;
+        dvm_field *f = p ? tl_art_field_from_header(p) : NULL;
+        if (!f && p && ((jobj *)p)->kind == TL_K_OBJECT) f = (dvm_field *)((jobj *)p)->native;
+        if (f && (!f->cls || !f->name)) f = NULL;
         if (!f) return dvm_throw("java/lang/IllegalStateException", "VarHandle without a field");
         type = f->type[0] == '[' ? 'L' : f->type[0];
         if (f->flags & 8) {

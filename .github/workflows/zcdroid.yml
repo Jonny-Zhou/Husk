@@ -1,6 +1,6 @@
 # ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
-# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.24.ipa as
-# the zcdroid-1.0.24 release. See scripts/zcdroid_stage.sh and
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.25.ipa as
+# the zcdroid-1.0.25 release. See scripts/zcdroid_stage.sh and
 # scripts/zcdroid_package.sh for the steps and the build report.
 name: ZC Droid core
 
@@ -86,12 +86,12 @@ jobs:
           fi
 
       - name: Package IPA
-        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.24.ipa"
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.25.ipa"
 
       - name: Build report summary
         run: |
           {
-            echo "## ZC Droid core 1.0.24 build report"
+            echo "## ZC Droid core 1.0.25 build report"
             echo '```'
             cat build/zcdroid-report.txt
             echo '```'
@@ -101,41 +101,37 @@ jobs:
         run: |
           python3 - <<'PY'
           report = open("build/zcdroid-report.txt").read()
-          notes = f"""更新时间：2026-12-20 16:14
+          notes = f"""更新时间：2026-12-20 16:37
 
-          ZC Droid 安卓转译核心 1.0.24（ZC 客体包，com.jonny.zcdroid）。
+ZC Droid 安卓转译核心 1.0.25（ZC 客体包，com.jonny.zcdroid）。
 
-          修复：
-          - 修复 1.0.23 所有安卓应用黑屏回桌面的回归：JNI 注册回写 ART 结构头时不再提前初始化类，恢复与真机一致的注册语义（此前核心类在注册阶段被提前初始化、因后续库的原生方法尚未注册而初始化失败，启动随即崩溃）。
-          - 动态代理方法分发防串：合成方法的结构头索引改为唯一值，解析结果与目标方法不一致时回落到目标方法本身，代理调用不再串到同类的其他方法。
-          - ART 库面文件写入增加失败原因日志与临时目录回退，写入失败不再锁死，hook 框架的 ART 符号面恢复可用。
+修复：
+- 修复 1.0.24 打开安卓应用黑屏后退回桌面的问题：VarHandle 字段访问按 ART 结构头解析目标字段（此前把结构头地址误当内部字段结构读取，应用启动初始化阶段即崩溃）。
+- 保留 1.0.24 的注册语义修复：JNI 注册回写不再提前初始化类。
 
-          更新：
-          - 保留 1.0.23 全部更新：ART 结构头与 libart 符号面、单表同源设备画像、MediaPlayer 硬解与 MediaCodec 补强、ES 文件浏览器密度与白条修复、微信与 MT管理器的兼容补强、未实现聚合日志。
+注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.22 回滚包保留。
 
-          注意：本版未经真机测试（CI 构建通过，需 ZC 真机验证）；1.0.22 回滚包保留。
-
-          构建报告：
-          ```
-          {report}```
-          """
+构建报告：
+```
+{report}```
+"""
           open("notes.md", "w").write(notes)
           PY
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ZCDroid-1.0.24
+          name: ZCDroid-1.0.25
           path: |
-            ZCDroid-1.0.24.ipa
+            ZCDroid-1.0.25.ipa
             build/zcdroid-report.txt
 
-      - name: Publish GitHub release zcdroid-1.0.24
+      - name: Publish GitHub release zcdroid-1.0.25
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view zcdroid-1.0.24 >/dev/null 2>&1; then
-            gh release create zcdroid-1.0.24 --title "ZC Droid core 1.0.24" --notes-file notes.md
+          if ! gh release view zcdroid-1.0.25 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.25 --title "ZC Droid core 1.0.25" --notes-file notes.md
           fi
-          gh release upload zcdroid-1.0.24 ZCDroid-1.0.24.ipa build/zcdroid-report.txt --clobber
-          gh release edit zcdroid-1.0.24 --notes-file notes.md
-          gh release view zcdroid-1.0.24 --json url,assets
+          gh release upload zcdroid-1.0.25 ZCDroid-1.0.25.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.25 --notes-file notes.md
+          gh release view zcdroid-1.0.25 --json url,assets
