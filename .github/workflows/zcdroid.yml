@@ -191,3 +191,5 @@ jobs:
           gh release upload zcdroid-1.0.40 ZCDroid-1.0.40.ipa build/zcdroid-report.txt --clobber
           gh release edit zcdroid-1.0.40 --notes-file notes.md
           gh release view zcdroid-1.0.40 --json url,assets
+
+# 1.0.40 rebuild
