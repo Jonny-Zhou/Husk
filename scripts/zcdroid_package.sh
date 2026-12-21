@@ -166,7 +166,7 @@ with zipfile.ZipFile(ipa) as z:
     manifest = json.loads(z.read(APP + "core-manifest.json"))
     if manifest.get("version") != "1.0.40":
         fail(f"manifest version {manifest.get('version')}")
-    if manifest.get("build") != 40:
+    if manifest.get("build") != 41:
         fail(f"manifest build {manifest.get('build')}")
     if manifest.get("contractVersion") != 1:
         fail(f"manifest contractVersion {manifest.get('contractVersion')}")
