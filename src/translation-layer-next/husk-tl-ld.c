@@ -3163,7 +3163,9 @@ static tl_lib *load_locked(const char *name, int depth, bool system)
     if (!system && strchr(name, '/') && in_system_dir(name)) system = true;
     tl_lib *L = find_loaded_ns(name, system ? NS_SYSTEM : NS_APP);
     if (L) return L;
-    if (tl_bionic_is_system_lib(name)) return NULL;
+    /* by basename too (1.0.42): a stub file at <app lib dir>/liblog.so must
+     * not be mapped as code -- the soname is Husk's own */
+    { const char *bn = strrchr(name, '/'); if (tl_bionic_is_system_lib(bn ? bn + 1 : name)) return NULL; }
     if (depth > 32) { tl_log_line("ld: dependency chain too deep at %s", name); return NULL; }
 
     uint8_t *file; size_t flen;

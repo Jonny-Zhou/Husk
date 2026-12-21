@@ -154,7 +154,19 @@ typedef struct tl_choreo { tl_looper *looper; int pipe[2]; pthread_mutex_t mu; c
 static __thread tl_choreo *t_choreo;
 static tl_choreo *g_choreos;
 static pthread_mutex_t g_choreo_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_choreo_cv = PTHREAD_COND_INITIALIZER;
 static atomic_llong g_vsync_time;
+static atomic_bool g_choreo_paused;   /* the guest is backgrounded: no ticks at all (1.0.42) */
+
+/* The host paused or resumed the guest: the vsync clock stops with it, so a
+ * backgrounded app costs no 60 Hz wakeups. */
+void tl_choreo_set_paused(bool paused)
+{
+    atomic_store(&g_choreo_paused, paused);
+    pthread_mutex_lock(&g_choreo_mu);
+    pthread_cond_broadcast(&g_choreo_cv);
+    pthread_mutex_unlock(&g_choreo_mu);
+}
 
 static int64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
 
@@ -218,6 +230,25 @@ static void *choreo_clock(void *arg)
     }
     int64_t next = mono_ns();
     for (;;) {
+        /* Demand-driven (1.0.42): with nothing pending anywhere, or while
+         * the guest is paused, the clock sleeps on the condvar instead of
+         * waking 60 times a second to find no work. choreo_post and
+         * tl_choreo_set_paused signal it; the tick phase re-anchors then. */
+        pthread_mutex_lock(&g_choreo_mu);
+        for (;;) {
+            if (!atomic_load(&g_choreo_paused)) {
+                bool any = false;
+                for (tl_choreo *c = g_choreos; c && !any; c = c->next) {
+                    pthread_mutex_lock(&c->mu);
+                    any = c->pending != NULL;
+                    pthread_mutex_unlock(&c->mu);
+                }
+                if (any) break;
+            }
+            pthread_cond_wait(&g_choreo_cv, &g_choreo_mu);
+            next = mono_ns();
+        }
+        pthread_mutex_unlock(&g_choreo_mu);
         next += VSYNC_NS;
         int64_t now = mono_ns();
         if (next > now) { struct timespec ts = { 0, (long)(next - now) }; nanosleep(&ts, NULL); } else next = now;
@@ -266,6 +297,9 @@ static void choreo_post(tl_choreo *c, int kind, void *fn, void *data, int64_t de
     pthread_mutex_lock(&c->mu);
     cb->next = c->pending; c->pending = cb;
     pthread_mutex_unlock(&c->mu);
+    pthread_mutex_lock(&g_choreo_mu);
+    pthread_cond_signal(&g_choreo_cv);
+    pthread_mutex_unlock(&g_choreo_mu);
 }
 static void b_AChoreographer_postFrameCallback(tl_choreo *c, void *fn, void *data) { choreo_post(c, 0, fn, data, 0); }
 static void b_AChoreographer_postFrameCallbackDelayed(tl_choreo *c, void *fn, void *data, long ms) { choreo_post(c, 0, fn, data, ms); }

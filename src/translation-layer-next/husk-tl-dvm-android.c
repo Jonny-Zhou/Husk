@@ -57,7 +57,9 @@ static struct {
     pthread_mutex_t t_lock;
     char **text; int ntext, ctext;              /* typed text waiting for Native.pollText: "t<text>", "d", "e", "h" */
     int insets[5];                              /* left, top, right, bottom, keyboard */
-} A = { .q_lock = PTHREAD_MUTEX_INITIALIZER, .t_lock = PTHREAD_MUTEX_INITIALIZER };
+    pthread_mutex_t pause_mu;       /* the render thread's paused wait (1.0.42) */
+    pthread_cond_t pause_cv;
+} A = { .q_lock = PTHREAD_MUTEX_INITIALIZER, .t_lock = PTHREAD_MUTEX_INITIALIZER, .pause_mu = PTHREAD_MUTEX_INITIALIZER, .pause_cv = PTHREAD_COND_INITIALIZER };
 
 static jvalue L(void *p) { jvalue v; v.j = 0; v.l = p; return v; }
 static jvalue I(int32_t i) { jvalue v; v.j = (uint32_t)i; return v; }
@@ -1336,8 +1338,16 @@ static void *gl_main(void *arg)
     int64_t next = now_ns();
     jobj *app_renderer = NULL;   /* the renderer the app context was created for */
     int surf_w = A.cfg.width, surf_h = A.cfg.height, surf_recreations = 0;
+    int idle_ticks = 0;             /* consecutive ticks with nothing to present (1.0.42 idle backoff) */
     while (!atomic_load(&A.ended)) {
-        if (atomic_load(&A.paused)) { usleep(20000); next = now_ns(); continue; }
+        if (atomic_load(&A.paused)) {
+            /* Block until resumed (1.0.42) instead of polling 50x/s in the background */
+            pthread_mutex_lock(&A.pause_mu);
+            while (atomic_load(&A.paused) && !atomic_load(&A.ended)) pthread_cond_wait(&A.pause_cv, &A.pause_mu);
+            pthread_mutex_unlock(&A.pause_mu);
+            next = now_ns(); idle_ticks = 0;
+            continue;
+        }
         bool drew = false;
         /* Rotation stability (1.0.29): the window surface follows the
          * size at a frame boundary, on this thread, with no swap in
@@ -1504,7 +1514,13 @@ static void *gl_main(void *arg)
                 }
             }
         }
-        next += 1000000000ll / 60;
+        /* Idle backoff (1.0.42): a static screen (a chat list, a paused
+         * video) needs no 60 Hz polling -- after half a second without
+         * content the loop checks at 20 Hz, so wakeups and JNI polls drop
+         * by two thirds; the first new frame is at most 50 ms late, and
+         * any content restores the 60 Hz pace at once. */
+        if (content || drew || fresh) idle_ticks = 0; else idle_ticks++;
+        next += idle_ticks > 30 ? 1000000000ll / 20 : 1000000000ll / 60;
         int64_t late = now_ns() - next;
         if (late > 100000000ll) next = now_ns();
         else if (late < 0) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); }
@@ -1766,6 +1782,8 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
       if (mf) { if (!fgets(have, sizeof(have), mf)) have[0] = 0; fclose(mf); }
       g_stub_hygiene_fresh = want[0] && !strcmp(have, want);
       tl_ld_apk_libs(stub_lib, lib);
+      /* system-library stubs as files in the app's lib dir (1.0.42): file-graph loaders (WeChat's cso) find liblog.so there */
+      { void tl_materialize_system_lib_stubs(const char *dir); tl_materialize_system_lib_stubs(lib); }
       if (!g_stub_hygiene_fresh && want[0]) { mf = fopen(mark, "w"); if (mf) { fputs(want, mf); fclose(mf); } }
       g_stub_hygiene_fresh = false; }
     { pthread_attr_t rt; pthread_attr_init(&rt); pthread_attr_setstacksize(&rt, 64u << 20); A.gl_thread_started = pthread_create(&A.gl_thread, &rt, gl_main, NULL) == 0; }
@@ -1784,6 +1802,9 @@ static bool join_bounded(pthread_t t, atomic_bool *done, const char *what)
 bool tl_javaapp_stop(void)
 {
     atomic_store(&A.ended, true);
+    pthread_mutex_lock(&A.pause_mu);
+    pthread_cond_broadcast(&A.pause_cv);   /* a paused render thread must wake to see ended */
+    pthread_mutex_unlock(&A.pause_mu);
     bool ok = true;
     if (A.app_started) { ok = join_bounded(A.app_thread, &A.app_done, "app") && ok; A.app_started = false; }
     if (A.gl_thread_started) { ok = join_bounded(A.gl_thread, &A.gl_done, "GL") && ok; A.gl_thread_started = false; }
@@ -1827,6 +1848,10 @@ void tl_javaapp_back(void) { tl_javaapp_touch(5, 0, 0, 0); }
 void tl_javaapp_set_paused(bool p)
 {
     if (atomic_exchange(&A.paused, p) != p) tl_javaapp_touch(6, p ? 1 : 0, 0, 0);     /* the activity pauses and resumes with the host */
+    { void tl_choreo_set_paused(bool); tl_choreo_set_paused(p); }                        /* the vsync clock stops with the guest (1.0.42) */
+    pthread_mutex_lock(&A.pause_mu);
+    pthread_cond_broadcast(&A.pause_cv);                                                /* wake the render thread's paused wait */
+    pthread_mutex_unlock(&A.pause_mu);
     if (!p) { atomic_store(&A.force_present, true); atomic_store(&A.render_requested, true); }   /* the Metal drawable does not survive backgrounding: present again at once */
 }
 unsigned long tl_javaapp_frames(void) { return atomic_load(&A.frames); }

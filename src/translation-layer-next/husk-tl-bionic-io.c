@@ -266,6 +266,61 @@ void tl_set_system_fonts_dir(const char *dir) { snprintf(g_sysfonts, sizeof(g_sy
 static char g_extrafonts[1024];
 void tl_set_extra_fonts_dir(const char *dir) { snprintf(g_extrafonts, sizeof(g_extrafonts), "%s", dir ? dir : ""); }
 
+/* A minimal arm64 shared object carrying the given SONAME: a header, a load
+ * segment and a dynamic section (SONAME only), which ELF readers such as
+ * SoLoader's MinElf and WeChat's cso graph builder parse to list a
+ * library's dependencies (none). The stub is never mapped as code --
+ * dlopen and the loader answer system sonames from Husk's own tables --
+ * it exists so file-based dependency checks find a regular file. */
+void tl_write_system_lib_stub(const char *path, const char *soname)
+{
+    uint8_t elf[0x110]; memset(elf, 0, sizeof(elf));
+    #define W16(o, v) do { elf[o] = (uint8_t)(v); elf[(o) + 1] = (uint8_t)((v) >> 8); } while (0)
+    #define W32(o, v) do { W16(o, (v) & 0xffff); W16((o) + 2, ((uint32_t)(v)) >> 16); } while (0)
+    #define W64(o, v) do { W32(o, (uint32_t)(v)); W32((o) + 4, (uint32_t)((uint64_t)(v) >> 32)); } while (0)
+    static const uint8_t ident[16] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
+    memcpy(elf, ident, 16);
+    W16(16, 3); W16(18, 0xb7); W32(20, 1); W64(32, 64); W16(52, 64); W16(54, 56); W16(56, 2); W16(58, 64);
+    W32(64, 1); W32(68, 4); W64(72, 0); W64(80, 0); W64(88, 0); W64(96, sizeof(elf)); W64(104, sizeof(elf)); W64(112, 0x1000);
+    W32(120, 2); W32(124, 6); W64(128, 0xb0); W64(136, 0xb0); W64(144, 0xb0); W64(152, 64); W64(160, 64); W64(168, 8);
+    size_t sl = strlen(soname);
+    if (sl > 0x1e) sl = 0x1e;
+    W64(0xb0, 5); W64(0xb8, 0xf0);                  /* DT_STRTAB */
+    W64(0xc0, 10); W64(0xc8, sl + 2);               /* DT_STRSZ */
+    W64(0xd0, 14); W64(0xd8, 1);                    /* DT_SONAME */
+    memcpy(elf + 0xf1, soname, sl);
+    #undef W64
+    #undef W32
+    #undef W16
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(elf, 1, sizeof(elf), f); fclose(f); }
+}
+
+/* Lay the system-library stubs into the app's native library directory
+ * (1.0.42): loaders whose load paths are only that directory (WeChat's
+ * cso) then find liblog.so and friends as regular files. A file the app
+ * itself placed there is never overwritten. */
+void tl_materialize_system_lib_stubs(const char *dir)
+{
+    if (!dir || !dir[0]) return;
+    static const char *const libs[] = {
+        "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libEGL.so", "libGLESv1_CM.so",
+        "libGLESv2.so", "libGLESv3.so", "libz.so", "libmediandk.so", "libOpenSLES.so", "libaaudio.so",
+        "libvulkan.so", "libnativewindow.so", "libjnigraphics.so", "libcamera2ndk.so", "libstdc++.so",
+        "libOpenMAXAL.so", "libneuralnetworks.so", "libbinder_ndk.so", "libsync.so", "libamidi.so", NULL };
+    mkdir(dir, 0777);
+    int made = 0;
+    for (int i = 0; libs[i]; i++) {
+        char p[1100];
+        snprintf(p, sizeof(p), "%s/%s", dir, libs[i]);
+        struct stat st;
+        if (stat(p, &st) == 0) continue;
+        tl_write_system_lib_stub(p, libs[i]);
+        made++;
+    }
+    if (made) tl_log_line("ld: %d system-library stubs laid into %s", made, dir);
+}
+
 const char *tl_path_resolve(const char *path, char *buf, size_t n)
 {
     if (!path) return path;
@@ -312,40 +367,26 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
         }
     }
     /* /system/lib64/libdl.so and the like: the libraries Husk provides itself are files there, as on a phone, so loaders that look
-     * for a dependency on disk before loading it (Facebook's SoLoader, in React Native apps) find them. Each is a small ELF stub;
+     * for a dependency on disk before loading it (Facebook's SoLoader, in React Native apps; WeChat's cso loader, which builds its
+     * dependency graph from files and gave up on liblog.so, 1.0.42) find them. Each is a small ELF stub carrying its own SONAME;
      * loading it by that path loads Husk's own. */
     {
         static const char *const libdirs[] = { "/system/lib64/", "/System/lib64/", "/vendor/lib64/", "/system/lib/" };
-        for (int i = 0; i < 4; i++) {
+        bool tl_bionic_is_system_lib(const char *soname);
+        const char *soname = NULL;
+        for (int i = 0; i < 4 && !soname; i++) {
             size_t l = strlen(libdirs[i]);
-            bool tl_bionic_is_system_lib(const char *soname);
-            if (!strncmp(path, libdirs[i], l) && !strchr(path + l, '/') && tl_bionic_is_system_lib(path + l)) {
-                snprintf(buf, n, "%s/.husk-system-lib2.so", tl_data_dir());
-                struct stat st;
-                if (stat(buf, &st) != 0) {
-                    /* a minimal arm64 shared object: a header, a load segment and a dynamic section (SONAME only), which ELF
-                     * readers such as SoLoader's MinElf parse to list a library's dependencies (none) */
-                    uint8_t elf[0x110]; memset(elf, 0, sizeof(elf));
-                    #define W16(o, v) do { elf[o] = (uint8_t)(v); elf[(o) + 1] = (uint8_t)((v) >> 8); } while (0)
-                    #define W32(o, v) do { W16(o, (v) & 0xffff); W16((o) + 2, ((uint32_t)(v)) >> 16); } while (0)
-                    #define W64(o, v) do { W32(o, (uint32_t)(v)); W32((o) + 4, (uint32_t)((uint64_t)(v) >> 32)); } while (0)
-                    static const uint8_t ident[16] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
-                    memcpy(elf, ident, 16);
-                    W16(16, 3); W16(18, 0xb7); W32(20, 1); W64(32, 64); W16(52, 64); W16(54, 56); W16(56, 2); W16(58, 64);
-                    W32(64, 1); W32(68, 4); W64(72, 0); W64(80, 0); W64(88, 0); W64(96, sizeof(elf)); W64(104, sizeof(elf)); W64(112, 0x1000);
-                    W32(120, 2); W32(124, 6); W64(128, 0xb0); W64(136, 0xb0); W64(144, 0xb0); W64(152, 64); W64(160, 64); W64(168, 8);
-                    W64(0xb0, 5); W64(0xb8, 0xf0);                  /* DT_STRTAB */
-                    W64(0xc0, 10); W64(0xc8, 0x20);                 /* DT_STRSZ */
-                    W64(0xd0, 14); W64(0xd8, 1);                    /* DT_SONAME */
-                    memcpy(elf + 0xf1, "libhusk-system.so", 17);
-                    #undef W64
-                    #undef W32
-                    #undef W16
-                    FILE *f = fopen(buf, "wb");
-                    if (f) { fwrite(elf, 1, sizeof(elf), f); fclose(f); }
-                }
-                return buf;
-            }
+            if (!strncmp(path, libdirs[i], l) && !strchr(path + l, '/') && tl_bionic_is_system_lib(path + l)) soname = path + l;
+        }
+        if (!soname && !strncmp(path, "/apex/", 6)) {
+            const char *base = strrchr(path, '/');
+            if (base && strstr(path, "/lib64/") && tl_bionic_is_system_lib(base + 1)) soname = base + 1;
+        }
+        if (soname) {
+            snprintf(buf, n, "%s/.husk-sys-%s", tl_data_dir(), soname);
+            struct stat st;
+            if (stat(buf, &st) != 0) tl_write_system_lib_stub(buf, soname);
+            return buf;
         }
     }
     /* /data/user/0/<package> and /data/data/<package>: the app's own folder, as Android names it -- short, where the real one on a

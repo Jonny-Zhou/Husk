@@ -197,12 +197,31 @@ static cdef *cdef_find(const char *name)
     return cdef_find_locked(name);
 }
 
-static bool dex_add(const uint8_t *b, size_t size, const char *label)
+static uint64_t dex_mono_ms(void)
 {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/* A dex parsed off the lock (1.0.42): header fields, caches, and the class
+ * index entries in two arenas (one cdef array, one name buffer), so a
+ * 15k-class dex costs three allocations instead of 30k malloc/strdup pairs
+ * and its parse can run on a worker thread. dex_merge publishes it under
+ * the write lock in dex order, first definition wins as before. */
+typedef struct {
+    dvm_dex *d;
+    cdef *defs;                 /* ncls entries, names into the arena below */
+    char *names;
+    uint64_t parse_ms;
+} dex_prepared;
+
+static bool dex_prepare(const uint8_t *b, size_t size, const char *label, int ns, dex_prepared *out)
+{
+    memset(out, 0, sizeof(*out));
     if (size < 0x70 || memcmp(b, "dex\n", 4)) { tl_log_line("dvm: %s is not a DEX file", label); return false; }
-    pthread_rwlock_wrlock(&g_cdef_lock);
-    if (g_ndex >= 256) { pthread_rwlock_unlock(&g_cdef_lock); return false; }
+    uint64_t t0 = dex_mono_ms();
     dvm_dex *d = calloc(1, sizeof(*d));
+    if (!d) return false;
     d->b = b; d->size = size;
     d->nstr = rd32(b + 0x38); d->str_off = rd32(b + 0x3c);
     d->ntype = rd32(b + 0x40); d->type_off = rd32(b + 0x44);
@@ -215,29 +234,148 @@ static bool dex_add(const uint8_t *b, size_t size, const char *label)
     d->tcache = calloc(d->ntype ? d->ntype : 1, sizeof(*d->tcache));
     d->scache = calloc(d->nstr ? d->nstr : 1, sizeof(*d->scache));
     snprintf(d->name, sizeof(d->name), "%s", label);
-    d->ns = g_add_ns;
+    d->ns = ns;
+    /* pass 1: name bytes; pass 2: fill the arenas */
+    size_t name_bytes = 0;
+    for (uint32_t i = 0; i < d->ncls; i++) {
+        char name[512];
+        desc_to_name(dex_type(d, rd32(b + d->cls_off + 32 * i)), name, sizeof(name));
+        name_bytes += strlen(name) + 1 + 16;   /* room for a "@ns" suffix at merge time */
+    }
+    cdef *defs = malloc((d->ncls ? d->ncls : 1) * sizeof(*defs));
+    char *names = malloc(name_bytes ? name_bytes : 1);
+    if (!defs || !names) { free(defs); free(names); free(d->mcache); free(d->fcache); free(d->tcache); free(d->scache); free(d); return false; }
+    char *w = names;
+    for (uint32_t i = 0; i < d->ncls; i++) {
+        char name[512];
+        desc_to_name(dex_type(d, rd32(b + d->cls_off + 32 * i)), name, sizeof(name));
+        size_t l = strlen(name) + 1;
+        memcpy(w, name, l);
+        defs[i].name = w; defs[i].dex = d; defs[i].def = i; defs[i].next = NULL;
+        w += l + 16;
+    }
+    d->defs_arena = defs; d->names_arena = names;
+    out->d = d; out->defs = defs; out->names = names;
+    out->parse_ms = dex_mono_ms() - t0;
+    return true;
+}
+
+/* Publish a prepared dex. Caller holds g_cdef_lock (write). Returns the
+ * number of classes newly defined, or -1 when the dex table is full. */
+static int dex_merge_locked(dex_prepared *p)
+{
+    dvm_dex *d = p->d;
+    if (g_ndex >= 256) return -1;
     int added = 0;
     for (uint32_t i = 0; i < d->ncls; i++) {
-        const char *desc = dex_type(d, rd32(b + d->cls_off + 32 * i));
-        char name[512]; desc_to_name(desc, name, sizeof(name));
-        if (cdef_find_locked(name)) {
+        cdef *c = &p->defs[i];
+        if (cdef_find_locked(c->name)) {
             /* a run-time loader's class named like one already defined: its own, in its namespace (name@ns) */
             if (!d->ns) continue;
-            char key[540]; snprintf(key, sizeof(key), "%s@%d", name, d->ns);
-            if (cdef_find_locked(key)) continue;
-            snprintf(name, sizeof(name), "%s", key);
+            char *key = (char *)c->name + strlen(c->name);
+            snprintf(key, 16, "@%d", d->ns);
+            if (cdef_find_locked(c->name)) continue;
         }
-        cdef *c = malloc(sizeof(*c));
-        c->name = strdup(name); c->dex = d; c->def = i;
-        uint32_t h = hstr(name) % CBUCKETS;
+        uint32_t h = hstr(c->name) % CBUCKETS;
         c->next = atomic_load_explicit(&g_cdefs[h], memory_order_relaxed);
         atomic_store_explicit(&g_cdefs[h], c, memory_order_release);
         added++;
     }
     g_dex[g_ndex++] = d;
+    return added;
+}
+
+static void dex_prepared_free(dex_prepared *p)
+{
+    if (p->d) { free(p->d->mcache); free(p->d->fcache); free(p->d->tcache); free(p->d->scache); free(p->d); }
+    free(p->defs); free(p->names);
+    memset(p, 0, sizeof(*p));
+}
+
+static bool dex_add(const uint8_t *b, size_t size, const char *label)
+{
+    dex_prepared p;
+    if (!dex_prepare(b, size, label, g_add_ns, &p)) return false;
+    uint64_t t0 = dex_mono_ms();
+    pthread_rwlock_wrlock(&g_cdef_lock);
+    int added = dex_merge_locked(&p);
     pthread_rwlock_unlock(&g_cdef_lock);
-    tl_log_line("dvm: %s: %u classes (%d new)", label, d->ncls, added);
+    if (added < 0) { dex_prepared_free(&p); return false; }
+    tl_log_line("dvm: %s: %u classes (%d new) in %llums", label, p.d->ncls, added,
+                (unsigned long long)(p.parse_ms + (dex_mono_ms() - t0)));
     return true;
+}
+
+/* Parallel app-dex indexing (1.0.42): workers extract+parse their dexes
+ * concurrently; the caller merges in dex order so first-definition-wins
+ * is unchanged. Each worker opens its own zip handle (read-only mmap). */
+typedef struct {
+    const char *path;
+    int first, stride, ndex;
+    dex_prepared *out;          /* ndex slots, indexed by dex-1 */
+    bool *ok;
+    uint8_t **bytes;            /* owned dex copies, freed with the app */
+} dex_worker;
+
+static void *dex_worker_run(void *arg)
+{
+    dex_worker *w = arg;
+    tl_zip z; char err[160];
+    if (!tl_zip_open(&z, w->path, err, sizeof(err))) return NULL;
+    const char *slash = strrchr(w->path, '/');
+    for (int i = w->first; i <= w->ndex; i += w->stride) {
+        char name[32];
+        if (i == 1) snprintf(name, sizeof(name), "classes.dex"); else snprintf(name, sizeof(name), "classes%d.dex", i);
+        const tl_zip_entry *e = tl_zip_find(&z, name);
+        if (!e) continue;
+        const uint8_t *data; size_t len; bool owned;
+        if (!tl_zip_data(&z, e, (size_t)1 << 30, &data, &len, &owned, err, sizeof(err))) continue;
+        uint8_t *copy = malloc(len);
+        if (!copy) { if (owned) free((void *)data); continue; }
+        memcpy(copy, data, len);
+        if (owned) free((void *)data);
+        char label[96];
+        snprintf(label, sizeof(label), "%s!%s", slash ? slash + 1 : w->path, name);
+        w->bytes[i - 1] = copy;
+        w->ok[i - 1] = dex_prepare(copy, len, label, 0, &w->out[i - 1]);
+        if (!w->ok[i - 1]) { free(copy); w->bytes[i - 1] = NULL; }
+    }
+    tl_zip_close(&z);
+    return NULL;
+}
+
+static bool dex_open_parallel(const char *path, int ndex)
+{
+    uint64_t t0 = dex_mono_ms();
+    dex_prepared *prep = calloc(ndex, sizeof(*prep));
+    bool *ok = calloc(ndex, sizeof(*ok));
+    uint8_t **bytes = calloc(ndex, sizeof(*bytes));
+    if (!prep || !ok || !bytes) { free(prep); free(ok); free(bytes); return false; }
+    int nworkers = ndex < 4 ? ndex : 4;
+    pthread_t th[4]; dex_worker wk[4]; bool spawned[4] = { false, false, false, false };
+    for (int k = 0; k < nworkers; k++) {
+        wk[k] = (dex_worker){ path, k + 1, nworkers, ndex, prep, ok, bytes };
+        spawned[k] = pthread_create(&th[k], NULL, dex_worker_run, &wk[k]) == 0;
+        if (!spawned[k]) dex_worker_run(&wk[k]);
+    }
+    for (int k = 0; k < nworkers; k++) if (spawned[k]) pthread_join(th[k], NULL);
+    bool any = false;
+    long total_classes = 0;
+    pthread_rwlock_wrlock(&g_cdef_lock);
+    for (int i = 0; i < ndex; i++) {
+        if (!ok[i]) continue;
+        int added = dex_merge_locked(&prep[i]);
+        if (added < 0) { dex_prepared_free(&prep[i]); free(bytes[i]); continue; }
+        total_classes += prep[i].d->ncls;
+        tl_log_line("dvm: %s: %u classes (%d new) in %llums", prep[i].d->name, prep[i].d->ncls, added,
+                    (unsigned long long)prep[i].parse_ms);
+        any = true;
+    }
+    pthread_rwlock_unlock(&g_cdef_lock);
+    tl_log_line("dvm: %s: %d dexes, %ld classes indexed in %llums (parallel)", path, ndex, total_classes,
+                (unsigned long long)(dex_mono_ms() - t0));
+    free(prep); free(ok); free(bytes);
+    return any;
 }
 
 /* Every classes*.dex in a jar/APK, or a plain .dex file. The data is kept for the life of the process. */
@@ -260,6 +398,22 @@ static bool open_path(const char *path)
     }
     tl_zip z; char err[160];
     if (!tl_zip_open(&z, path, err, sizeof(err))) { tl_log_line("dvm: %s: %s", path, err); return false; }
+    /* Count the dexes first: an app with several (WeChat has 15, 229k
+     * classes) indexes them in parallel (1.0.42) -- each worker opens its
+     * own zip handle on the same file, extracts and parses its share off
+     * the lock, and the merge publishes in dex order. Boot jars keep the
+     * mapped, sequential path below. */
+    int ndex = 0;
+    for (int i = 1; i < 100; i++) {
+        char name[32];
+        if (i == 1) snprintf(name, sizeof(name), "classes.dex"); else snprintf(name, sizeof(name), "classes%d.dex", i);
+        if (!tl_zip_find(&z, name)) break;
+        ndex = i;
+    }
+    if (ndex >= 4 && g_nboot_dex >= 0 && g_add_ns == 0) {
+        tl_zip_close(&z);
+        return dex_open_parallel(path, ndex);
+    }
     bool any = false, mapped = false;
     for (int i = 1; i < 100; i++) {
         char name[32];
@@ -877,15 +1031,21 @@ bool dvm_instance_of(jobj *o, tl_jclass *c) { return o && dvm_assignable(dvm_obj
 
 bool dvm_throw(const char *cls, const char *fmt, ...)
 {
+    char msg[600] = "";
+    if (fmt) { va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof(msg), fmt, ap); va_end(ap); }
     /* the four "the core does not have it" throws feed the gap summary;
-       pointer equality first (callers pass literals), strcmp as the truth */
+       pointer equality first (callers pass literals), strcmp as the truth.
+       The note carries the message (1.0.42): "ClassNotFoundException x20"
+       alone never said WHICH class was missing. */
     if (cls == "java/lang/NoSuchMethodError" || cls == "java/lang/NoSuchFieldError"
         || cls == "java/lang/ClassNotFoundException" || cls == "java/lang/NoClassDefFoundError"
         || !strcmp(cls, "java/lang/NoSuchMethodError") || !strcmp(cls, "java/lang/NoSuchFieldError")
-        || !strcmp(cls, "java/lang/ClassNotFoundException") || !strcmp(cls, "java/lang/NoClassDefFoundError"))
-        tl_gap_note("throw", cls, 0);
-    char msg[600] = "";
-    if (fmt) { va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof(msg), fmt, ap); va_end(ap); }
+        || !strcmp(cls, "java/lang/ClassNotFoundException") || !strcmp(cls, "java/lang/NoClassDefFoundError")) {
+        char note[640];
+        if (msg[0]) snprintf(note, sizeof(note), "%s: %s", cls, msg);
+        else snprintf(note, sizeof(note), "%s", cls);
+        tl_gap_note("throw", note, 0);
+    }
     tl_jclass *jc = dvm_class_named(cls);
     if (!jc) jc = tl_jni_class(cls);
     dvm_class *c = dvm_class_of(jc);
@@ -3115,8 +3275,9 @@ void tl_dvm_drop_app(void)
         cdef *head = atomic_load_explicit(&g_cdefs[b], memory_order_relaxed);
         cdef **pp = &head;
         while (*pp) {
+            /* entries live in their dex's arenas (1.0.42): unlink here, freed with the dex below */
             if ((*pp)->dex && !boot_dex((*pp)->dex)) {
-                cdef *c = *pp; *pp = c->next; free((void *)c->name); free(c);
+                cdef *c = *pp; *pp = c->next; c->next = NULL;
             } else pp = &(*pp)->next;
         }
         atomic_store_explicit(&g_cdefs[b], head, memory_order_release);
@@ -3125,6 +3286,7 @@ void tl_dvm_drop_app(void)
         dvm_dex *d = g_dex[i];
         if (!d) continue;
         free(d->mcache); free(d->fcache); free(d->tcache); free(d->scache);
+        free(d->defs_arena); free(d->names_arena);
         free((void *)d->b); free(d); g_dex[i] = NULL;
     }
     g_ndex = g_nboot_dex;

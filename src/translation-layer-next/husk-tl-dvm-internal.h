@@ -33,6 +33,8 @@ struct dvm_dex {
     jobj **scache;                  /* interned constant strings, by string_idx */
     struct proto_cache *pcache;     /* built "(...)R" signatures, by proto_idx, published as ONE pointer (1.0.32: the three-array publish let a CAS loser free arrays d->pshorty still pointed at) */
     char name[96];
+    void *defs_arena;               /* the cdef array + name buffer this dex's index entries live in (1.0.42) */
+    void *names_arena;
     int ns;                         /* 0: the boot class path and the app; else the namespace of a DexFile opened at run time */
     jobj *loader;                   /* a run-time dex: the class loader its classes were first defined through (Class.getClassLoader) */
 };

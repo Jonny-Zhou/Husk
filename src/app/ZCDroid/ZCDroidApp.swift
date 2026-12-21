@@ -474,6 +474,11 @@ final class ZCDroidModel: ObservableObject {
     /// A reload that arrived while a scan was in flight: run it when the scan lands
     /// instead of dropping it (the drop left the previous app starting).
     private var pendingReload: (reason: String, expectedPackage: String?)?
+    /// The package whose start() is in flight (waiting for JIT). A duplicate
+    /// reload for the same package (appear + openURL both fire on a cold
+    /// open) must not supersede it: the second start re-ran prepare and
+    /// claimed a second JIT region, and the first stood down (1.0.42).
+    private var startingPackage: String?
 
     init() {
         NotificationCenter.default.addObserver(forName: TLUnityUIView.appClosedItself, object: nil, queue: .main) { [weak self] _ in
@@ -854,6 +859,13 @@ final class ZCDroidModel: ObservableObject {
             HuskLog.log("zcdroid", "reload during scan; queued")
             return
         }
+        if let starting = startingPackage, expectedPackage == nil || expectedPackage == starting {
+            // The same app's start is already in flight (appear + openURL
+            // double-fire on a cold open): a second start would supersede
+            // the first and re-claim JIT. Let the in-flight one finish.
+            HuskLog.log("zcdroid", "duplicate reload for \(starting) while starting; ignoring")
+            return
+        }
 
         var launch: ZCDroidLaunch
         switch readLaunch() {
@@ -1080,6 +1092,7 @@ final class ZCDroidModel: ObservableObject {
         // makes its native loads fail and the app end within seconds. Wait
         // for the claim; on timeout refuse to start instead of crashing.
         phase = .scanning("正在等待 JIT…")
+        startingPackage = package
         // Launches are serialized by generation: a rapid switch (a second reload
         // while this one still waits for JIT) supersedes this start, whose task
         // then stands down instead of racing the newer launch into .running.
@@ -1091,6 +1104,7 @@ final class ZCDroidModel: ObservableObject {
                 HuskLog.log("zcdroid", "launch of \(package) superseded by a newer switch; standing down")
                 return
             }
+            self.startingPackage = nil
             HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) jitClaimed=\(claimed) jitMappingHeld=\(husk_ios_jit_mapping_held()) dataDir=\(dataDir) sharedStorage=\(sharedStorage)")
             guard claimed else {
                 self.fail("JIT 未就绪：等待约 40 秒仍未获得可执行内存，核心没有启动应用。\n\(ZCDroidJIT.lastFailureHint)\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
@@ -1104,6 +1118,7 @@ final class ZCDroidModel: ObservableObject {
     }
 
     func fail(_ message: String) {
+        startingPackage = nil
         HuskLog.log("zcdroid", "FAILED: \(message)")
         failureLog = Self.logTail()
         phase = .failed(message)

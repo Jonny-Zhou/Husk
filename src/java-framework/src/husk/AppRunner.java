@@ -122,6 +122,7 @@ public final class AppRunner {
         /* as RuntimeInit: there is always a default handler (apps wrap it and call through). Android's kills the app; this one
            reports the exception and lets the thread end, as Husk did before. */
         if (Thread.getDefaultUncaughtExceptionHandler() == null) Thread.setDefaultUncaughtExceptionHandler(new UncaughtLogger());
+        long tBoot = System.nanoTime();
         Manifest.read();
         installClassLoader();
         installComponentFactory();
@@ -134,6 +135,10 @@ public final class AppRunner {
             else app = appCls != null ? (Application) Class.forName(appCls, true, classLoader()).newInstance() : new Application();
         }
         catch (ClassNotFoundException e) { android.util.Log.w("Husk", "no application class " + appCls); app = new Application(); }
+        /* startup milestones (1.0.42): where the seconds before the first
+         * frame go -- application class load+clinit, attach+providers,
+         * onCreate, activity launch */
+        android.util.Log.i("Husk", "startup: application " + appCls + " created in " + (System.nanoTime() - tBoot) / 1000000 + "ms");
         sApp = app;
         android.app.ActivityThread.huskBind(app);
         Application.huskSet(app);
@@ -143,9 +148,11 @@ public final class AppRunner {
         if (base instanceof ContextImpl) ((ContextImpl) base).setOuterContext(app);
         app.huskAttach(base);
         installProviders(app);
+        android.util.Log.i("Husk", "startup: attach+providers done at " + (System.nanoTime() - tBoot) / 1000000 + "ms");
         Looper.setInputSink(AppRunner::deliver);
         applyInsets();
         app.onCreate();
+        android.util.Log.i("Husk", "startup: application onCreate done at " + (System.nanoTime() - tBoot) / 1000000 + "ms");
         /* as the system after boot: receivers in the manifest hear the device is up and the user is present, so WorkManager
            and the app's own start-up jobs run before the first activity */
         Broadcasts.send(app, new Intent(Intent.ACTION_BOOT_COMPLETED), true);
@@ -160,6 +167,7 @@ public final class AppRunner {
         main.setComponent(new ComponentName(Native.packageName(), startedAs));
         main.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         launch(activityClass, main, null, -1, launcher);
+        android.util.Log.i("Husk", "startup: launcher activity launched at " + (System.nanoTime() - tBoot) / 1000000 + "ms");
         Looper.loop();
     }
     public static Application application() { Application a = android.app.ActivityThread.currentActivityThread().huskInitialApplication(); return a != null ? a : sApp; }
