@@ -85,6 +85,8 @@ static int b_initgroups(const char *user, int group) { (void)user; (void)group; 
 static int b_tcattr(int fd, void *t) { (void)fd; (void)t; tl_set_guest_errno(25 /* ENOTTY */); return -1; }
 static int b_tcsetattr(int fd, int act, const void *t) { (void)fd; (void)act; (void)t; tl_set_guest_errno(25); return -1; }
 static int b_execl(const char *path) { (void)path; tl_set_guest_errno(38 /* ENOSYS */); return -1; }
+static int b_execlp(const char *file) { (void)file; tl_set_guest_errno(38 /* ENOSYS */); return -1; }
+static int b_execle(const char *path) { (void)path; tl_set_guest_errno(38 /* ENOSYS */); return -1; }
 static unsigned b_getgid(void) { return (unsigned)getgid(); }
 static unsigned b_umask(unsigned m) { return (unsigned)umask((mode_t)m); }
 static unsigned b_alarm(unsigned s) { (void)s; return 0; }
@@ -164,6 +166,17 @@ typedef struct { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks,
 static b_mallinfo_t b_mallinfo(void) { b_mallinfo_t m; memset(&m, 0, sizeof(m)); return m; }
 static size_t b_malloc_usable_size(void *p) { return p ? malloc_size(p) : 0; }
 
+/* jemalloc's extended API, as libraries built against it call it: the host allocator answers. */
+static void b_sdallocx(void *p, size_t s, int flags) { (void)s; (void)flags; free(p); }
+static size_t b_sallocx(void *p, int flags) { (void)flags; return p ? malloc_size(p) : 0; }
+static void *b_rallocx(void *p, size_t s, int flags) { (void)flags; return realloc(p, s); }
+static void *b_xallocx(void *p, size_t s, size_t extra, int flags) { (void)extra; (void)flags; return realloc(p, s); }
+static size_t b_nallocx(size_t s, int flags) { (void)flags; return s; }
+static int b_mallctl(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) { (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen; return 2; }
+static int b_mallctlnametomib(const char *name, size_t *mibp, size_t *miblenp) { (void)name; (void)mibp; (void)miblenp; return 2; }
+static int b_mallctlbymib(const size_t *mib, size_t miblen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) { (void)mib; (void)miblen; (void)oldp; (void)oldlenp; (void)newp; (void)newlen; return 2; }
+static void b_malloc_stats_print(void (*write_cb)(void *, const char *), void *cbopaque, const char *opts) { (void)write_cb; (void)cbopaque; (void)opts; }
+
 
 const tl_bionic_entry tl_tab_cxx[] = {
     TL_WRAP("getrlimit", b_getrlimit), TL_WRAP("setrlimit", b_setrlimit), TL_WRAP("getrusage", b_getrusage),
@@ -172,6 +185,8 @@ const tl_bionic_entry tl_tab_cxx[] = {
     TL_WRAP("pthread_attr_setschedparam", b_pthread_attr_setschedparam), TL_WRAP("pthread_gettid_np", b_pthread_gettid_np),
     TL_WRAP("__pthread_cleanup_push", b___pthread_cleanup_push), TL_WRAP("__pthread_cleanup_pop", b___pthread_cleanup_pop),
     TL_WRAP("mallinfo", b_mallinfo), TL_WRAP("malloc_usable_size", b_malloc_usable_size),
+    TL_WRAP("sdallocx", b_sdallocx), TL_WRAP("sallocx", b_sallocx), TL_WRAP("rallocx", b_rallocx), TL_WRAP("xallocx", b_xallocx), TL_WRAP("nallocx", b_nallocx),
+    TL_WRAP("mallctl", b_mallctl), TL_WRAP("mallctlnametomib", b_mallctlnametomib), TL_WRAP("mallctlbymib", b_mallctlbymib), TL_WRAP("malloc_stats_print", b_malloc_stats_print),
     TL_WRAP("_Znwm", b_new), TL_WRAP("_Znam", b_new), TL_WRAP("_ZnwmRKSt9nothrow_t", b_new_nothrow), TL_WRAP("_ZnamRKSt9nothrow_t", b_new_nothrow),
     TL_WRAP("_ZdlPv", b_delete), TL_WRAP("_ZdaPv", b_delete), TL_WRAP("_ZdlPvm", b_delete_sized), TL_WRAP("_ZdaPvm", b_delete_sized),
     TL_WRAP("_ZdlPvRKSt9nothrow_t", b_delete_sized), TL_WRAP("_ZdaPvRKSt9nothrow_t", b_delete_sized),
@@ -179,7 +194,7 @@ const tl_bionic_entry tl_tab_cxx[] = {
     TL_WRAP("__cxa_guard_acquire", b_cxa_guard_acquire), TL_WRAP("__cxa_guard_release", b_cxa_guard_release), TL_WRAP("__cxa_guard_abort", b_cxa_guard_abort),
     TL_DATA("__stack_chk_guard", &g_stack_chk_guard),
     TL_WRAP("getgid", b_getgid), TL_WRAP("setuid", b_setid), TL_WRAP("setgid", b_setid), TL_WRAP("initgroups", b_initgroups),
-    TL_WRAP("tcgetattr", b_tcattr), TL_WRAP("tcsetattr", b_tcsetattr), TL_WRAP("execl", b_execl),
+    TL_WRAP("tcgetattr", b_tcattr), TL_WRAP("tcsetattr", b_tcsetattr), TL_WRAP("execl", b_execl), TL_WRAP("execlp", b_execlp), TL_WRAP("execle", b_execle),
     TL_WRAP("umask", b_umask), TL_WRAP("alarm", b_alarm), TL_WRAP("mlock", b_mlock), TL_WRAP("kill", b_kill),
     TL_WRAP("sigprocmask", b_sigprocmask), TL_WRAP("sigprocmask64", b_sigprocmask),
     TL_DIRECT(sigsetjmp), TL_DIRECT(siglongjmp),

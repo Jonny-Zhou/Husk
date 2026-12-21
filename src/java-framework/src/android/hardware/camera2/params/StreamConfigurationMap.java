@@ -39,6 +39,17 @@ public final class StreamConfigurationMap {
         }
     }
     public int[] getOutputFormats() { return new int[] { ImageFormat.JPEG, ImageFormat.YUV_420_888, ImageFormat.PRIVATE }; }
+    public int[] getInputFormats() { return new int[] { ImageFormat.YUV_420_888 }; }
+    public Size[] getInputSizes(int format) {
+        if (format == ImageFormat.YUV_420_888 || format == ImageFormat.PRIVATE) return mSizes.toArray(new Size[0]);
+        return null;
+    }
+    public int[] getValidOutputFormatsForInput(int inputFormat) {
+        if (inputFormat == ImageFormat.YUV_420_888) return new int[] { ImageFormat.YUV_420_888, ImageFormat.JPEG };
+        if (inputFormat == ImageFormat.PRIVATE) return new int[] { ImageFormat.PRIVATE };
+        throw new IllegalArgumentException("input format " + inputFormat + " is not supported");
+    }
+    public boolean isInputSupportedFor(int format) { return getInputSizes(format) != null; }
     public Class<?>[] getOutputClasses() {
         return new Class<?>[] { SurfaceTexture.class, SurfaceHolder.class, android.media.ImageReader.class, MediaCodec.class, MediaRecorder.class };
     }

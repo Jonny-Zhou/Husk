@@ -79,6 +79,11 @@ public class CameraManager {
     }
     public java.util.Set<String> getConcurrentCameraIds() { return java.util.Collections.emptySet(); }
     public List<java.util.Set<String>> getConcurrentCameraIdsList() { return new ArrayList<>(); }
+    public boolean isConcurrentSessionConfigurationSupported(java.util.Map<String, android.hardware.camera2.params.SessionConfiguration> cameraIdAndSessionConfig) { return false; }
+    public CameraExtensionCharacteristics getCameraExtensionCharacteristics(String cameraId) throws CameraAccessException {
+        getCameraCharacteristics(cameraId);
+        return new CameraExtensionCharacteristics(husk.ContextImpl.app(), cameraId, new java.util.HashMap<>());
+    }
 
     public static abstract class AvailabilityCallback {
         public void onCameraAvailable(String cameraId) {}

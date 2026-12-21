@@ -220,11 +220,10 @@ const tl_bionic_entry tl_tab_ldbl[] = {
     TL_WRAP("timer_create", b_timer_create), TL_WRAP("timer_settime", b_timer_settime), TL_WRAP("timer_gettime", b_timer_gettime),
     TL_WRAP("timer_delete", b_timer_delete), TL_WRAP("timer_getoverrun", b_timer_getoverrun),
     TL_WRAP("siginterrupt", b_posix_ok), TL_WRAP("sigpending", b_sigpending),
-    TL_WRAP("ttyname_r", b_ttyname_r), TL_WRAP("hstrerror", b_hstrerror), TL_WRAP("getprotobyname", b_null_lookup),
+    TL_WRAP("ttyname_r", b_ttyname_r), TL_WRAP("hstrerror", b_hstrerror),
     TL_WRAP("getservbyport", b_null_lookup), TL_WRAP("getpwnam_r", b_getpwnam_r),
     TL_WRAP("posix_fadvise", b_posix_ok), TL_WRAP("posix_fallocate", b_posix_fallocate), TL_WRAP("posix_fallocate64", b_posix_fallocate),
     TL_WRAP("clock_settime", b_eperm), TL_WRAP("settimeofday", b_eperm), TL_WRAP("adjtime", b_eperm),
-    TL_WRAP("getgrgid_r", b_getgr_r), TL_WRAP("getgrnam_r", b_getgr_r),
      TL_WRAP("splice", b_splice), TL_WRAP("capget", b_capget), TL_WRAP("capset", b_eperm),
     TL_DIRECT(strtoimax), TL_DIRECT(strtoumax),
     TL_END

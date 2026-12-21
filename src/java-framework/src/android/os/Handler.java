@@ -4,11 +4,19 @@ public class Handler {
     public interface Callback { boolean handleMessage(Message msg); }
     final Looper mLooper;
     final Callback mCallback;
-    public Handler() { this(Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper(), null); }
-    public Handler(Callback cb) { this(Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper(), cb); }
-    public Handler(Looper l) { this(l, null); }
-    public Handler(Looper l, Callback cb) { mLooper = l; mCallback = cb; }
-    public static Handler createAsync(Looper l) { return new Handler(l); }
+    final MessageQueue mQueue;
+    final boolean mAsynchronous;
+    public Handler() { this(Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper(), null, false); }
+    public Handler(Callback cb) { this(Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper(), cb, false); }
+    public Handler(Looper l) { this(l, null, false); }
+    public Handler(Looper l, Callback cb) { this(l, cb, false); }
+    public Handler(Looper l, Callback cb, boolean async) {
+        mLooper = l;
+        mCallback = cb;
+        mQueue = l != null ? l.mQueue : null;
+        mAsynchronous = async;
+    }
+    public static Handler createAsync(Looper l) { return new Handler(l, null, true); }
     public final Looper getLooper() { return mLooper; }
     public void handleMessage(Message msg) {}
     public void dispatchMessage(Message msg) {
@@ -37,11 +45,10 @@ public class Handler {
     public final Message obtainMessage(int what, Object obj) { return Message.obtain(this, what, obj); }
     public final Message obtainMessage(int what, int a1, int a2) { return Message.obtain(this, what, a1, a2); }
     public final Message obtainMessage(int what, int a1, int a2, Object obj) { return Message.obtain(this, what, a1, a2, obj); }
-    public Handler(Callback cb, boolean async) { this(cb); }
-    public Handler(Looper l, Callback cb, boolean async) { this(l, cb); }
-    public Handler(Looper l, Callback cb, boolean async, boolean shared) { this(l, cb); }
-    public Handler(boolean async) { this(); }
-    public static Handler createAsync(Looper l, Callback cb) { return new Handler(l, cb); }
+    public Handler(Callback cb, boolean async) { this(Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper(), cb, async); }
+    public Handler(Looper l, Callback cb, boolean async, boolean shared) { this(l, cb, async); }
+    public Handler(boolean async) { this(Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper(), null, async); }
+    public static Handler createAsync(Looper l, Callback cb) { return new Handler(l, cb, true); }
     private static Handler sMain;
     public static synchronized Handler getMain() { if (sMain == null) sMain = new Handler(Looper.getMainLooper()); return sMain; }
     public static Handler mainIfNull(Handler h) { return h != null ? h : getMain(); }

@@ -325,6 +325,15 @@ public final class CameraCharacteristics extends CameraMetadata {
         return out;
     }
     public List<CaptureRequest.Key<?>> getAvailablePhysicalCameraRequestKeys() { return getAvailableCaptureRequestKeys(); }
+    public List<CaptureRequest.Key<?>> getAvailableSessionKeys() {
+        List<CaptureRequest.Key<?>> out = new ArrayList<>();
+        out.add(CaptureRequest.CONTROL_MODE); out.add(CaptureRequest.CONTROL_AF_MODE); out.add(CaptureRequest.CONTROL_AE_MODE);
+        out.add(CaptureRequest.CONTROL_AWB_MODE); out.add(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
+        out.add(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE); out.add(CaptureRequest.CONTROL_CAPTURE_INTENT);
+        out.add(CaptureRequest.STATISTICS_FACE_DETECT_MODE);
+        return out;
+    }
+    public List<Key<?>> getKeysNeedingPermission() { return new ArrayList<>(); }
     public List<Key<?>> getAvailableSessionCharacteristicsKeys() { return new ArrayList<>(); }
     public java.util.Set<String> getPhysicalCameraIds() { return java.util.Collections.emptySet(); }
     public CameraCharacteristics getPhysicalCameraCharacteristics(String physicalCameraId) { return this; }

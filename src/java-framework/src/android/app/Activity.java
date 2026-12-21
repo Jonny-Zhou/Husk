@@ -38,6 +38,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     private void fragmentHost(int state) { mFragmentHost = state; if (mFragments != null) mFragments.huskHostState(state); }
     private int mRequestedOrientation = -1;
     private husk.Manifest.Component mInfo;
+    private android.os.IBinder mToken;
 
     public Activity() { super(null, 0); }
 
@@ -60,6 +61,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         if (info != null && info.label != 0) { try { mTitle = getResources().getText(info.label); } catch (Exception e) {} }
         if (mTitle == null) mTitle = husk.AppRunner.appLabel(this);
         if (info != null && info.screenOrientation >= 0) mRequestedOrientation = info.screenOrientation;
+        mToken = ActivityThread.currentActivityThread().huskRegisterActivity(this);
     }
     /* API 29's pre / post lifecycle callbacks around each step: androidx.lifecycle's ReportFragment moves every ComponentActivity's
      * Lifecycle on them (ON_CREATE after onCreate, ON_PAUSE before onPause...), and Compose sets its content once that is CREATED */
@@ -161,6 +163,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         if (mLoaders != null) mLoaders.doDestroy();
         each(c -> c.onActivityPostDestroyed(this));
         if (mWindow != null) mWindow.huskDestroy();
+        ActivityThread.currentActivityThread().huskUnregisterActivity(this);
     }
     public final void huskBack() { onBackPressedHusk(); }
     public final boolean huskVisible() { return mWindow != null && mWindow.peekDecorView() != null && husk.ViewRoot.of(mWindow.peekDecorView()) != null; }
@@ -523,8 +526,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
             public void enableTaskLocaleOverride() {}
             public void finishActivityFromChild(android.app.Activity p0, int p1) {}
             public android.content.pm.ActivityInfo getActivityInfo() { return null; }
-            public android.app.ActivityThread getActivityThread() { return null; }
-            public android.os.IBinder getActivityToken() { return null; }
+            public android.app.ActivityThread getActivityThread() { return ActivityThread.currentActivityThread(); }
+            public android.os.IBinder getActivityToken() { return mToken; }
             public android.os.IBinder getAssistToken() { return null; }
             public android.view.autofill.AutofillManager.AutofillClient getAutofillClient() { return null; }
             public android.app.ComponentCaller getCaller() { return null; }

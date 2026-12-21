@@ -11,6 +11,10 @@ public class WVPluginManager {
     public static void registerPlugin(String name, Class<? extends WVApiPlugin> cls) {
         if (name != null && cls != null) sClasses.put(name, cls);
     }
+    public static void registerPlugin(String name, Class<? extends WVApiPlugin> cls, boolean createNow) {
+        registerPlugin(name, cls);
+        if (createNow && name != null) getPlugin(name);
+    }
     public static void registerPlugin(String name, WVApiPlugin plugin) {
         if (name != null && plugin != null) sInstances.put(name, plugin);
     }

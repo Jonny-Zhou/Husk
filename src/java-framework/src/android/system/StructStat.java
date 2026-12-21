@@ -12,6 +12,10 @@ public final class StructStat {
     public final StructTimespec st_atim;
     public final StructTimespec st_mtim;
     public final StructTimespec st_ctim;
+    /* The whole-second views libcore also exposes (apps compiled against them read the fields directly). */
+    public final long st_atime;
+    public final long st_mtime;
+    public final long st_ctime;
     public final long st_blksize;
     public final long st_blocks;
 
@@ -20,6 +24,9 @@ public final class StructStat {
                       long blksize, long blocks) {
         st_dev = dev; st_ino = ino; st_mode = mode; st_nlink = nlink; st_uid = uid; st_gid = gid;
         st_rdev = rdev; st_size = size; st_atim = atim; st_mtim = mtim; st_ctim = ctim;
+        st_atime = atim != null ? atim.tv_sec : 0;
+        st_mtime = mtim != null ? mtim.tv_sec : 0;
+        st_ctime = ctim != null ? ctim.tv_sec : 0;
         st_blksize = blksize; st_blocks = blocks;
     }
 

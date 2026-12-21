@@ -17,4 +17,17 @@ public final class MediaExtractorNative {
     public static native boolean seekTo(long h, long timeUs, int mode);
     public static native long duration(long h);
     public static native void release(long h);
+
+    /* ---- MediaMetadataRetriever support (same handle, same asset) ---- */
+
+    /** One metadata string by key ("title", "artist", "album", "albumArtist", "composer",
+     *  "author", "genre", "date", "track", "disc", "compilation", "location", "isDrm",
+     *  "colorStandard", "colorTransfer", "colorRange"), or null when the asset has none. */
+    public static native String metadata(long h, String key);
+    /** The embedded artwork's image bytes, or null. */
+    public static native byte[] artwork(long h);
+    /** A decoded video frame as ARGB pixels (row-major, upright); dims = {width, height}.
+     *  option is MediaMetadataRetriever's OPTION_*; maxW/maxH bound the size (0 = full).
+     *  Null when the asset has no video frame at that time. */
+    public static native int[] frameAtTime(long h, long timeUs, int option, int maxW, int maxH, int[] dims);
 }

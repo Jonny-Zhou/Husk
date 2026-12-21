@@ -217,6 +217,13 @@ void husk_gamepad_update(int slot, unsigned buttons, float lx, float ly, float r
 const char *husk_native_loaded_apk(void);
 /* Stop the current app and forget its libraries. User-facing Play does not switch games this way. */
 bool husk_native_unload(void);   /* false: the session could not be cleared (stuck guest thread); restart the process */
+/* Flush what the core itself buffers before the process goes away (1.0.41):
+ * SharedPreferences apply() writes still queued on the framework's writer
+ * (bounded inside flushAll), then sync() so completed guest writes are on
+ * disk before the host's staging writeback reads them. Guest file writes
+ * are direct write()s and need no core flush; a wedged guest can still
+ * block the DVM entry, so callers bound the wait. Safe with no session. */
+void husk_native_flush_for_exit(void);
 
 /* Whether the running game has no touch controls of its own and wants the on-screen controller (a PC game through DXVK). */
 bool husk_native_wants_controller(void);

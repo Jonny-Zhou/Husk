@@ -66,7 +66,21 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
     protected final void setAuthorities(String a) { mAuthority = a; }
     public final String getAuthority() { return mAuthority; }
     public final boolean isTemporary() { return false; }
-    public ContentProviderResult[] applyBatch(java.util.ArrayList<ContentProviderOperation> ops) throws OperationApplicationException { return new ContentProviderResult[0]; }
+    public ContentProviderResult[] applyBatch(java.util.ArrayList<ContentProviderOperation> ops) throws OperationApplicationException {
+        ContentProviderResult[] results = new ContentProviderResult[ops.size()];
+        int numSuccessful = 0;
+        for (int i = 0; i < ops.size(); i++) {
+            ContentProviderOperation op = ops.get(i);
+            try {
+                results[i] = op.apply(this, results, i);
+                numSuccessful++;
+            } catch (OperationApplicationException e) {
+                if (!op.isExceptionAllowed()) throw e;
+                results[i] = new ContentProviderResult(e);
+            }
+        }
+        return results;
+    }
     public void dump(java.io.FileDescriptor fd, java.io.PrintWriter w, String[] args) {}
     public final void restoreCallingIdentity(CallingIdentity token) {}
     public final CallingIdentity clearCallingIdentity() { return null; }

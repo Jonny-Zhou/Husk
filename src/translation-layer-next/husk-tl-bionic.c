@@ -160,6 +160,14 @@ void tl_set_surface_config(int orientation, int night)
 }
 int tl_surface_orientation(void) { return g_surface_orientation; }
 int tl_surface_night(void) { return g_surface_night; }
+static int g_surface_width, g_surface_height;
+void tl_set_surface_size(int width, int height)
+{
+    if (width > 0) g_surface_width = width;
+    if (height > 0) g_surface_height = height;
+}
+int tl_surface_width(void) { return g_surface_width; }
+int tl_surface_height(void) { return g_surface_height; }
 static double g_loc_lat, g_loc_lon, g_loc_acc;
 static long long g_loc_time;
 static int g_loc_have;
@@ -487,6 +495,25 @@ static void bionic_exit(int status)
     log_guest_frames(__builtin_frame_address(1));
     if (tl_guest_exit_hook) tl_guest_exit_hook(status);
     exit(status);
+}
+
+/* quick_exit: the at_quick_exit handlers run, the atexit ones do not. */
+static void (*g_quick_exit_handlers[32])(void);
+static int g_nquick_exit;
+static int bionic_at_quick_exit(void (*fn)(void))
+{
+    if (!fn || g_nquick_exit >= 32) return -1;
+    g_quick_exit_handlers[g_nquick_exit++] = fn;
+    return 0;
+}
+static void bionic_quick_exit(int status)
+{
+    char where[200];
+    describe_caller(__builtin_return_address(0), where, sizeof(where));
+    tl_log_line("bionic: quick_exit(%d) called from %s", status, where);
+    while (g_nquick_exit > 0) g_quick_exit_handlers[--g_nquick_exit]();
+    if (tl_guest_exit_hook) tl_guest_exit_hook(status);
+    _exit(status);
 }
 
 static void bionic___stack_chk_fail(void) { guest_abort("stack smashing detected"); }
@@ -908,6 +935,7 @@ const tl_bionic_entry tl_tab_core[] = {
     TL_WRAP("closelog", bionic_closelog),
     TL_WRAP("abort", bionic_abort),
     TL_WRAP("exit", bionic_exit),
+    TL_WRAP("quick_exit", bionic_quick_exit), TL_WRAP("at_quick_exit", bionic_at_quick_exit),
     TL_DIRECT(_exit), TL_DIRECT(_Exit),
     TL_WRAP("__stack_chk_fail", bionic___stack_chk_fail),
     TL_WRAP("__assert2", bionic___assert2),
@@ -970,7 +998,7 @@ const tl_bionic_entry tl_tab_core[] = {
 
 /* ----------------------------------------------------------------- lookup */
 
-static const tl_bionic_entry *const k_tables[] = { tl_tab_core, tl_tab_str, tl_tab_io, tl_tab_io2, tl_tab_str2, tl_tab_net, tl_tab_pthread, tl_tab_ndk, tl_tab_egl, tl_tab_cxx, tl_tab_opensles, tl_tab_sys, tl_tab_ldbl, tl_tab_jvm, tl_tab_art };
+static const tl_bionic_entry *const k_tables[] = { tl_tab_core, tl_tab_str, tl_tab_io, tl_tab_io2, tl_tab_str2, tl_tab_net, tl_tab_pthread, tl_tab_ndk, tl_tab_ndk_media, tl_tab_egl, tl_tab_cxx, tl_tab_opensles, tl_tab_sys, tl_tab_ldbl, tl_tab_jvm, tl_tab_art };
 
 typedef struct { const char *name; void *addr; } slot;
 static slot *g_slots;

@@ -54,8 +54,8 @@ static void emit(NSString *ev)
 {
     NSString *rid = response.notification.request.identifier;
     NSString *action = response.actionIdentifier;
-    if ([action isEqualToString:UNNotificationDefaultActionIdentifier]) emit([@"tap\t" stringByAppendingString:rid]);
-    else if ([action isEqualToString:UNNotificationDismissActionIdentifier]) emit([@"dismiss\t" stringByAppendingString:rid]);
+    if ([action isEqualToString:UNNotificationDefaultActionIdentifier]) emit(tl_nsappend(@"tap\t", rid));
+    else if ([action isEqualToString:UNNotificationDismissActionIdentifier]) emit(tl_nsappend(@"dismiss\t", rid));
     else if ([action hasPrefix:@"act"]) emit([NSString stringWithFormat:@"action\t%@\t%@", rid, [action substringFromIndex:3]]);
     completionHandler();
 }
@@ -102,10 +102,10 @@ NAT(N_post)
     (void)self;
     const char *idc = tl_jni_string(a[0].l);
     if (!idc) return true;
-    NSString *rid = [NSString stringWithUTF8String:idc];
-    NSString *title = a[1].l ? [NSString stringWithUTF8String:tl_jni_string(a[1].l) ?: ""] : @"";
-    NSString *text = a[2].l ? [NSString stringWithUTF8String:tl_jni_string(a[2].l) ?: ""] : @"";
-    NSString *sub = a[3].l ? [NSString stringWithUTF8String:tl_jni_string(a[3].l) ?: ""] : @"";
+    NSString *rid = tl_nsstring(idc);
+    NSString *title = a[1].l ? tl_nsstring(tl_jni_string(a[1].l)) : @"";
+    NSString *text = a[2].l ? tl_nsstring(tl_jni_string(a[2].l)) : @"";
+    NSString *sub = a[3].l ? tl_nsstring(tl_jni_string(a[3].l)) : @"";
     bool sound = a[4].z, passive = a[5].z;
     jobj *titles = a[6].l;
     jobj *fg = a[7].l;
@@ -123,11 +123,11 @@ NAT(N_post)
             const char *t = tl_jni_string(titles->oarr.v[i]);
             bool fore = fg && i < fg->arr.len && ((uint8_t *)fg->arr.data)[i];
             [actions addObject:[UNNotificationAction actionWithIdentifier:[NSString stringWithFormat:@"act%u", i]
-                                                                     title:t ? [NSString stringWithUTF8String:t] : @""
+                                                                     title:t ? tl_nsstring(t) : @""
                                                                    options:fore ? UNNotificationActionOptionForeground : UNNotificationActionOptionNone]];
         }
     }
-    NSString *catId = [@"husk-" stringByAppendingString:rid];
+    NSString *catId = tl_nsappend(@"husk-", rid);
     content.categoryIdentifier = catId;
     UNNotificationCategory *cat = [UNNotificationCategory categoryWithIdentifier:catId
                                                                          actions:actions
@@ -152,7 +152,7 @@ NAT(N_cancel)
     (void)self;
     const char *idc = tl_jni_string(a[0].l);
     if (!idc) return true;
-    NSString *rid = [NSString stringWithUTF8String:idc];
+    NSString *rid = tl_nsstring(idc);
     [center() removeDeliveredNotificationsWithIdentifiers:@[ rid ]];
     [center() removePendingNotificationRequestsWithIdentifiers:@[ rid ]];
     return true;

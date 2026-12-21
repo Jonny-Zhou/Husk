@@ -22,6 +22,7 @@ public final class OutputConfiguration implements android.os.Parcelable {
     private int mRotation = ROTATION_0;
     private int mTimestampBase = TIMESTAMP_BASE_DEFAULT;
     private long mStreamUseCase;
+    private long mDynamicRangeProfile = 1L;   /* DynamicRangeProfiles.STANDARD */
 
     public OutputConfiguration(Surface surface) { this(SURFACE_GROUP_ID_NONE, surface); }
     public OutputConfiguration(int surfaceGroupId, Surface surface) {
@@ -62,6 +63,9 @@ public final class OutputConfiguration implements android.os.Parcelable {
     public int getTimestampBase() { return mTimestampBase; }
     public void setStreamUseCase(long streamUseCase) { mStreamUseCase = streamUseCase; }
     public long getStreamUseCase() { return mStreamUseCase; }
+    public void setDynamicRangeProfile(long dynamicRangeProfile) { mDynamicRangeProfile = dynamicRangeProfile; }
+    public long getDynamicRangeProfile() { return mDynamicRangeProfile; }
+    public int getMaxSharedSurfaceCount() { return 1; }
     public void setPhysicalCameraId(String physicalCameraId) {}
     public String getPhysicalCameraId() { return null; }
     public void setDataSpace(int dataSpace) {}

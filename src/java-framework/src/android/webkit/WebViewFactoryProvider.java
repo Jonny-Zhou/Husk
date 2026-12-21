@@ -8,6 +8,9 @@ public interface WebViewFactoryProvider {
     PacProcessor getPacProcessor();
     ServiceWorkerController getServiceWorkerController();
     WebViewDatabase getWebViewDatabase();
+    WebViewDatabase getWebViewDatabase(android.content.Context context);
+    WebStorage getWebStorage();
+    ClassLoader getWebViewClassLoader();
     WebIconDatabase getWebIconDatabase();
     TokenBindingService getTokenBindingService();
     TracingController getTracingController();

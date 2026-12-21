@@ -11,6 +11,10 @@
 //       "dataDir": "/…/Android/data/com.example.app",  (ZC 2.0.0.57+: absolute,
 //         the app's data root beside Data/Application; older hosts wrote the
 //         relative "ZCModules/ZCDroid/Apps/com.example.app/data")
+//       "sharedStorageDir": "/…/Android/Shared Storage",  (optional, core
+//         1.0.41+: the /sdcard shared root; absent, the core derives
+//         Android/Shared Storage beside Android/data and falls back to
+//         its container Documents/Shared Storage when unreachable)
 //       "displayName": "Example",                       (optional, loading screen)
 //       "iconPath": "ZCModules/ZCDroid/Apps/com.example.app/icon.png",  (optional)
 //       "edgeBack": false,                              (optional; ignored since 1.0.8, gesture removed)
@@ -25,7 +29,10 @@
 //   screen (no engine start, no state written) instead of crashing or
 //   silently misbehaving. See ZCDroidCompat.
 //   apkFiles/dataDir are relative to Documents and are resolved exactly as
-//   given — no staging prefix is added by the core.
+//   given — no staging prefix is added by the core. A named path the guest
+//   sandbox cannot reach falls back to the staging copy the host prepared
+//   in the core container (APK since 1.0.40; dataDir/sharedStorageDir
+//   since 1.0.41), never to a guessed prefix on the named path itself.
 //   zcdroid://run?package=com.example.app   (re-reads the JSON above)
 // The JSON is read on appear and on openURL. Paths that are already absolute are
 // used as they are. One process runs one app (the native runtime is a process
@@ -233,6 +240,11 @@ struct ZCDroidLaunch: Decodable {
     var package: String?
     var apkFiles: [String]?
     var dataDir: String?
+    /// Optional (core 1.0.41+): the /sdcard shared-storage root
+    /// (Android/Shared Storage in the ZC 2.0.0.57+ layout), absolute
+    /// or relative to Documents like the other paths. Absent, the
+    /// core derives it beside Android/data; see resolveSharedStorage.
+    var sharedStorageDir: String?
     /// Optional (ZC 2.0.0.27+): the APK's display name and its icon (PNG,
     /// relative to Documents like the other paths), for the loading screen.
     /// Absent on older hosts — the core falls back to ZC Droid branding.
@@ -267,7 +279,7 @@ struct ZCDroidLaunch: Decodable {
     var mismatchedFields: [String] = []
 
     private enum CodingKeys: String, CodingKey {
-        case package, apkFiles, dataDir, displayName, iconPath, edgeBack
+        case package, apkFiles, dataDir, sharedStorageDir, displayName, iconPath, edgeBack
         case locale, appearance, contractVersion, hostVersion, minCoreVersion, fontScale, mode
     }
 
@@ -286,6 +298,7 @@ struct ZCDroidLaunch: Decodable {
         package = field(String.self, .package)
         apkFiles = field([String].self, .apkFiles)
         dataDir = field(String.self, .dataDir)
+        sharedStorageDir = field(String.self, .sharedStorageDir)
         displayName = field(String.self, .displayName)
         iconPath = field(String.self, .iconPath)
         edgeBack = field(Bool.self, .edgeBack)
@@ -426,6 +439,10 @@ struct ZCDroidRunSpec {
     var package: String
     var apkPaths: [String]
     var dataDir: String
+    /// The /sdcard shared root resolved for this launch (1.0.41):
+    /// Android/Shared Storage when reachable, else the container's
+    /// Documents/Shared Storage. Handed to the native side at launch.
+    var sharedStorage: String
     var engine: TLNativeEngine
     var portrait: Bool
     var edgeBack: Bool
@@ -499,6 +516,198 @@ final class ZCDroidModel: ObservableObject {
     /// One package's Android data folder (1.0.39).
     nonisolated static func androidDataDir(package: String) -> URL {
         androidDataRoot.appendingPathComponent(package, isDirectory: true)
+    }
+
+    /// The /sdcard shared root in the host layout (1.0.41):
+    /// Android/Shared Storage, beside Android/Apps and
+    /// Android/data. The pre-1.0.41 core always used its own
+    /// container Documents/Shared Storage, so shared files never
+    /// reached the host's permanent home and only the host's
+    /// staging writeback could move them.
+    nonisolated static var androidSharedStorageRoot: URL {
+        androidRoot.appendingPathComponent("Shared Storage", isDirectory: true)
+    }
+
+    /// The container fallback for shared storage: where cores
+    /// before 1.0.41 kept it, and where it stays when the host
+    /// root is unreachable from the guest sandbox.
+    nonisolated static var containerSharedStorage: URL {
+        documents.appendingPathComponent("Shared Storage", isDirectory: true)
+    }
+
+    /// Whether a directory can actually serve as a data root:
+    /// it exists (created if needed) and the sandbox lets the
+    /// core write in it. Creation alone is not proof -- a named
+    /// path outside the guest's reach can exist yet refuse
+    /// writes, which the engine would only discover mid-run.
+    nonisolated static func probeWritableDir(_ path: String) -> Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: path, isDirectory: &isDir) {
+            return isDir.boolValue && fm.isWritableFile(atPath: path)
+        }
+        do {
+            try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
+        } catch {
+            return false
+        }
+        return fm.isWritableFile(atPath: path)
+    }
+
+    /// The staging data root in the core container: the copy
+    /// the host stages when a named Android/data path is out
+    /// of the guest sandbox's reach, and writes back to the
+    /// permanent home when the core stops. Its internal layout
+    /// matches Android/data/<pkg> (files/, cache/, sdcard/
+    /// directly under the root), so the writeback is a plain
+    /// tree copy either way.
+    nonisolated static func stagingDataDir(package: String) -> URL {
+        let safe = package.isEmpty ? "app" : package
+        return documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(safe)/data", isDirectory: true)
+    }
+
+    /// Resolve the data root for one launch (1.0.41). The
+    /// host's named dataDir wins when it is actually writable;
+    /// a named path the sandbox cannot reach falls back to the
+    /// staging copy the host prepared -- the staging root
+    /// itself, whose layout the writeback expects. Cores up to
+    /// 1.0.40 fell back to data/<engine-folder> instead, which
+    /// missed a host-staged copy sitting at the staging root
+    /// and split one app's data across two layouts; the
+    /// engine-folder copy is still honoured when it is the
+    /// only data present (a 1.0.40 fallback run wrote there).
+    nonisolated static func resolveDataDir(named: String?, package: String, engine: TLNativeEngine) -> String {
+        if let named, !named.isEmpty {
+            let resolved = resolve(named)
+            if probeWritableDir(resolved) { return resolved }
+            HuskLog.log("zcdroid", "dataDir named path unreachable or unwritable: \(resolved); falling back to staging")
+        } else if FileManager.default.fileExists(atPath: androidDataDir(package: package).path),
+                  probeWritableDir(androidDataDir(package: package).path) {
+            // No dataDir in the launch file, but ZC 2.0.0.57 already
+            // migrated this app's data to Android/data/<pkg>: run on
+            // it, never on a fresh folder that would read as data loss.
+            // Existence first: probing creates, and a legacy host that
+            // never had the Android layout must not gain one from here.
+            HuskLog.log("zcdroid", "dataDir absent; using migrated Android/data/\(package)")
+            return androidDataDir(package: package).path
+        }
+        let staging = stagingDataDir(package: package)
+        let engineDir = staging.appendingPathComponent(tlDataFolder(engine), isDirectory: true)
+        let fm = FileManager.default
+        let stagingHasData = ["files", "cache", "sdcard", "shared_prefs", "databases", "lib"]
+            .contains { fm.fileExists(atPath: staging.appendingPathComponent($0).path) }
+        if stagingHasData || !fm.fileExists(atPath: engineDir.path) {
+            HuskLog.log("zcdroid", "dataDir fallback -> \(staging.path)")
+            _ = probeWritableDir(staging.path)
+            return staging.path
+        }
+        HuskLog.log("zcdroid", "dataDir fallback -> \(engineDir.path) (pre-1.0.41 engine-folder data)")
+        _ = probeWritableDir(engineDir.path)
+        return engineDir.path
+    }
+
+    /// Resolve the /sdcard shared root for one launch (1.0.41).
+    /// Order: the host's named sharedStorageDir, the derived
+    /// Android/Shared Storage, the container fallback. A root
+    /// only counts when the sandbox can write in it; the
+    /// native /sdcard mapping (Android/data and Android/obb
+    /// stay in the app's own dataDir) is unchanged -- only the
+    /// shared area's home moves to the host layout.
+    nonisolated static func resolveSharedStorage(named: String?) -> String {
+        if let named, !named.isEmpty {
+            let resolved = resolve(named)
+            if probeWritableDir(resolved) {
+                HuskLog.log("zcdroid", "sharedStorage: \(resolved) (named in launch.json)")
+                adoptLegacySharedStorage(into: resolved)
+                return resolved
+            }
+            HuskLog.log("zcdroid", "sharedStorage named path unreachable or unwritable: \(resolved); deriving")
+        }
+        let derived = androidSharedStorageRoot.path
+        // The derived root only counts on a host that has the
+        // Android layout (its Apps or data root already exists):
+        // probing creates, and a pre-.57 host must not gain an
+        // Android folder it does not know from a core guess.
+        let hostLayoutPresent = FileManager.default.fileExists(atPath: androidAppsRoot.path)
+            || FileManager.default.fileExists(atPath: androidDataRoot.path)
+        if hostLayoutPresent, probeWritableDir(derived) {
+            HuskLog.log("zcdroid", "sharedStorage: \(derived) (Android/Shared Storage)")
+            adoptLegacySharedStorage(into: derived)
+            return derived
+        }
+        let fallback = containerSharedStorage.path
+        HuskLog.log("zcdroid", "sharedStorage: \(fallback) (container fallback; host root unreachable)")
+        _ = probeWritableDir(fallback)
+        return fallback
+    }
+
+    /// Move shared files a pre-1.0.41 core left in the
+    /// container's Documents/Shared Storage into the host
+    /// root, so the relocation strands nothing even when the
+    /// host's own batch migration has not run yet. Top-level
+    /// entries only, and only ones the host root lacks: an
+    /// entry present in both stays put for the host's
+    /// writeback to reconcile, and nothing is overwritten or
+    /// deleted. Same volume, so each move is a rename.
+    nonisolated static func adoptLegacySharedStorage(into root: String) {
+        let fm = FileManager.default
+        let legacy = containerSharedStorage.path
+        guard legacy != root, fm.fileExists(atPath: legacy) else { return }
+        let entries = (try? fm.contentsOfDirectory(atPath: legacy)) ?? []
+        var moved = 0
+        for name in entries where !name.hasPrefix(".") {
+            let dest = (root as NSString).appendingPathComponent(name)
+            guard !fm.fileExists(atPath: dest) else { continue }
+            do {
+                try fm.moveItem(atPath: (legacy as NSString).appendingPathComponent(name), toPath: dest)
+                moved += 1
+            } catch {
+                HuskLog.log("zcdroid", "sharedStorage adopt: \(name) not moved (\(error.localizedDescription))")
+            }
+        }
+        if moved > 0 { HuskLog.log("zcdroid", "sharedStorage adopt: \(moved) legacy entr\(moved == 1 ? "y" : "ies") moved to \(root)") }
+    }
+
+    /// The APK inside one package's Android/Apps shell
+    /// (1.0.41): shells are *.app folders whose name need not
+    /// be the package, so the package reads from the shell's
+    /// LCAppInfo.plist, as the settings page lists them. The
+    /// 1.0.40 fallback only tried <package>/base.apk under the
+    /// root and missed every shell whose folder name differs.
+    nonisolated static func shellApk(package: String, name: String) -> String? {
+        let fm = FileManager.default
+        for root in [androidAppsRoot, documents.appendingPathComponent("Android/Apps", isDirectory: true)] {
+            let shells = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+            for shell in shells where shell.pathExtension == "app" {
+                let info = NSDictionary(contentsOf: shell.appendingPathComponent("LCAppInfo.plist"))
+                guard info?["apkPackage"] as? String == package else { continue }
+                for candidate in [shell.appendingPathComponent(name), shell.appendingPathComponent("base.apk")] {
+                    if fm.fileExists(atPath: candidate.path) { return candidate.path }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Flush core-buffered guest data (1.0.41): the deliberate
+    /// _exit paths flush inside HuskLog.markCleanExit, the one
+    /// chokepoint they all pass; this entry is for the
+    /// background transition, where the process lives on but
+    /// the host may kill it next. Bounded at 2.5 s -- a wedged
+    /// guest must not hold the transition open (the native
+    /// flush waits 2 s internally; the semaphore covers a DVM
+    /// entry blocked by stuck guest code).
+    nonisolated static func flushGuestData(reason: String) {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            husk_native_flush_for_exit()
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 2.5) == .timedOut {
+            HuskLog.log("zcdroid", "flush (\(reason)) timed out at 2.5s; continuing")
+        } else {
+            HuskLog.log("zcdroid", "flush (\(reason)) done")
+        }
     }
 
     /// Scan-cache helpers (1.0.29). The cache file lives with the core's
@@ -581,7 +790,7 @@ final class ZCDroidModel: ObservableObject {
     }
 
     /// A launch-JSON path: absolute paths stand, relative ones hang off Documents.
-    static func resolve(_ path: String) -> String {
+    nonisolated static func resolve(_ path: String) -> String {
         path.hasPrefix("/") ? path : documents.appendingPathComponent(path).path
     }
 
@@ -705,6 +914,12 @@ final class ZCDroidModel: ObservableObject {
             if let hit = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
                 HuskLog.log("zcdroid", "apk staging fallback: \(apkPaths[i]) -> \(hit)")
                 apkPaths[i] = hit
+            } else if let shellHit = Self.shellApk(package: package, name: name) {
+                // The Android/Apps shell (1.0.41): the named path
+                // pointed into a shell the sandbox cannot reach,
+                // or the shell folder is not named by package.
+                HuskLog.log("zcdroid", "apk staging fallback (shell): \(apkPaths[i]) -> \(shellHit)")
+                apkPaths[i] = shellHit
             }
         }
         for path in apkPaths where !FileManager.default.fileExists(atPath: path) {
@@ -715,9 +930,23 @@ final class ZCDroidModel: ObservableObject {
         // never paints this launch with stale colors before the app's
         // first bar report rewrites it.
         try? FileManager.default.removeItem(at: Self.documents.appendingPathComponent("ZCModules/ZCDroid/bar-colors.json"))
-        HuskLog.log("zcdroid", "launch: package=\(package) apks=\(apkPaths) dataDir=\(launch.dataDir ?? "-")")
+        HuskLog.log("zcdroid", "launch: package=\(package) apks=\(apkPaths) dataDir=\(launch.dataDir ?? "-") sharedStorageDir=\(launch.sharedStorageDir ?? "-")")
         appDisplayName = launch.displayName
         appIcon = launch.iconPath.flatMap { UIImage(contentsOfFile: Self.resolve($0)) }
+        if appIcon == nil {
+            // The named icon sits with the APK the fallback just
+            // resolved (staging icon.png, or the shell's home
+            // screen icon): a loading screen with the app's own
+            // icon beats core branding when the named path is
+            // out of reach (1.0.41).
+            let besideApk = (apkPaths[0] as NSString).deletingLastPathComponent
+            for name in ["icon.png", "LCAppHomeScreenIconLight.png"] {
+                if let image = UIImage(contentsOfFile: (besideApk as NSString).appendingPathComponent(name)) {
+                    appIcon = image
+                    break
+                }
+            }
+        }
 
         scanning = true
         phase = .scanning("正在识别应用…")
@@ -733,7 +962,7 @@ final class ZCDroidModel: ObservableObject {
             HuskLog.bootStage("scan-done")
             scanning = false
             let report = try? JSONDecoder().decode(TLReport.self, from: Data(cached.utf8))
-            start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: false, locale: launch.locale, appearance: launch.appearance, fontScale: launch.fontScale)
+            start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, sharedStorageRel: launch.sharedStorageDir, edgeBack: false, locale: launch.locale, appearance: launch.appearance, fontScale: launch.fontScale)
             return
         }
         Task.detached(priority: .userInitiated) {
@@ -752,7 +981,7 @@ final class ZCDroidModel: ObservableObject {
                         return
                     }
                 }
-                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, edgeBack: false, locale: launch.locale, appearance: launch.appearance, fontScale: launch.fontScale)
+                self.start(report: report, package: package, apkPaths: apkPaths, dataDirRel: dataDirRel, sharedStorageRel: launch.sharedStorageDir, edgeBack: false, locale: launch.locale, appearance: launch.appearance, fontScale: launch.fontScale)
             }
         }
     }
@@ -794,7 +1023,7 @@ final class ZCDroidModel: ObservableObject {
         return .missing
     }
 
-    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?, edgeBack: Bool, locale: String?, appearance: String?, fontScale: Double?) {
+    private func start(report: TLReport?, package: String, apkPaths: [String], dataDirRel: String?, sharedStorageRel: String?, edgeBack: Bool, locale: String?, appearance: String?, fontScale: Double?) {
         guard let report else {
             fail("应用识别失败：扫描结果无法解析。详情见日志。")
             return
@@ -814,32 +1043,14 @@ final class ZCDroidModel: ObservableObject {
         }
         let firstApk = apkPaths[0]
         let portrait = tlDrawsPortrait(engine: engine, apk: firstApk)
-        var dataDir: String
-        if let dataDirRel, !dataDirRel.isEmpty {
-            // ZC's dataDir is authoritative and used exactly as given
-            // (ZC 2.0.0.57+: the absolute Data/Android/<pkg>; ZC .25:
-            // ZCModules/ZCDroid/Apps/<pkg>/data, relative to Documents).
-            dataDir = Self.resolve(dataDirRel)
-        } else if FileManager.default.fileExists(atPath: Self.androidDataDir(package: package).path) {
-            // No dataDir in the launch file, but ZC 2.0.0.57 already
-            // migrated this app's data to Data/Android/<pkg>: run on
-            // it, never on a fresh folder that would read as data loss.
-            dataDir = Self.androidDataDir(package: package).path
-            HuskLog.log("zcdroid", "dataDir absent; using migrated Data/Android/\(package)")
-        } else {
-            // No dataDir in the launch file (legacy writers): keep the data
-            // beside the staged APKs under the .25 layout, per engine.
-            let safe = package.isEmpty ? "app" : package
-            dataDir = Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(safe)/data/\(tlDataFolder(engine))", isDirectory: true).path
-        }
-        if (try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)) == nil {
-            // Named dataDir unreachable from the guest sandbox: keep the
-            // app running on the core-container data folder.
-            let safe = package.isEmpty ? "app" : package
-            dataDir = Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(safe)/data/\(tlDataFolder(engine))", isDirectory: true).path
-            HuskLog.log("zcdroid", "dataDir fallback -> \(dataDir)")
-            try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
-        }
+        // Data and shared roots (1.0.41): the host's named paths
+        // win when the sandbox can write in them; unreachable
+        // named paths fall back to the staging copy the host
+        // prepared (data) or the container folder (shared), so
+        // the app runs on the same layout the host's stop-time
+        // writeback reads. See resolveDataDir/resolveSharedStorage.
+        let dataDir = Self.resolveDataDir(named: dataDirRel, package: package, engine: engine)
+        let sharedStorage = Self.resolveSharedStorage(named: sharedStorageRel)
         // Runtime prepare (1.0.29): with the engine known to be Java, boot
         // the Dalvik runtime now, in parallel with the JIT claim below --
         // DEX indexing and core linking need no executable memory, and
@@ -880,14 +1091,14 @@ final class ZCDroidModel: ObservableObject {
                 HuskLog.log("zcdroid", "launch of \(package) superseded by a newer switch; standing down")
                 return
             }
-            HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) jitClaimed=\(claimed) jitMappingHeld=\(husk_ios_jit_mapping_held()) dataDir=\(dataDir)")
+            HuskLog.log("zcdroid", "starting \(package) engine=\(tlEngineName(engine)) portrait=\(portrait) jitClaimed=\(claimed) jitMappingHeld=\(husk_ios_jit_mapping_held()) dataDir=\(dataDir) sharedStorage=\(sharedStorage)")
             guard claimed else {
                 self.fail("JIT 未就绪：等待约 40 秒仍未获得可执行内存，核心没有启动应用。\n\(ZCDroidJIT.lastFailureHint)\n请确认 ZC 的 StikJIT 已启用，然后关闭窗口重新打开。")
                 return
             }
             HuskLog.bootStage("engine-running")
             self.phase = .running(ZCDroidRunSpec(package: package, apkPaths: apkPaths,
-                                                 dataDir: dataDir, engine: engine, portrait: portrait, edgeBack: edgeBack,
+                                                 dataDir: dataDir, sharedStorage: sharedStorage, engine: engine, portrait: portrait, edgeBack: edgeBack,
                                                  locale: locale, appearance: appearance))
         }
     }
@@ -1037,7 +1248,7 @@ struct ZCDroidRunView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             TLUnityScreen(apk: spec.apkPaths[0], extraApks: Array(spec.apkPaths.dropFirst()),
-                          dataDir: spec.dataDir, engine: spec.engine, portrait: spec.portrait,
+                          dataDir: spec.dataDir, sharedStorage: spec.sharedStorage, engine: spec.engine, portrait: spec.portrait,
                           scale: UIScreen.main.scale, windowed: true, edgeBack: spec.edgeBack,
                           locale: spec.locale, appearance: spec.appearance)
                 .ignoresSafeArea()

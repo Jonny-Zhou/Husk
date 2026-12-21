@@ -6,8 +6,11 @@ import Darwin
 
 /// Android apps without booting Android: the translation layer's shared pieces.
 enum TranslationLayer {
-    /// What games see as Android's shared storage (/sdcard, outside their own Android/data):
-    /// Documents/Shared Storage, as in Husk, so files ZC or the user put there are found.
+    /// The container fallback for Android's shared storage (/sdcard, outside
+    /// their own Android/data): Documents/Shared Storage, as in Husk. Since
+    /// 1.0.41 a launch resolves the host layout's Android/Shared Storage
+    /// first (ZCDroidModel.resolveSharedStorage) and lands here only when
+    /// that root is out of the guest sandbox's reach.
     static var sharedStorage: URL {
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Shared Storage", isDirectory: true)

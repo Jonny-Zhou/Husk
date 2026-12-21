@@ -147,7 +147,11 @@ public final class DecorView extends FrameLayout {
     // ---- insets: the decor keeps its content off the bars unless the app lays out under them
     @Override public WindowInsets dispatchApplyWindowInsets(WindowInsets in) {
         boolean fits = mWindow.huskDecorFits() && !mWindow.isFloating();
-        mInsetLeft = in.getSystemWindowInsetLeft(); mInsetTop = mWindow.huskFullscreen() ? 0 : in.getSystemWindowInsetTop();
+        /* FLAG_FULLSCREEN does not clear the top margin either (1.0.41):
+           the host's status strip and the Dynamic Island stay over the
+           guest whatever the window flags say, so the margin follows the
+           inset like every other edge. */
+        mInsetLeft = in.getSystemWindowInsetLeft(); mInsetTop = in.getSystemWindowInsetTop();
         mInsetRight = in.getSystemWindowInsetRight(); mInsetBottom = in.getSystemWindowInsetBottom();
         if (fits) {
             if (mStack != null) {

@@ -559,6 +559,10 @@ bool husk_native_unload(void)
         return false;
     }
     if (!ok) { atomic_store(&A.state, HUSK_UNITY_FAILED); return false; }
+    /* The session is down and its preferences flushed (resetSession,
+     * 1.0.41): put completed guest writes on disk before the host
+     * writes the staging copy back or a fresh session reads it. */
+    sync();
     if (tl_dvm_running()) tl_dvm_drop_app();
     tl_ld_reset_session();
     A.nextra = 0;
@@ -587,6 +591,7 @@ static bool launch(int engine, const char *apk, const char *data_dir, void *meta
     snprintf(A.angle, sizeof(A.angle), "%s", angle_dylib);
     snprintf(A.ca, sizeof(A.ca), "%s", ca_bundle ? ca_bundle : "");
     A.layer = metal_layer; A.width = width; A.height = height;
+    tl_set_surface_size(width, height);
     if (!husk_unity_package_name(apk, A.package, sizeof(A.package))) snprintf(A.package, sizeof(A.package), "%s", engine == ENGINE_GAMEACTIVITY ? "com.mojang.minecraftpe" : engine == ENGINE_GTA ? "com.rockstargames.gtasa" : engine == ENGINE_UE4 ? "com.epicgames.ue4" : engine == ENGINE_SDL ? "com.sdl.game" : engine == ENGINE_COCOS ? "com.cocos.game" : engine == ENGINE_GODOT ? "com.godot.game" : engine == ENGINE_FLUTTER ? "com.flutter.app" : engine == ENGINE_GAMEMAKER ? "com.company.game" : engine == ENGINE_JAVA ? "com.java.app" : "com.unity.game");
     pthread_attr_t at;
     pthread_attr_init(&at);
@@ -691,7 +696,7 @@ void husk_java_set_night_mode(int night)
     g_java_night = night != 0;
     if (java_running()) tl_javaapp_set_night_mode(g_java_night);
 }
-void husk_java_resize(int width, int height) { if (java_running()) tl_javaapp_resize(width, height); }
+void husk_java_resize(int width, int height) { tl_set_surface_size(width, height); if (java_running()) tl_javaapp_resize(width, height); }
 void husk_java_set_rotation(int rotation) { tl_javaapp_set_rotation(rotation); }
 void husk_java_set_font_scale(float scale) { tl_javaapp_set_font_scale(scale); }
 int husk_java_ended(void) { bool tl_javaapp_ended(void); return tl_javaapp_ended() ? 1 : 0; }
@@ -775,6 +780,29 @@ void husk_native_set_system_files(const char *cacerts_dir, const char *fonts_roo
 void husk_ue4_set_vulkan(const char *dylib) { snprintf(A.vulkan, sizeof(A.vulkan), "%s", dylib ? dylib : ""); }
 void tl_set_shared_storage(const char *dir);
 void husk_native_set_shared_storage(const char *dir) { tl_set_shared_storage(dir); }
+
+/* Flush before exit (1.0.41): the host retires the core container's
+ * staging copy by writing it back to the permanent Android layout when
+ * the core stops, so what the core still holds in user space must land
+ * first. The one core-owned async buffer is SharedPreferences apply():
+ * its writer thread may not have run yet when the host closes the
+ * window. flushAll waits for that writer (2 s bound inside the
+ * framework); sync() then puts completed guest writes on disk. Guest
+ * writes themselves are direct write()s through the bionic shims --
+ * visible to the host's copy the moment they complete -- so nothing
+ * else needs flushing here. Called from the Swift exit paths (bounded
+ * by a semaphore there, in case a wedged guest blocks the DVM entry)
+ * and after a clean Java stop (tl_javaapp_stop). */
+void husk_native_flush_for_exit(void)
+{
+    if (atomic_load(&A.state) != HUSK_UNITY_IDLE && A.engine == ENGINE_JAVA
+        && tl_dvm_defines_class("android/content/HuskSharedPreferences")) {
+        jvalue r;
+        tl_dvm_call_static("android/content/HuskSharedPreferences", "flushAll", "()V", NULL, &r);
+        tl_log_line("native: flush for exit: shared preferences flushed");
+    }
+    sync();
+}
 
 void husk_native_add_package(const char *apk)
 {

@@ -28,6 +28,12 @@ public final class AppRunner {
 
     /** Another APK is about to start: forget this app's activities, loader and factory. */
     public static void resetSession() {
+        /* The stop path reaches here without an onPause (the pause queued by
+           the unload may never drain before the app thread ends), so flush
+           SharedPreferences apply() writes explicitly: the host writes the
+           staging data back to its permanent home once the core stops, and
+           a queued prefs write lost here reads as data loss there (1.0.41). */
+        android.content.HuskSharedPreferences.flushAll();
         sStack.clear();
         sApp = null;
         sHandler = null;

@@ -271,6 +271,17 @@ static int b_vasprintf(char **out, const char *fmt, tl_va_list *ap)
     return n;
 }
 static int b_vsscanf(const char *s, const char *fmt, tl_va_list *ap) { return tl_scan_string(s, fmt, ap); }
+static int b_vfscanf(void *f, const char *fmt, tl_va_list *ap)
+{
+    void *a[16];
+    for (int i = 0; i < 16; i++) a[i] = (void *)(uintptr_t)tl_va_arg_u64(ap);
+    TL_ERRNO_BEGIN();
+    int r = fscanf(map_stream(f), fmt, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                   a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    TL_ERRNO_END();
+    return r;
+}
+static int b_vscanf(const char *fmt, tl_va_list *ap) { return b_vfscanf(g_sF, fmt, ap); }
 
 /* --- plain stdio --- */
 
@@ -357,6 +368,8 @@ static void b_funlockfile(void *f) { funlockfile(map_stream(f)); }
 static int b_getc_unlocked(void *f) { return getc_unlocked(map_stream(f)); }
 static int b_putc_unlocked(int c, void *f) { return putc_unlocked(c, map_stream(f)); }
 static int b_getc(void *f) { TL_ERRNO_BEGIN(); int r = fgetc(map_stream(f)); TL_ERRNO_END(); return r; }
+static int b_getchar(void) { return b_getc(g_sF); }
+static int b_getchar_unlocked(void) { return getc_unlocked(map_stream(g_sF)); }
 static int b_ungetc(int c, void *f) { return ungetc(c, map_stream(f)); }
 static int b_vsprintf(char *s, const char *fmt, tl_va_list *ap) { return tl_format(s, (size_t)0x7fffffff, fmt, ap); }
 static int b_feof(void *f) { return feof(map_stream(f)); }
@@ -750,6 +763,40 @@ static int b_setenv(const char *k, const char *v, int overwrite)
     return setenv(k, v, overwrite);
 }
 
+/* tmpnam/mktemp: a fresh name in the app's cache, in guest terms, that does not exist yet. */
+static char *b_tmpnam(char *s)
+{
+    static __thread char buf[4096];
+    char *out = s ? s : buf;
+    for (int i = 0; i < 100; i++) {
+        snprintf(out, 4096, "/data/user/0/app/cache/tmp%06x", (unsigned)(arc4random() & 0xffffffu));
+        char host[1024];
+        if (access(tl_path_resolve(out, host, sizeof(host)), F_OK) != 0) return out;
+    }
+    return out;
+}
+static char *b_mktemp(char *tmpl)
+{
+    if (!tmpl) return tmpl;
+    size_t n = strlen(tmpl);
+    if (n < 6 || strcmp(tmpl + n - 6, "XXXXXX") != 0) { tmpl[0] = 0; return tmpl; }
+    static const char cs[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for (int i = 0; i < 100; i++) {
+        for (int j = 0; j < 6; j++) tmpl[n - 6 + j] = cs[arc4random_uniform(sizeof(cs) - 1)];
+        char host[1024];
+        if (access(tl_path_resolve(tmpl, host, sizeof(host)), F_OK) != 0) return tmpl;
+    }
+    tmpl[0] = 0;
+    return tmpl;
+}
+/* ZSTD's trace hooks are weak and only ever observed; defined so a strong import links. */
+static void b_zstd_trace_noop(void) {}
+/* The floating-point exception mask, kept as the guest sets it; traps themselves never fire here. */
+static int g_fp_except_mask;
+static int b_feenableexcept(int mask) { int old = g_fp_except_mask; g_fp_except_mask |= mask; return old; }
+static int b_fedisableexcept(int mask) { int old = g_fp_except_mask; g_fp_except_mask &= ~mask; return old; }
+static int b_fegetexcept(void) { return g_fp_except_mask; }
+
 /* time zone variables bionic exports */
 static int g_daylight;
 static long g_timezone;
@@ -803,6 +850,11 @@ const tl_bionic_entry tl_tab_str[] = {
     TL_WRAP("memalign", b_memalign),
     TL_DIRECT(atoi), TL_DIRECT(atol), TL_DIRECT(atoll), TL_DIRECT(bsearch), TL_DIRECT(qsort), TL_DIRECT(div), TL_DIRECT(lldiv),
     TL_DIRECT(rand), TL_DIRECT(srand), TL_DIRECT(srand48), TL_DIRECT(lrand48),
+    TL_DIRECT(drand48), TL_DIRECT(erand48), TL_DIRECT(nrand48), TL_DIRECT(mrand48), TL_DIRECT(jrand48), TL_DIRECT(seed48), TL_DIRECT(lcong48),
+    TL_DIRECT(ffs), TL_DIRECT(ffsl), TL_DIRECT(ffsll),
+    TL_WRAP("tmpnam", b_tmpnam), TL_WRAP("mktemp", b_mktemp),
+    TL_WRAP("ZSTD_trace_compress_begin", b_zstd_trace_noop), TL_WRAP("ZSTD_trace_compress_end", b_zstd_trace_noop),
+    TL_WRAP("ZSTD_trace_decompress_begin", b_zstd_trace_noop), TL_WRAP("ZSTD_trace_decompress_end", b_zstd_trace_noop),
     TL_WRAP("strtol", b_strtol), TL_WRAP("strtoll", b_strtoll), TL_WRAP("strtoul", b_strtoul), TL_WRAP("strtoull", b_strtoull),
     TL_WRAP("strtoll_l", b_strtoll_l), TL_WRAP("strtoull_l", b_strtoull_l), TL_WRAP("strtod", b_strtod), TL_WRAP("strtof", b_strtof),
     TL_WRAP("strtold", b_strtold), TL_WRAP("strtold_l", b_strtold_l),
@@ -817,6 +869,7 @@ const tl_bionic_entry tl_tab_str[] = {
     TL_DIRECT(pow), TL_DIRECT(powf), TL_DIRECT(scalbn), TL_DIRECT(sin), TL_DIRECT(sinf), TL_DIRECT(sqrtf), TL_DIRECT(tan),
     TL_DIRECT(tanf), TL_WRAP("sincosf", b_sincosf), TL_WRAP("sincos", b_sincos),
     TL_DIRECT(sqrt), TL_DIRECT(fmin), TL_DIRECT(fmax), TL_DIRECT(frexp), TL_DIRECT(asinh), TL_DIRECT(tanh),
+    TL_WRAP("feenableexcept", b_feenableexcept), TL_WRAP("fedisableexcept", b_fedisableexcept), TL_WRAP("fegetexcept", b_fegetexcept),
     TL_DIRECT(tanhf), TL_DIRECT(coshf), TL_DIRECT(asinhf),
     TL_DIRECT(acoshf), TL_DIRECT(atanhf), TL_DIRECT(expm1f), TL_DIRECT(log1pf),
     TL_WRAP("__isnanf", b___isnanf), TL_WRAP("__fpclassifyd", b___fpclassifyd),
@@ -834,6 +887,7 @@ const tl_bionic_entry tl_tab_str[] = {
     TL_WRAP("getline", b_getline), TL_WRAP("getdelim", b_getdelim), TL_WRAP("flockfile", b_flockfile), TL_WRAP("funlockfile", b_funlockfile),
     TL_WRAP("getc_unlocked", b_getc_unlocked), TL_WRAP("putc_unlocked", b_putc_unlocked),
     TL_WRAP("putc", b_putc), TL_WRAP("getc", b_getc), TL_WRAP("fgetc", b_getc), TL_WRAP("ungetc", b_ungetc),
+    TL_WRAP("getchar", b_getchar), TL_WRAP("getchar_unlocked", b_getchar_unlocked),
     TL_WRAP("vsprintf", b_vsprintf), TL_WRAP("wcsftime", b_wcsftime),
     TL_WRAP("fputs", b_fputs), TL_WRAP("puts", b_puts), TL_WRAP("feof", b_feof), TL_WRAP("ferror", b_ferror),
     TL_WRAP("clearerr", b_clearerr), TL_WRAP("fileno", b_fileno), TL_WRAP("setbuf", b_setbuf), TL_WRAP("setvbuf", b_setvbuf),
@@ -844,6 +898,7 @@ const tl_bionic_entry tl_tab_str[] = {
     TL_WRAP("sched_getcpu", b_sched_getcpu), TL_DIRECT(wcslcpy), TL_DIRECT(wcslcat), TL_DIRECT(wcscasecmp), TL_DIRECT(wcsncasecmp),
     TL_WRAP("vsnprintf", b_vsnprintf), TL_WRAP("__vsnprintf_chk", b___vsnprintf_chk), TL_WRAP("__vsprintf_chk", b___vsprintf_chk),
     TL_WRAP("vprintf", b_vprintf), TL_WRAP("vfprintf", b_vfprintf), TL_WRAP("vasprintf", b_vasprintf), TL_WRAP("vsscanf", b_vsscanf),
+    TL_WRAP("vfscanf", b_vfscanf), TL_WRAP("vscanf", b_vscanf),
     TL_WRAP("dprintf", tl_va_dprintf), TL_WRAP("vdprintf", b_vdprintf), TL_WRAP("__dprintf_chk", tl_va___dprintf_chk),
     TL_END
 };

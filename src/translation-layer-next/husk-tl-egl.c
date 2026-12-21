@@ -914,6 +914,29 @@ static void w_glGetObjectLabel(unsigned type, unsigned obj, int bufsize, int *le
 }
 static void w_glGetObjectPtrLabel(const void *ptr, int bufsize, int *length, char *label) { w_glGetObjectLabel(0, 0, bufsize, length, label); (void)ptr; }
 
+/* EGL images: ANGLE's own when it has them (the display and context are its native handles
+ * here), and a defined failure when it does not, instead of an unresolved-import stub. */
+typedef void *(*egl_create_image_fn)(void *, void *, unsigned, void *, const int *);
+typedef unsigned (*egl_destroy_image_fn)(void *, void *);
+static void *w_eglCreateImageKHR(void *dpy, void *ctx, unsigned target, void *buffer, const int *attribs)
+{
+    static egl_create_image_fn real;
+    if (!real && a_eglGetProcAddress) {
+        real = (egl_create_image_fn)a_eglGetProcAddress("eglCreateImageKHR");
+        if (!real) real = (egl_create_image_fn)a_eglGetProcAddress("eglCreateImage");
+    }
+    return real ? real(dpy, ctx, target, buffer, attribs) : NULL;
+}
+static unsigned w_eglDestroyImageKHR(void *dpy, void *image)
+{
+    static egl_destroy_image_fn real;
+    if (!real && a_eglGetProcAddress) {
+        real = (egl_destroy_image_fn)a_eglGetProcAddress("eglDestroyImageKHR");
+        if (!real) real = (egl_destroy_image_fn)a_eglGetProcAddress("eglDestroyImage");
+    }
+    return real ? real(dpy, image) : 1u;
+}
+
 static const struct { const char *name; void *fn; } k_egl[] = {
     { "glGetObjectLabelEXT", w_glGetObjectLabel }, { "glGetObjectLabel", w_glGetObjectLabel }, { "glGetObjectLabelKHR", w_glGetObjectLabel },
     { "glGetObjectPtrLabel", w_glGetObjectPtrLabel }, { "glGetObjectPtrLabelKHR", w_glGetObjectPtrLabel },
@@ -930,6 +953,8 @@ static const struct { const char *name; void *fn; } k_egl[] = {
     { "eglGetCurrentDisplay", w_eglGetCurrentDisplay }, { "eglBindAPI", w_eglBindAPI }, { "eglQueryAPI", w_eglQueryAPI },
     { "eglGetError", w_eglGetError }, { "eglWaitGL", w_eglWaitGL }, { "eglWaitNative", w_eglWaitNative },
     { "eglReleaseThread", w_eglReleaseThread },
+    { "eglCreateImageKHR", w_eglCreateImageKHR }, { "eglDestroyImageKHR", w_eglDestroyImageKHR },
+    { "eglCreateImage", w_eglCreateImageKHR }, { "eglDestroyImage", w_eglDestroyImageKHR },
     { "eglPresentationTimeANDROID", w_eglPresentationTimeANDROID }, { "eglGetNextFrameIdANDROID", w_eglGetNextFrameIdANDROID },
     { "eglGetFrameTimestampsANDROID", w_eglGetFrameTimestampsANDROID }, { "eglGetCompositorTimingANDROID", w_eglGetCompositorTimingANDROID },
 };
@@ -1100,5 +1125,7 @@ const tl_bionic_entry tl_tab_egl[] = {
     { "eglGetCurrentDisplay", w_eglGetCurrentDisplay }, { "eglBindAPI", w_eglBindAPI }, { "eglQueryAPI", w_eglQueryAPI },
     { "eglGetError", w_eglGetError }, { "eglWaitGL", w_eglWaitGL }, { "eglWaitNative", w_eglWaitNative },
     { "eglReleaseThread", w_eglReleaseThread },
+    { "eglCreateImageKHR", w_eglCreateImageKHR }, { "eglDestroyImageKHR", w_eglDestroyImageKHR },
+    { "eglCreateImage", w_eglCreateImageKHR }, { "eglDestroyImage", w_eglDestroyImageKHR },
     TL_END
 };

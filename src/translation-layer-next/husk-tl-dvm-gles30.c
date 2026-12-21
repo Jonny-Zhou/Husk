@@ -6,6 +6,285 @@
 
 jobj *dvm_new_string_utf8(const char *s);
 
+/* ---- hand-written natives: the ones gen/gles.py cannot emit (String[] arguments, Buffer results).
+ * ANGLE over Metal is an ES 3.0 driver, so each ES 3.0 entry point below bridges straight to it when it
+ * resolves and falls back to an emulation from entry points it does have. The generated
+ * glGetTransformFeedbackVarying / glUnmapBuffer bodies further down are rewritten to use the registries here. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
+
+int32_t gl_str_array(jobj *arr, const char ***out)
+{
+    *out = NULL;
+    if (!arr || arr->kind != TL_K_OBJ_ARRAY) return -1;
+    int32_t n = (int32_t)arr->oarr.len;
+    const char **v = malloc(sizeof(*v) * (size_t)(n > 0 ? n : 1));
+    if (!v) return -1;
+    for (int32_t i = 0; i < n; i++) v[i] = gl_str(arr->oarr.v[i]);
+    *out = v;
+    return n;
+}
+
+jobj *gl_string_array(const char *const *v, int32_t n)
+{
+    jobj *arr = tl_jni_new_obj_array(tl_jni_class("java/lang/String"), (uint32_t)(n > 0 ? n : 0));
+    if (!arr) return NULL;
+    arr->cls = tl_jni_class("[Ljava/lang/String;");
+    arr->refs = 1u << 30;
+    for (int32_t i = 0; i < n; i++) arr->oarr.v[i] = dvm_new_string_utf8(v[i] ? v[i] : "");
+    return arr;
+}
+
+int32_t gl_buffer_remaining(jobj *b)
+{
+    if (!b) return -1;
+    static dvm_field *f_pos, *f_lim;
+    dvm_class *bc = dvm_class_of(dvm_class_named("java/nio/Buffer"));
+    if (!f_pos && bc) { f_pos = dvm_find_field(bc, "position", false); f_lim = dvm_find_field(bc, "limit", false); }
+    if (!f_pos || !f_lim) return -1;
+    jvalue *s = dvm_slots(b);
+    int32_t r = s[f_lim->slot].i - s[f_pos->slot].i;
+    return r < 0 ? 0 : r;
+}
+
+jobj *gl_direct_buffer(void *addr, int32_t cap)
+{
+    if (!addr || cap < 0) return NULL;
+    tl_jclass *jc = dvm_class_named("java/nio/DirectByteBuffer");
+    dvm_class *c = jc ? dvm_class_of(jc) : NULL;
+    if (!c || !dvm_ensure_init(c)) return NULL;
+    dvm_method *init = dvm_find_method(c, "<init>", "(JI)V", false);
+    if (!init) return NULL;
+    jobj *o = dvm_new_object(jc);
+    if (!o) return NULL;
+    dvm_slots(o);
+    jvalue args[2], r;
+    args[0].j = (int64_t)(uintptr_t)addr; args[1].j = 0; args[1].i = cap;
+    if (!dvm_call(init, o, args, &r)) return NULL;
+    return o;
+}
+
+/* The live mapping of each buffer target, so glGetBufferPointerv can size the Buffer it hands back
+ * (the GL query gives the pointer alone). Keyed by target: the Java GL thread drives one context. */
+#define GL_MAP_TARGETS 16
+static struct { int32_t target; void *ptr; int32_t len; } g_maps[GL_MAP_TARGETS];
+static pthread_mutex_t g_maps_mu = PTHREAD_MUTEX_INITIALIZER;
+static void map_record(int32_t target, void *ptr, int32_t len)
+{
+    pthread_mutex_lock(&g_maps_mu);
+    int slot = 0;
+    for (int i = 0; i < GL_MAP_TARGETS; i++) if (g_maps[i].target == target || !g_maps[i].ptr) { slot = i; break; }
+    g_maps[slot].target = target; g_maps[slot].ptr = ptr; g_maps[slot].len = len;
+    pthread_mutex_unlock(&g_maps_mu);
+}
+static void map_clear(int32_t target)
+{
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < GL_MAP_TARGETS; i++) if (g_maps[i].target == target) g_maps[i].ptr = NULL;
+    pthread_mutex_unlock(&g_maps_mu);
+}
+static bool map_find(int32_t target, void **ptr, int32_t *len)
+{
+    bool found = false;
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < GL_MAP_TARGETS; i++) if (g_maps[i].target == target && g_maps[i].ptr) { *ptr = g_maps[i].ptr; *len = g_maps[i].len; found = true; break; }
+    pthread_mutex_unlock(&g_maps_mu);
+    return found;
+}
+
+/* The varyings each program was given, so glGetTransformFeedbackVarying can still answer when the
+ * driver has no transform feedback of its own to ask (ANGLE over Metal). */
+#define TF_PROGRAMS 64
+#define TF_VARYINGS 32
+static struct { uint32_t program; int32_t count; char *names[TF_VARYINGS]; } g_tf[TF_PROGRAMS];
+static pthread_mutex_t g_tf_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *dup_str(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+static void tf_record(uint32_t program, const char *const *names, int32_t count)
+{
+    pthread_mutex_lock(&g_tf_mu);
+    int slot = 0;
+    for (int i = 0; i < TF_PROGRAMS; i++) if (g_tf[i].program == program || !g_tf[i].program) { slot = i; break; }
+    for (int32_t i = 0; i < g_tf[slot].count; i++) free(g_tf[slot].names[i]);
+    int32_t n = count < TF_VARYINGS ? count : TF_VARYINGS;
+    g_tf[slot].program = program; g_tf[slot].count = n;
+    for (int32_t i = 0; i < n; i++) g_tf[slot].names[i] = dup_str(names[i] ? names[i] : "");
+    pthread_mutex_unlock(&g_tf_mu);
+}
+static bool tf_name(uint32_t program, int32_t index, char *buf, size_t bufsz)
+{
+    bool found = false;
+    pthread_mutex_lock(&g_tf_mu);
+    for (int i = 0; i < TF_PROGRAMS && !found; i++)
+        if (g_tf[i].program == program && index >= 0 && index < g_tf[i].count && g_tf[i].names[index]) {
+            snprintf(buf, bufsz, "%s", g_tf[i].names[index]);
+            found = true;
+        }
+    pthread_mutex_unlock(&g_tf_mu);
+    return found;
+}
+
+/* One transform-feedback varying: the driver's answer when it has one, else the recorded name with the
+ * size/type the program-resource query reports for that output (1 / GL_FLOAT when even that is absent). */
+static void tf_get(int32_t program, int32_t index, int32_t bufSize, int32_t *length, int32_t *size, int32_t *type, char *name)
+{
+    char local[512]; local[0] = 0;
+    int32_t len = 0, sz = 0, ty = 0;
+    static void (*f)(int32_t, int32_t, int32_t, void *, void *, void *, void *);
+    if (!f) f = (void (*)(int32_t, int32_t, int32_t, void *, void *, void *, void *))gl_fn("glGetTransformFeedbackVarying");
+    if (f) f(program, index, (int32_t)sizeof(local), &len, &sz, &ty, local);
+    if (!local[0]) {
+        char rec[512];
+        if (tf_name((uint32_t)program, index, rec, sizeof(rec))) {
+            snprintf(local, sizeof(local), "%s", rec);
+            sz = 1; ty = 0x1406; /* GL_FLOAT */
+            static void (*riv)(int32_t, int32_t, int32_t, int32_t, void *, int32_t, void *, void *);
+            if (!riv) riv = (void (*)(int32_t, int32_t, int32_t, int32_t, void *, int32_t, void *, void *))gl_fn("glGetProgramResourceiv");
+            if (riv) {
+                int32_t props[2] = { 0x92FB /* GL_ARRAY_SIZE */, 0x92FA /* GL_TYPE */ }, vals[2] = { 0, 0 }, got = 0;
+                riv(program, 0x92E4 /* GL_PROGRAM_OUTPUT */, index, 2, props, 2, &got, vals);
+                if (got == 2 && vals[0] > 0) { sz = vals[0]; ty = vals[1]; }
+            }
+        }
+    }
+    size_t full = strlen(local);
+    int32_t written = 0;
+    if (name && bufSize > 0) {
+        size_t n = full < (size_t)(bufSize - 1) ? full : (size_t)(bufSize - 1);
+        memcpy(name, local, n); name[n] = 0; written = (int32_t)n;
+    }
+    if (length) *length = written;
+    if (size) *size = sz;
+    if (type) *type = ty;
+}
+
+static bool G30_glGetBufferPointerv_0(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self;
+    ret->j = 0; ret->l = NULL;
+    int32_t target = a[0].i, pname = a[1].i;
+    void *ptr = NULL;
+    static void (*f)(int32_t, int32_t, void **);
+    if (!f) f = (void (*)(int32_t, int32_t, void **))gl_fn("glGetBufferPointerv");
+    if (f) f(target, pname, &ptr);
+    else if (pname == 0x88BD /* GL_BUFFER_MAP_POINTER */) {
+        int32_t len;
+        if (map_find(target, &ptr, &len)) ret->l = gl_direct_buffer(ptr, len);
+        return true;
+    }
+    if (!ptr) return true;
+    int32_t len = 0;
+    static void (*gp)(int32_t, int32_t, void *);
+    if (!gp) gp = (void (*)(int32_t, int32_t, void *))gl_fn("glGetBufferParameteriv");
+    if (gp) {
+        gp(target, 0x9120 /* GL_BUFFER_MAP_LENGTH */, &len);
+        if (len <= 0) { int32_t sz = 0, off = 0; gp(target, 0x8764 /* GL_BUFFER_SIZE */, &sz); gp(target, 0x9121 /* GL_BUFFER_MAP_OFFSET */, &off); len = sz - off; }
+    }
+    if (len <= 0) { void *rp; int32_t rl; if (map_find(target, &rp, &rl) && rp == ptr) len = rl; }
+    ret->l = gl_direct_buffer(ptr, len < 0 ? 0 : len);
+    return true;
+}
+
+/* "arr", "arr[0]" and the active name "arr[0]" all name the same uniform. */
+static bool uniform_name_match(const char *want, const char *active)
+{
+    size_t wl = strlen(want), al = strlen(active);
+    while (wl > 0 && want[wl - 1] == ']') { size_t s = wl - 1; while (s > 0 && want[s - 1] != '[') s--; if (!s) break; wl = s - 1; }
+    while (al > 0 && active[al - 1] == ']') { size_t s = al - 1; while (s > 0 && active[s - 1] != '[') s--; if (!s) break; al = s - 1; }
+    return wl == al && !strncmp(want, active, wl);
+}
+static void get_uniform_indices(int32_t program, jobj *names_arr, int32_t *out)
+{
+    const char **names;
+    int32_t n = gl_str_array(names_arr, &names);
+    if (n < 0 || !out) { free(names); return; }
+    for (int32_t i = 0; i < n; i++) out[i] = -1; /* GL_INVALID_INDEX */
+    for (int32_t i = 0; i < n; i++) if (!names[i]) { free(names); return; }
+    static void (*f)(int32_t, int32_t, const char *const *, void *);
+    if (!f) f = (void (*)(int32_t, int32_t, const char *const *, void *))gl_fn("glGetUniformIndices");
+    if (f) { f(program, n, names, out); free(names); return; }
+    static void (*gp)(int32_t, int32_t, void *);
+    static void (*au)(int32_t, int32_t, int32_t, void *, void *, void *, void *);
+    if (!gp) gp = (void (*)(int32_t, int32_t, void *))gl_fn("glGetProgramiv");
+    if (!au) au = (void (*)(int32_t, int32_t, int32_t, void *, void *, void *, void *))gl_fn("glGetActiveUniform");
+    if (gp && au) {
+        int32_t count = 0;
+        gp(program, 0x8B86 /* GL_ACTIVE_UNIFORMS */, &count);
+        for (int32_t u = 0; u < count; u++) {
+            char nm[256]; int32_t l = 0, sz = 0, ty = 0; nm[0] = 0;
+            au(program, u, (int32_t)sizeof(nm), &l, &sz, &ty, nm);
+            if (!nm[0]) continue;
+            for (int32_t i = 0; i < n; i++) if (out[i] == -1 && uniform_name_match(names[i], nm)) out[i] = u;
+        }
+    }
+    free(names);
+}
+static bool G30_glGetUniformIndices_0(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self; (void)ret;
+    get_uniform_indices(a[0].i, a[1].l, gl_buffer(a[2].l));
+    return true;
+}
+static bool G30_glGetUniformIndices_1(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self; (void)ret;
+    get_uniform_indices(a[0].i, a[1].l, gl_array(a[2].l, a[3].i));
+    return true;
+}
+
+static bool G30_glMapBufferRange_0(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self;
+    ret->j = 0; ret->l = NULL;
+    int32_t target = a[0].i, access = a[3].i;
+    intptr_t offset = a[1].i, length = a[2].i;
+    if (offset < 0 || length <= 0) return true;
+    static void *(*f)(int32_t, intptr_t, intptr_t, int32_t);
+    if (!f) f = (void *(*)(int32_t, intptr_t, intptr_t, int32_t))gl_fn("glMapBufferRange");
+    if (f) {
+        void *p = f(target, offset, length, access);
+        if (p) { map_record(target, p, (int32_t)length); ret->l = gl_direct_buffer(p, (int32_t)length); }
+        return true;
+    }
+    /* No glMapBufferRange: map the whole buffer through GL_OES_mapbuffer, range-checked first. The
+     * invalidate/flush bits have no OES equivalent and are dropped. */
+    static void *(*mo)(int32_t, int32_t);
+    static void (*gp)(int32_t, int32_t, void *);
+    if (!mo) mo = (void *(*)(int32_t, int32_t))gl_fn("glMapBufferOES");
+    if (!gp) gp = (void (*)(int32_t, int32_t, void *))gl_fn("glGetBufferParameteriv");
+    if (!mo || !gp) return true;
+    int32_t size = 0;
+    gp(target, 0x8764 /* GL_BUFFER_SIZE */, &size);
+    if (size <= 0 || offset > size || length > size - offset) return true;
+    int32_t oes_access = (access & 1) && (access & 2) ? 0x88BA /* GL_READ_WRITE_OES */ : (access & 2) ? 0x88B9 /* GL_WRITE_ONLY_OES */ : 0x88B8 /* GL_READ_ONLY_OES */;
+    void *base = mo(target, oes_access);
+    if (!base) return true;
+    map_record(target, base, size);
+    ret->l = gl_direct_buffer((uint8_t *)base + offset, (int32_t)length);
+    return true;
+}
+
+static bool G30_glTransformFeedbackVaryings_0(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self; (void)ret;
+    const char **names;
+    int32_t n = gl_str_array(a[1].l, &names);
+    if (n < 0) return true;
+    for (int32_t i = 0; i < n; i++) if (!names[i]) { free(names); return true; }
+    tf_record((uint32_t)a[0].i, names, n);
+    static void (*f)(int32_t, int32_t, const char *const *, int32_t);
+    if (!f) f = (void (*)(int32_t, int32_t, const char *const *, int32_t))gl_fn("glTransformFeedbackVaryings");
+    if (f) f(a[0].i, n, names, a[2].i);
+    free(names);
+    return true;
+}
+
 static bool G30__nativeClassInit_0(jobj *self, const jvalue *a, jvalue *ret)
 {
     (void)self; (void)a;
@@ -753,49 +1032,49 @@ static bool G30_glGetSynciv_1(jobj *self, const jvalue *a, jvalue *ret)
     f(a[0].j, a[1].i, a[2].i, gl_array(a[3].l, a[4].i), gl_array(a[5].l, a[6].i));
     return true;
 }
+/* Hand-written (the generated forms called the C function with the wrong prototype): all five go
+ * through tf_get above, which falls back to the recorded varyings when the driver cannot answer. */
 static bool G30_glGetTransformFeedbackVarying_0(jobj *self, const jvalue *a, jvalue *ret)
 {
-    (void)self; (void)a;
-    static const char * (*f)(int32_t, int32_t, void *, void *);
-    if (!f) f = (const char * (*)(int32_t, int32_t, void *, void *))gl_fn("glGetTransformFeedbackVarying");
-    if (!f) { ret->j = 0; return true; }
-    { const char *s = f(a[0].i, a[1].i, gl_buffer(a[2].l), gl_buffer(a[3].l)); ret->j = 0; ret->l = s ? dvm_new_string_utf8(s) : NULL; }
+    (void)self;
+    char name[512]; int32_t len = 0, sz = 0, ty = 0;
+    tf_get(a[0].i, a[1].i, (int32_t)sizeof(name), &len, &sz, &ty, name);
+    int32_t *sp = gl_buffer(a[2].l), *tp = gl_buffer(a[3].l);
+    if (sp) *sp = sz;
+    if (tp) *tp = ty;
+    ret->j = 0; ret->l = dvm_new_string_utf8(name);
     return true;
 }
 static bool G30_glGetTransformFeedbackVarying_1(jobj *self, const jvalue *a, jvalue *ret)
 {
-    (void)self; (void)a;
-    static const char * (*f)(int32_t, int32_t, void *, void *);
-    if (!f) f = (const char * (*)(int32_t, int32_t, void *, void *))gl_fn("glGetTransformFeedbackVarying");
-    if (!f) { ret->j = 0; return true; }
-    { const char *s = f(a[0].i, a[1].i, gl_array(a[2].l, a[3].i), gl_array(a[4].l, a[5].i)); ret->j = 0; ret->l = s ? dvm_new_string_utf8(s) : NULL; }
+    (void)self;
+    char name[512]; int32_t len = 0, sz = 0, ty = 0;
+    tf_get(a[0].i, a[1].i, (int32_t)sizeof(name), &len, &sz, &ty, name);
+    int32_t *sp = gl_array(a[2].l, a[3].i), *tp = gl_array(a[4].l, a[5].i);
+    if (sp) *sp = sz;
+    if (tp) *tp = ty;
+    ret->j = 0; ret->l = dvm_new_string_utf8(name);
     return true;
 }
 static bool G30_glGetTransformFeedbackVarying_2(jobj *self, const jvalue *a, jvalue *ret)
 {
-    (void)self; (void)a;
-    static void (*f)(int32_t, int32_t, int32_t, void *, void *, void *, int32_t);
-    if (!f) f = (void (*)(int32_t, int32_t, int32_t, void *, void *, void *, int32_t))gl_fn("glGetTransformFeedbackVarying");
-    if (!f) { ret->j = 0; return true; }
-    f(a[0].i, a[1].i, a[2].i, gl_buffer(a[3].l), gl_buffer(a[4].l), gl_buffer(a[5].l), a[6].i);
+    (void)self; (void)ret;
+    /* No name sink in this overload: report length/size/type as if the name had been written. */
+    char name[512];
+    int32_t bufSize = a[2].i < (int32_t)sizeof(name) ? a[2].i : (int32_t)sizeof(name);
+    tf_get(a[0].i, a[1].i, bufSize, gl_buffer(a[3].l), gl_buffer(a[4].l), gl_buffer(a[5].l), name);
     return true;
 }
 static bool G30_glGetTransformFeedbackVarying_3(jobj *self, const jvalue *a, jvalue *ret)
 {
-    (void)self; (void)a;
-    static void (*f)(int32_t, int32_t, int32_t, void *, void *, void *, void *);
-    if (!f) f = (void (*)(int32_t, int32_t, int32_t, void *, void *, void *, void *))gl_fn("glGetTransformFeedbackVarying");
-    if (!f) { ret->j = 0; return true; }
-    f(a[0].i, a[1].i, a[2].i, gl_buffer(a[3].l), gl_buffer(a[4].l), gl_buffer(a[5].l), gl_buffer(a[6].l));
+    (void)self; (void)ret;
+    tf_get(a[0].i, a[1].i, a[2].i, gl_buffer(a[3].l), gl_buffer(a[4].l), gl_buffer(a[5].l), gl_buffer(a[6].l));
     return true;
 }
 static bool G30_glGetTransformFeedbackVarying_4(jobj *self, const jvalue *a, jvalue *ret)
 {
-    (void)self; (void)a;
-    static void (*f)(int32_t, int32_t, int32_t, void *, void *, void *, void *);
-    if (!f) f = (void (*)(int32_t, int32_t, int32_t, void *, void *, void *, void *))gl_fn("glGetTransformFeedbackVarying");
-    if (!f) { ret->j = 0; return true; }
-    f(a[0].i, a[1].i, a[2].i, gl_array(a[3].l, a[4].i), gl_array(a[5].l, a[6].i), gl_array(a[7].l, a[8].i), gl_array(a[9].l, a[10].i));
+    (void)self; (void)ret;
+    tf_get(a[0].i, a[1].i, a[2].i, gl_array(a[3].l, a[4].i), gl_array(a[5].l, a[6].i), gl_array(a[7].l, a[8].i), gl_array(a[9].l, a[10].i));
     return true;
 }
 static bool G30_glGetUniformBlockIndex_0(jobj *self, const jvalue *a, jvalue *ret)
@@ -1340,11 +1619,19 @@ static bool G30_glUniformMatrix4x3fv_1(jobj *self, const jvalue *a, jvalue *ret)
 }
 static bool G30_glUnmapBuffer_0(jobj *self, const jvalue *a, jvalue *ret)
 {
-    (void)self; (void)a;
+    (void)self;
+    /* Hand-written: also drops the mapping glMapBufferRange recorded, and unmaps an OES fallback mapping. */
     static uint8_t (*f)(int32_t);
     if (!f) f = (uint8_t (*)(int32_t))gl_fn("glUnmapBuffer");
-    if (!f) { ret->j = 0; return true; }
-    ret->j = f(a[0].i) ? 1 : 0;
+    bool ok;
+    if (f) ok = f(a[0].i) != 0;
+    else {
+        static uint8_t (*fo)(int32_t);
+        if (!fo) fo = (uint8_t (*)(int32_t))gl_fn("glUnmapBufferOES");
+        ok = fo && fo(a[0].i) != 0;
+    }
+    map_clear(a[0].i);
+    ret->j = ok ? 1 : 0;
     return true;
 }
 static bool G30_glVertexAttribDivisor_0(jobj *self, const jvalue *a, jvalue *ret)
@@ -1500,6 +1787,7 @@ const gl_native k_gles30[] = {
     { "glGetActiveUniformsiv", "(II[III[II)V", G30_glGetActiveUniformsiv_1 },
     { "glGetBufferParameteri64v", "(IILjava/nio/LongBuffer;)V", G30_glGetBufferParameteri64v_0 },
     { "glGetBufferParameteri64v", "(II[JI)V", G30_glGetBufferParameteri64v_1 },
+    { "glGetBufferPointerv", "(II)Ljava/nio/Buffer;", G30_glGetBufferPointerv_0 },
     { "glGetFragDataLocation", "(ILjava/lang/String;)I", G30_glGetFragDataLocation_0 },
     { "glGetInteger64i_v", "(IILjava/nio/LongBuffer;)V", G30_glGetInteger64i_v_0 },
     { "glGetInteger64i_v", "(II[JI)V", G30_glGetInteger64i_v_1 },
@@ -1528,6 +1816,8 @@ const gl_native k_gles30[] = {
     { "glGetTransformFeedbackVarying", "(IIILjava/nio/IntBuffer;Ljava/nio/IntBuffer;Ljava/nio/IntBuffer;Ljava/nio/ByteBuffer;)V", G30_glGetTransformFeedbackVarying_3 },
     { "glGetTransformFeedbackVarying", "(III[II[II[II[BI)V", G30_glGetTransformFeedbackVarying_4 },
     { "glGetUniformBlockIndex", "(ILjava/lang/String;)I", G30_glGetUniformBlockIndex_0 },
+    { "glGetUniformIndices", "(I[Ljava/lang/String;Ljava/nio/IntBuffer;)V", G30_glGetUniformIndices_0 },
+    { "glGetUniformIndices", "(I[Ljava/lang/String;[II)V", G30_glGetUniformIndices_1 },
     { "glGetUniformuiv", "(IILjava/nio/IntBuffer;)V", G30_glGetUniformuiv_0 },
     { "glGetUniformuiv", "(II[II)V", G30_glGetUniformuiv_1 },
     { "glGetVertexAttribIiv", "(IILjava/nio/IntBuffer;)V", G30_glGetVertexAttribIiv_0 },
@@ -1543,6 +1833,7 @@ const gl_native k_gles30[] = {
     { "glIsSync", "(J)Z", G30_glIsSync_0 },
     { "glIsTransformFeedback", "(I)Z", G30_glIsTransformFeedback_0 },
     { "glIsVertexArray", "(I)Z", G30_glIsVertexArray_0 },
+    { "glMapBufferRange", "(IIII)Ljava/nio/Buffer;", G30_glMapBufferRange_0 },
     { "glPauseTransformFeedback", "()V", G30_glPauseTransformFeedback_0 },
     { "glProgramBinary", "(IILjava/nio/Buffer;I)V", G30_glProgramBinary_0 },
     { "glProgramParameteri", "(III)V", G30_glProgramParameteri_0 },
@@ -1562,6 +1853,7 @@ const gl_native k_gles30[] = {
     { "glTexStorage3D", "(IIIIII)V", G30_glTexStorage3D_0 },
     { "glTexSubImage3D", "(IIIIIIIIIII)V", G30_glTexSubImage3D_0 },
     { "glTexSubImage3D", "(IIIIIIIIIILjava/nio/Buffer;)V", G30_glTexSubImage3D_1 },
+    { "glTransformFeedbackVaryings", "(I[Ljava/lang/String;I)V", G30_glTransformFeedbackVaryings_0 },
     { "glUniform1ui", "(II)V", G30_glUniform1ui_0 },
     { "glUniform1uiv", "(IILjava/nio/IntBuffer;)V", G30_glUniform1uiv_0 },
     { "glUniform1uiv", "(II[II)V", G30_glUniform1uiv_1 },

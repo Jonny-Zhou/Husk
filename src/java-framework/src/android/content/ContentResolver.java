@@ -372,7 +372,11 @@ public class ContentResolver {
     public static void validateSyncExtrasBundle(android.os.Bundle p0) {}
     public static android.content.ContentResolver wrap(android.content.ContentProvider p0) { return null; }
     public static android.content.ContentResolver wrap(android.content.ContentProviderClient p0) { return null; }
-    public android.content.ContentProviderResult[] applyBatch(java.lang.String p0, java.util.ArrayList p1) { return null; }
+    public android.content.ContentProviderResult[] applyBatch(java.lang.String p0, java.util.ArrayList p1) throws OperationApplicationException {
+        ContentProvider p = byAuthority(p0);
+        if (p == null) throw new IllegalArgumentException("Unknown authority " + p0);
+        return p.applyBatch((java.util.ArrayList<ContentProviderOperation>) p1);
+    }
     public void cancelSync(android.net.Uri p0) {}
     public android.net.Uri canonicalizeOrElse(android.net.Uri p0) { return null; }
     public int checkUriPermission(android.net.Uri p0, int p1, int p2) { return 0; }

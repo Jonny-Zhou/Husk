@@ -44,6 +44,9 @@ public class Camera {
     public static class Size {
         public int width, height;
         public Size(int w, int h) { width = w; height = h; }
+        /* The platform's Size is a non-static inner class, so its constructor carries the Camera;
+           apps compiled against it link this signature. The camera is not kept. */
+        public Size(Camera camera, int w, int h) { width = w; height = h; }
         @Override public boolean equals(Object o) { return o instanceof Size && ((Size) o).width == width && ((Size) o).height == height; }
         @Override public int hashCode() { return width * 31 + height; }
     }
@@ -104,6 +107,12 @@ public class Camera {
         public void setPreviewSize(int w, int h) { mPreviewSize = new Size(w, h); }
         public Size getPreviewSize() { return mPreviewSize; }
         public List<Size> getSupportedPreviewSizes() { List<Size> l = new ArrayList<>(); l.add(new Size(1920, 1080)); l.add(new Size(1280, 720)); l.add(new Size(640, 480)); return l; }
+        public List<Size> getSupportedVideoSizes() { return getSupportedPreviewSizes(); }
+        public Size getPreferredPreviewSizeForVideo() { return mPreviewSize; }
+        public void getFocusDistances(float[] output) {
+            if (output == null || output.length != 3) throw new IllegalArgumentException("output must be an array of 3 floats");
+            output[0] = 0.1f; output[1] = 1.0f; output[2] = Float.POSITIVE_INFINITY;
+        }
         public void setPictureSize(int w, int h) { mPictureSize = new Size(w, h); }
         public Size getPictureSize() { return mPictureSize; }
         public List<Size> getSupportedPictureSizes() { return getSupportedPreviewSizes(); }
@@ -331,6 +340,6 @@ public class Camera {
     public void lock() {}
     public void startSmoothZoom(int value) {}
     public void stopSmoothZoom() {}
-    public void enableShutterSound(boolean enable) {}
+    public boolean enableShutterSound(boolean enable) { return true; }
     public boolean setShutterSound(boolean enable) { return true; }
 }

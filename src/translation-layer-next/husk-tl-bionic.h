@@ -47,6 +47,7 @@ extern const tl_bionic_entry tl_tab_io2[];
 extern const tl_bionic_entry tl_tab_str2[];
 extern const tl_bionic_entry tl_tab_pthread[];
 extern const tl_bionic_entry tl_tab_ndk[];
+extern const tl_bionic_entry tl_tab_ndk_media[];   /* husk-tl-ndk-media.c: libmediandk image decode/reader, libcamera2ndk */
 extern const tl_bionic_entry tl_tab_egl[];
 extern const tl_bionic_entry tl_tab_cxx[];
 extern const tl_bionic_entry tl_tab_opensles[];
@@ -130,6 +131,10 @@ void tl_set_locale_override(const char *tag);   /* NULL or "" clears it; call be
 void tl_set_surface_config(int orientation, int night);
 int tl_surface_orientation(void);
 int tl_surface_night(void);
+/* The surface's current pixel size, for AConfiguration's dp answers. Set at launch and on resize. */
+void tl_set_surface_size(int width, int height);
+int tl_surface_width(void);
+int tl_surface_height(void);
 /* The phone's location, when the host may use it (iOS location already
  * authorized for the host app): latitude/longitude in degrees, horizontal
  * accuracy in metres, fix time in epoch milliseconds. The host pushes fixes

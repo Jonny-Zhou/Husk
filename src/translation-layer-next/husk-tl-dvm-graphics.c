@@ -965,6 +965,165 @@ NAT(G_bmOrientation)
     CFRelease(src);
     return true;
 }
+
+/* ------------------------------------------------- the NDK decoder's bridge (1.0.41)
+ * libmediandk's AImageDecoder (husk-tl-ndk-media.c) decodes through the same
+ * ImageIO path as the Java natives above: one decoder to trust, one set of
+ * format quirks. These three entry points are its whole surface here. */
+
+#include "husk-tl-ndk-media.h"
+
+static const char *mime_of_uttype(CFStringRef type)
+{
+    if (!type) return "image/*";
+    if (CFEqual(type, CFSTR("public.jpeg"))) return "image/jpeg";
+    if (CFEqual(type, CFSTR("public.png"))) return "image/png";
+    if (CFEqual(type, CFSTR("com.compuserve.gif"))) return "image/gif";
+    if (CFEqual(type, CFSTR("org.webmproject.webp"))) return "image/webp";
+    if (CFEqual(type, CFSTR("public.heic"))) return "image/heic";
+    if (CFEqual(type, CFSTR("public.heif"))) return "image/heif";
+    if (CFEqual(type, CFSTR("com.microsoft.bmp"))) return "image/x-ms-bmp";
+    if (CFEqual(type, CFSTR("public.tiff"))) return "image/tiff";
+    if (CFEqual(type, CFSTR("com.adobe.raw-image"))) return "image/x-adobe-dng";
+    return "image/*";
+}
+
+bool tl_gfx_image_header(const uint8_t *d, size_t n, int *w, int *h, int *frame_count,
+                         int *has_alpha, int *orientation, char *mime, size_t mime_cap)
+{
+    if (!d || !n) return false;
+    CFDataRef data = CFDataCreate(NULL, d, (CFIndex)n);
+    CGImageSourceRef src = data ? CGImageSourceCreateWithData(data, NULL) : NULL;
+    if (data) CFRelease(data);
+    if (!src) return false;
+    bool ok = false;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    if (props) {
+        int pw = 0, ph = 0;
+        CFNumberRef nw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+        CFNumberRef nh = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+        if (nw) CFNumberGetValue(nw, kCFNumberIntType, &pw);
+        if (nh) CFNumberGetValue(nh, kCFNumberIntType, &ph);
+        if (pw > 0 && ph > 0) {
+            ok = true;
+            if (w) *w = pw;
+            if (h) *h = ph;
+            if (has_alpha) {
+                CFBooleanRef ha = CFDictionaryGetValue(props, kCGImagePropertyHasAlpha);
+                *has_alpha = ha && CFBooleanGetValue(ha) ? 1 : 0;
+            }
+            if (orientation) {
+                CFNumberRef no = CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+                int o = 0;
+                *orientation = no && CFNumberGetValue(no, kCFNumberIntType, &o) && o >= 1 && o <= 8 ? o : 0;
+            }
+        }
+        CFRelease(props);
+    }
+    if (ok) {
+        if (frame_count) *frame_count = (int)CGImageSourceGetCount(src);
+        if (mime && mime_cap) snprintf(mime, mime_cap, "%s", mime_of_uttype(CGImageSourceGetType(src)));
+    }
+    CFRelease(src);
+    return ok;
+}
+
+/* EXIF orientation as a drawing transform, in the bitmap context's user
+ * space (x right, y up; the stored image drawn into (0,0,sw,sh) has its
+ * first row at y=sh, which is how bm_from_image's plain draw lands top-first
+ * in the buffer). Each entry maps the stored rect onto the upright rect
+ * (axes swapped for 5-8): derived from the EXIF stored->upright pixel maps
+ * (2: mirror x, 3: rotate 180, 4: mirror y, 5: transpose, 6: rotate 90 CW,
+ * 7: transverse, 8: rotate 90 CCW) with r = sh - y folded in. */
+static void orient_transform(int orientation, int sw, int sh, CGAffineTransform *t, int *ow, int *oh)
+{
+    switch (orientation) {
+    case 2: *t = CGAffineTransformMake(-1, 0, 0, 1, sw, 0); *ow = sw; *oh = sh; break;
+    case 3: *t = CGAffineTransformMake(-1, 0, 0, -1, sw, sh); *ow = sw; *oh = sh; break;
+    case 4: *t = CGAffineTransformMake(1, 0, 0, -1, 0, sh); *ow = sw; *oh = sh; break;
+    case 5: *t = CGAffineTransformMake(0, -1, -1, 0, sh, sw); *ow = sh; *oh = sw; break;
+    case 6: *t = CGAffineTransformMake(0, -1, 1, 0, 0, sw); *ow = sh; *oh = sw; break;
+    case 7: *t = CGAffineTransformMake(0, 1, 1, 0, 0, 0); *ow = sh; *oh = sw; break;
+    case 8: *t = CGAffineTransformMake(0, 1, -1, 0, sh, 0); *ow = sh; *oh = sw; break;
+    default: *t = CGAffineTransformIdentity; *ow = sw; *oh = sh; break;
+    }
+}
+
+bool tl_gfx_image_decode_rgba(const uint8_t *d, size_t n, int frame, int tw, int th, bool orient,
+                              uint8_t **out, int *ow, int *oh)
+{
+    if (!d || !n || !out) return false;
+    *out = NULL;
+    CFDataRef data = CFDataCreate(NULL, d, (CFIndex)n);
+    CGImageSourceRef src = data ? CGImageSourceCreateWithData(data, NULL) : NULL;
+    if (data) CFRelease(data);
+    if (!src) return false;
+    size_t count = CGImageSourceGetCount(src);
+    if (frame < 0 || (size_t)frame >= count) { CFRelease(src); return false; }
+    int orientation = 1;
+    if (orient) {
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, (size_t)frame, NULL);
+        if (props) {
+            CFNumberRef no = CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+            int o = 0;
+            if (no && CFNumberGetValue(no, kCFNumberIntType, &o) && o >= 1 && o <= 8) orientation = o;
+            CFRelease(props);
+        }
+    }
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, (size_t)frame, NULL);
+    CFRelease(src);
+    if (!img) return false;
+    int sw = (int)CGImageGetWidth(img), sh = (int)CGImageGetHeight(img);
+    if (sw <= 0 || sh <= 0 || (int64_t)sw * sh > (1ll << 28)) { CGImageRelease(img); return false; }
+    CGAffineTransform t;
+    int uw, uh;
+    orient_transform(orientation, sw, sh, &t, &uw, &uh);
+    int dw = tw > 0 ? tw : uw, dh = th > 0 ? th : uh;
+    if (dw <= 0 || dh <= 0 || (int64_t)dw * dh > (1ll << 28)) { CGImageRelease(img); return false; }
+    uint8_t *px = calloc((size_t)dh, (size_t)dw * 4);
+    if (!px) { CGImageRelease(img); return false; }
+    CGContextRef ctx = CGBitmapContextCreate(px, (size_t)dw, (size_t)dh, 8, (size_t)dw * 4, rgb(),
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!ctx) { free(px); CGImageRelease(img); return false; }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    /* the upright image scaled into the target: scale after the orientation
+     * transform, whose output space is uw x uh */
+    CGAffineTransform scale = CGAffineTransformMake((CGFloat)dw / uw, 0, 0, (CGFloat)dh / uh, 0, 0);
+    CGContextConcatCTM(ctx, CGAffineTransformConcat(t, scale));
+    CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), img);
+    CGContextRelease(ctx);
+    CGImageRelease(img);
+    *out = px;
+    if (ow) *ow = dw;
+    if (oh) *oh = dh;
+    return true;
+}
+
+int64_t tl_gfx_image_frame_duration_ns(const uint8_t *d, size_t n, int frame)
+{
+    if (!d || !n || frame < 0) return 0;
+    CFDataRef data = CFDataCreate(NULL, d, (CFIndex)n);
+    CGImageSourceRef src = data ? CGImageSourceCreateWithData(data, NULL) : NULL;
+    if (data) CFRelease(data);
+    if (!src) return 0;
+    int64_t ns = 0;
+    if ((size_t)frame < CGImageSourceGetCount(src)) {
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, (size_t)frame, NULL);
+        if (props) {
+            CFDictionaryRef gif = CFDictionaryGetValue(props, kCGImagePropertyGIFDictionary);
+            if (gif) {
+                CFNumberRef nd = CFDictionaryGetValue(gif, kCGImagePropertyGIFUnclampedDelayTime);
+                if (!nd) nd = CFDictionaryGetValue(gif, kCGImagePropertyGIFDelayTime);
+                double s = 0;
+                if (nd && CFNumberGetValue(nd, kCFNumberDoubleType, &s) && s > 0) ns = (int64_t)(s * 1e9);
+            }
+            CFRelease(props);
+        }
+    }
+    CFRelease(src);
+    return ns;
+}
 /* --------------------------------------------------------------- GIF (Movie, 1.0.40)
  * android.graphics.Movie was a stub returning null, so every GIF an app played through
  * it showed nothing. ImageIO hands back each GIF frame composited onto the logical

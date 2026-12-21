@@ -16,6 +16,7 @@
  */
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -75,6 +76,8 @@ static jvalue L(void *p) { jvalue r; r.j = 0; r.l = p; return r; }
 @property (nonatomic) int64_t durationUs;
 @property (nonatomic) int64_t positionUs;
 @property (nonatomic) BOOL readerFailed;
+@property (nonatomic) BOOL metadataLoaded;
+@property (nonatomic, strong) NSArray<AVMetadataItem *> *metadataItems;
 @end
 @implementation HuskExtractor
 @end
@@ -476,7 +479,7 @@ NAT(X_open)
     (void)self;
     const char *s = tl_jni_string(a[0].l);
     if (!s) { *ret = J(0); return true; }
-    NSString *str = [NSString stringWithUTF8String:s];
+    NSString *str = tl_nsstring(s);
     NSURL *url = nil;
     if ([str hasPrefix:@"http://"] || [str hasPrefix:@"https://"]) url = [NSURL URLWithString:str];
     else url = [NSURL fileURLWithPath:str];
@@ -486,7 +489,7 @@ NAT(X_open)
     const char *hp = a[1].l ? tl_jni_string(a[1].l) : NULL;
     if (hp && hp[0]) {
         NSMutableDictionary *headers = [NSMutableDictionary dictionary];
-        for (NSString *line in [[NSString stringWithUTF8String:hp] componentsSeparatedByString:@"\n"]) {
+        for (NSString *line in [tl_nsstring(hp) componentsSeparatedByString:@"\n"]) {
             NSRange r = [line rangeOfString:@": "];
             if (r.location != NSNotFound) headers[[line substringToIndex:r.location]] = [line substringFromIndex:r.location + 2];
         }
@@ -628,6 +631,288 @@ NAT(X_release)
     return true;
 }
 
+/* ------------------------------------------------------------------ retriever support
+ *
+ * MediaMetadataRetriever rides the same asset handle: metadata strings come
+ * from the asset's AVMetadataItems (common, iTunes, ID3 and QuickTime
+ * spaces), artwork from the cover-art item, and frames from
+ * AVAssetImageGenerator with the track transform applied so they come out
+ * upright, as Android's retriever returns them.
+ */
+
+static void ensure_metadata(HuskExtractor *ex)
+{
+    if (ex.metadataLoaded) return;
+    ex.metadataLoaded = YES;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [ex.asset loadValuesAsynchronouslyForKeys:@[ @"metadata", @"commonMetadata", @"availableMetadataFormats", @"hasProtectedContent" ]
+                            completionHandler:^{ dispatch_semaphore_signal(sem); }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)10 * NSEC_PER_SEC));
+    NSMutableArray<AVMetadataItem *> *items = [NSMutableArray array];
+    if (ex.asset.commonMetadata) [items addObjectsFromArray:ex.asset.commonMetadata];
+    for (NSString *fmt in ex.asset.availableMetadataFormats) {
+        NSArray *arr = [ex.asset metadataForFormat:fmt];
+        if (arr) [items addObjectsFromArray:arr];
+    }
+    ex.metadataItems = items;
+    if (items.count) {
+        dispatch_group_t group = dispatch_group_create();
+        for (AVMetadataItem *item in items) {
+            dispatch_group_enter(group);
+            [item loadValuesAsynchronouslyForKeys:@[ @"value" ]
+                                completionHandler:^{ dispatch_group_leave(group); }];
+        }
+        dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, (int64_t)5 * NSEC_PER_SEC));
+    }
+}
+
+static AVMetadataItem *find_item(NSArray<AVMetadataItem *> *items, NSArray<NSString *> *identifiers)
+{
+    for (NSString *ident in identifiers) {
+        NSArray *found = [AVMetadataItem metadataItemsFromArray:items filteredByIdentifier:ident];
+        if (found.count) return found.firstObject;
+    }
+    return nil;
+}
+
+static NSString *string_value(AVMetadataItem *item)
+{
+    if (!item) return nil;
+    NSString *s = item.stringValue;
+    if (s.length) return s;
+    id v = item.value;
+    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return v;
+    return nil;
+}
+
+static NSArray<NSString *> *identifiers_for_key(NSString *key)
+{
+    if ([key isEqualToString:@"title"])
+        return @[ AVMetadataIdentifierCommonTitle, AVMetadataIdentifieriTunesMetadataSongName,
+                  AVMetadataIdentifierID3MetadataTitleDescription, AVMetadataIdentifierQuickTimeMetadataTitle ];
+    if ([key isEqualToString:@"artist"])
+        return @[ AVMetadataIdentifierCommonArtist, AVMetadataIdentifieriTunesMetadataArtist,
+                  AVMetadataIdentifierID3MetadataLeadPerformer, AVMetadataIdentifierQuickTimeMetadataArtist ];
+    if ([key isEqualToString:@"album"])
+        return @[ AVMetadataIdentifierCommonAlbumName, AVMetadataIdentifieriTunesMetadataAlbum,
+                  AVMetadataIdentifierID3MetadataAlbumTitle, AVMetadataIdentifierQuickTimeMetadataAlbum ];
+    if ([key isEqualToString:@"albumArtist"])
+        return @[ AVMetadataIdentifieriTunesMetadataAlbumArtist, AVMetadataIdentifierID3MetadataBand ];
+    if ([key isEqualToString:@"composer"])
+        return @[ AVMetadataIdentifieriTunesMetadataComposer, AVMetadataIdentifierID3MetadataComposer,
+                  AVMetadataIdentifierQuickTimeMetadataComposer ];
+    if ([key isEqualToString:@"author"])
+        return @[ AVMetadataIdentifierCommonCreator ];
+    if ([key isEqualToString:@"writer"])
+        return @[ AVMetadataIdentifierID3MetadataWriter, AVMetadataIdentifierCommonCreator ];
+    if ([key isEqualToString:@"genre"])
+        return @[ AVMetadataIdentifieriTunesMetadataUserGenre, AVMetadataIdentifierID3MetadataContentType ];
+    if ([key isEqualToString:@"year"])
+        return @[ AVMetadataIdentifierID3MetadataYear ];
+    if ([key isEqualToString:@"location"])
+        return @[ AVMetadataIdentifierQuickTimeMetadataLocationISO6709 ];
+    return nil;
+}
+
+static NSString *date_metadata(HuskExtractor *ex)
+{
+    AVMetadataItem *item = find_item(ex.metadataItems,
+        @[ AVMetadataIdentifierCommonCreationDate, AVMetadataIdentifieriTunesMetadataReleaseDate,
+           AVMetadataIdentifierID3MetadataRecordingTime, AVMetadataIdentifierID3MetadataYear,
+           AVMetadataIdentifierQuickTimeMetadataCreationDate ]);
+    if (!item) return nil;
+    NSDate *date = item.dateValue;
+    if (date) {
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        df.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+        df.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss.SSS'Z'";
+        return [df stringFromDate:date];
+    }
+    return string_value(item);
+}
+
+static NSString *track_number_metadata(HuskExtractor *ex, NSString *key)
+{
+    BOOL isTrack = [key isEqualToString:@"track"];
+    AVMetadataItem *item = find_item(ex.metadataItems, isTrack
+        ? @[ AVMetadataIdentifieriTunesMetadataTrackNumber, AVMetadataIdentifierID3MetadataTrackNumber ]
+        : @[ AVMetadataIdentifieriTunesMetadataDiscNumber, AVMetadataIdentifierID3MetadataPartOfASet ]);
+    if (!item) return nil;
+    id v = item.value;
+    if ([v isKindOfClass:[NSData class]]) {
+        NSData *d = v;
+        if (d.length >= 4) {
+            const uint8_t *b = d.bytes;
+            int n = (b[2] << 8) | b[3];
+            int total = d.length >= 6 ? ((b[4] << 8) | b[5]) : 0;
+            if (n > 0)
+                return total > 0 ? [NSString stringWithFormat:@"%d/%d", n, total]
+                                 : [NSString stringWithFormat:@"%d", n];
+        }
+        return nil;
+    }
+    return string_value(item);
+}
+
+static NSString *color_metadata(HuskExtractor *ex, NSString *key)
+{
+    HuskTrackInfo *vt = nil;
+    for (HuskTrackInfo *ti in ex.tracks) if (ti.video) { vt = ti; break; }
+    if (!vt || !vt.track.formatDescriptions.count) return nil;
+    CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)vt.track.formatDescriptions.firstObject;
+    CFDictionaryRef ext = CMFormatDescriptionGetExtensions(fmt);
+    if (!ext) return nil;
+    if ([key isEqualToString:@"colorStandard"]) {
+        CFStringRef p = CFDictionaryGetValue(ext, kCMFormatDescriptionExtension_ColorPrimaries);
+        if (!p) return nil;
+        if (CFEqual(p, kCVImageBufferColorPrimaries_ITU_R_709_2)) return @"1";   /* COLOR_STANDARD_BT709 */
+        if (CFEqual(p, kCVImageBufferColorPrimaries_EBU_3213)) return @"2";      /* COLOR_STANDARD_BT601_PAL */
+        if (CFEqual(p, kCVImageBufferColorPrimaries_SMPTE_C)) return @"4";       /* COLOR_STANDARD_BT601_NTSC */
+        if (CFEqual(p, kCVImageBufferColorPrimaries_ITU_R_2020)) return @"6";    /* COLOR_STANDARD_BT2020 */
+        return nil;
+    }
+    if ([key isEqualToString:@"colorTransfer"]) {
+        CFStringRef t = CFDictionaryGetValue(ext, kCMFormatDescriptionExtension_TransferFunction);
+        if (!t) return nil;
+        if (CFEqual(t, kCVImageBufferTransferFunction_ITU_R_709_2)) return @"2";       /* COLOR_TRANSFER_SMPTE_170M */
+        if (CFEqual(t, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) return @"7";  /* COLOR_TRANSFER_ST2084 */
+        if (CFEqual(t, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) return @"6";    /* COLOR_TRANSFER_HLG */
+        if (CFEqual(t, kCVImageBufferTransferFunction_SMPTE_240M_1995)) return @"4";   /* COLOR_TRANSFER_SMPTE_240 */
+        if (CFEqual(t, kCVImageBufferTransferFunction_Linear)) return @"0";            /* COLOR_TRANSFER_LINEAR */
+        if (CFEqual(t, kCVImageBufferTransferFunction_sRGB)) return @"1";              /* COLOR_TRANSFER_SRGB */
+        return nil;
+    }
+    CFBooleanRef full = CFDictionaryGetValue(ext, kCMFormatDescriptionExtension_FullRangeVideo);
+    if (!full) return nil;
+    return CFBooleanGetValue(full) ? @"1" : @"2";   /* COLOR_RANGE_FULL / COLOR_RANGE_LIMITED */
+}
+
+/* metadata(h, key) -> String: one metadata value by the Java side's key name, null when absent */
+NAT(X_metadata)
+{
+    (void)self;
+    HuskExtractor *ex = EX(a[0]);
+    const char *k = a[1].l ? tl_jni_string(a[1].l) : NULL;
+    if (!ex || !k) { *ret = L(NULL); return true; }
+    ensure_metadata(ex);
+    NSString *key = tl_nsstring(k);
+    NSString *result = nil;
+    if ([key isEqualToString:@"isDrm"]) {
+        result = ex.asset.hasProtectedContent ? @"yes" : nil;
+    } else if ([key isEqualToString:@"colorStandard"] || [key isEqualToString:@"colorTransfer"]
+               || [key isEqualToString:@"colorRange"]) {
+        result = color_metadata(ex, key);
+    } else if ([key isEqualToString:@"track"] || [key isEqualToString:@"disc"]) {
+        result = track_number_metadata(ex, key);
+    } else if ([key isEqualToString:@"date"]) {
+        result = date_metadata(ex);
+    } else if ([key isEqualToString:@"compilation"]) {
+        AVMetadataItem *item = find_item(ex.metadataItems, @[ AVMetadataIdentifieriTunesMetadataCompilation ]);
+        if (item) {
+            id v = item.value;
+            BOOL comp = NO;
+            if ([v isKindOfClass:[NSNumber class]]) comp = [v boolValue];
+            else if ([v isKindOfClass:[NSData class]] && [(NSData *)v length])
+                comp = ((const uint8_t *)[v bytes])[0] != 0;
+            result = comp ? @"1" : nil;
+        }
+    } else {
+        NSArray *idents = identifiers_for_key(key);
+        if (idents) result = string_value(find_item(ex.metadataItems, idents));
+    }
+    *ret = L(result ? tl_jni_new_string(result.UTF8String) : NULL);
+    return true;
+}
+
+/* artwork(h) -> byte[]: the embedded cover art's image bytes, null when there is none */
+NAT(X_artwork)
+{
+    (void)self;
+    HuskExtractor *ex = EX(a[0]);
+    if (!ex) { *ret = L(NULL); return true; }
+    ensure_metadata(ex);
+    AVMetadataItem *item = find_item(ex.metadataItems,
+        @[ AVMetadataIdentifierCommonArtwork, AVMetadataIdentifieriTunesMetadataCoverArt,
+           AVMetadataIdentifierID3MetadataAttachedPicture ]);
+    NSData *data = nil;
+    if (item) {
+        data = item.dataValue;
+        if (!data) {
+            id v = item.value;
+            if ([v isKindOfClass:[NSData class]]) data = v;
+            else if ([v isKindOfClass:[NSDictionary class]]) {
+                id inner = [(NSDictionary *)v objectForKey:@"data"];
+                if ([inner isKindOfClass:[NSData class]]) data = inner;
+            }
+        }
+    }
+    *ret = L(byte_array(data));
+    return true;
+}
+
+/* frameAtTime(h, timeUs, option, maxW, maxH, dims) -> int[] ARGB pixels, dims = {width, height} */
+NAT(X_frameAtTime)
+{
+    (void)self;
+    HuskExtractor *ex = EX(a[0]);
+    if (!ex) { *ret = L(NULL); return true; }
+    int64_t timeUs = a[1].j;
+    int option = a[2].i;
+    int maxW = a[3].i, maxH = a[4].i;
+    HuskTrackInfo *vt = nil;
+    for (HuskTrackInfo *ti in ex.tracks) if (ti.video) { vt = ti; break; }
+    if (!vt) { *ret = L(NULL); return true; }
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:ex.asset];
+    gen.appliesPreferredTrackTransform = YES;
+    switch (option) {
+    case 0: /* OPTION_PREVIOUS_SYNC */
+        gen.requestedTimeToleranceBefore = kCMTimePositiveInfinity;
+        gen.requestedTimeToleranceAfter = kCMTimeZero;
+        break;
+    case 1: /* OPTION_NEXT_SYNC */
+        gen.requestedTimeToleranceBefore = kCMTimeZero;
+        gen.requestedTimeToleranceAfter = kCMTimePositiveInfinity;
+        break;
+    case 3: /* OPTION_CLOSEST */
+        gen.requestedTimeToleranceBefore = kCMTimeZero;
+        gen.requestedTimeToleranceAfter = kCMTimeZero;
+        break;
+    default: /* OPTION_CLOSEST_SYNC */
+        gen.requestedTimeToleranceBefore = kCMTimePositiveInfinity;
+        gen.requestedTimeToleranceAfter = kCMTimePositiveInfinity;
+        break;
+    }
+    if (maxW > 0 && maxH > 0) gen.maximumSize = CGSizeMake(maxW, maxH);
+    NSError *err = nil;
+    CGImageRef img = [gen copyCGImageAtTime:CMTimeMake(timeUs, 1000000) actualTime:NULL error:&err];
+    if (!img) { *ret = L(NULL); return true; }
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    if (!w || !h) { CGImageRelease(img); *ret = L(NULL); return true; }
+    size_t bytesPerRow = w * 4;
+    uint8_t *buf = malloc(bytesPerRow * h);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, bytesPerRow, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(buf); CGImageRelease(img); *ret = L(NULL); return true; }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+    CGContextRelease(ctx);
+    CGImageRelease(img);
+    jobj *arr = tl_jni_new_prim_array('I', (uint32_t)(w * h));
+    arr->refs = 1u << 30;
+    int32_t *px = (int32_t *)arr->arr.data;
+    for (size_t i = 0; i < w * h; i++) {
+        const uint8_t *p = buf + i * 4;
+        px[i] = (int32_t)(((uint32_t)p[3] << 24) | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2]);
+    }
+    free(buf);
+    int32_t *dims = a[5].l ? (int32_t *)((jobj *)a[5].l)->arr.data : NULL;
+    if (dims) { dims[0] = (int32_t)w; dims[1] = (int32_t)h; }
+    *ret = L(arr);
+    return true;
+}
+
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_extractor[] = {
     { "open", "(Ljava/lang/String;Ljava/lang/String;)J", X_open },
     { "openFd", "(IJJ)J", X_openFd },
@@ -638,6 +923,9 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_extractor[] 
     { "seekTo", "(JJI)Z", X_seekTo },
     { "duration", "(J)J", X_duration },
     { "release", "(J)V", X_release },
+    { "metadata", "(JLjava/lang/String;)Ljava/lang/String;", X_metadata },
+    { "artwork", "(J)[B", X_artwork },
+    { "frameAtTime", "(JJIII[I)[I", X_frameAtTime },
     { NULL, NULL, NULL },
 };
 

@@ -157,7 +157,12 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         if (child.hasFocus()) requestChildFocus(child, child.findFocus());
         if (mRoot != null) {
             child.dispatchAttachedToWindow(mRoot, getVisibility());
-            WindowInsets in = mRoot.insets();
+            /* The insets as this parent last dispatched them, not the
+               root's raw ones (1.0.41): the raw dispatch re-padded a late
+               child whose ancestors had already consumed the insets (the
+               decor's margins), pushing its content a second bar-height
+               down. Before any dispatch the root's are the only ones. */
+            WindowInsets in = mDispatchedInsets != null ? mDispatchedInsets : mRoot.insets();
             if (in != null) child.dispatchApplyWindowInsets(in);
         }
         onViewAdded(child);
@@ -275,9 +280,16 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     @Override public void dispatchVisibilityChanged(View changed, int v) { super.dispatchVisibilityChanged(changed, v); for (int i = 0; i < mChildrenCount; i++) mChildren[i].dispatchVisibilityChanged(changed, v); }
     @Override public void dispatchConfigurationChanged(android.content.res.Configuration c) { super.dispatchConfigurationChanged(c); for (int i = 0; i < mChildrenCount; i++) mChildren[i].dispatchConfigurationChanged(c); }
     @Override public void dispatchSystemUiVisibilityChanged(int v) { super.dispatchSystemUiVisibilityChanged(v); for (int i = 0; i < mChildrenCount; i++) mChildren[i].dispatchSystemUiVisibilityChanged(v); }
+    /* The insets this group last handed its children (the final threaded
+       result), for a child added after the dispatch. */
+    private WindowInsets mDispatchedInsets;
     @Override public WindowInsets dispatchApplyWindowInsets(WindowInsets in) {
         WindowInsets r = super.dispatchApplyWindowInsets(in);
-        if (!r.isConsumed()) for (int i = 0; i < mChildrenCount; i++) { r = mChildren[i].dispatchApplyWindowInsets(r); if (r.isConsumed()) break; }
+        /* As Android: every child hears the dispatch, consumed or not -- a
+           consuming sibling must not silence the later siblings' listeners
+           (they still fire, with the consumed insets) (1.0.41). */
+        for (int i = 0; i < mChildrenCount; i++) r = mChildren[i].dispatchApplyWindowInsets(r);
+        mDispatchedInsets = r;
         return r;
     }
     void onChildVisibilityChanged(View child, int old, int now) {}

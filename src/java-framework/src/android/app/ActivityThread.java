@@ -14,6 +14,72 @@ public final class ActivityThread {
     final java.util.ArrayList<Application> mAllApplications = new java.util.ArrayList<>();
     Instrumentation mInstrumentation = new Instrumentation();
     final android.util.ArrayMap<Object, Object> mProviderMap = new android.util.ArrayMap<>();
+    /* The main-thread handler and the live activity/service tables packers and APM SDKs walk by
+       reflection (Matrix hooks mH's callback; loaders iterate mActivities for the top activity). */
+    H mH;
+    final android.util.ArrayMap<android.os.IBinder, ActivityClientRecord> mActivities = new android.util.ArrayMap<>();
+    final android.util.ArrayMap<android.os.IBinder, Service> mServices = new android.util.ArrayMap<>();
+    final android.util.ArrayMap<android.content.ComponentName, Service> mServicesByName = new android.util.ArrayMap<>();
+
+    /** ActivityThread's handler: Husk drives the lifecycle itself, so protocol messages are
+     *  swallowed here; a callback an app installs (the usual Matrix/Jarvis hook) still sees
+     *  every message posted to mH first, as on Android. */
+    public static final class H extends android.os.Handler {
+        public static final int LAUNCH_ACTIVITY = 100, PAUSE_ACTIVITY = 101, PAUSE_ACTIVITY_FINISHING = 102,
+            STOP_ACTIVITY_SHOW = 103, STOP_ACTIVITY_HIDE = 104, SHOW_WINDOW = 105, HIDE_WINDOW = 106,
+            RESUME_ACTIVITY = 107, SEND_RESULT = 108, DESTROY_ACTIVITY = 109, BIND_APPLICATION = 110,
+            EXIT_APPLICATION = 111, NEW_INTENT = 112, RECEIVER = 113, CREATE_SERVICE = 114,
+            SERVICE_ARGS = 115, STOP_SERVICE = 116, CONFIGURATION_CHANGED = 118, CLEAN_UP_CONTEXT = 119,
+            GC_WHEN_IDLE = 120, BIND_SERVICE = 121, UNBIND_SERVICE = 122, DUMP_SERVICE = 123,
+            LOW_MEMORY = 124, ACTIVITY_CONFIGURATION_CHANGED = 125, RELAUNCH_ACTIVITY = 126,
+            PROFILER_CONTROL = 127, CREATE_BACKUP_AGENT = 128, DESTROY_BACKUP_AGENT = 129,
+            SUICIDE = 130, REMOVE_PROVIDER = 131, ENABLE_JIT = 132, DISPATCH_PACKAGE_BROADCAST = 133,
+            SCHEDULE_CRASH = 134, DUMP_HEAP = 135, DUMP_ACTIVITY = 136, SLEEPING = 137,
+            SET_CORE_SETTINGS = 138, UPDATE_PACKAGE_COMPATIBILITY_INFO = 139, TRIM_MEMORY = 140,
+            DUMP_PROVIDER = 141, UNSTABLE_PROVIDER_DIED = 142, REQUEST_ASSIST_CONTEXT_EXTRAS = 143,
+            TRANSLUCENT_CONVERSION_COMPLETE = 144, INSTALL_PROVIDER = 145, ON_NEW_ACTIVITY_OPTIONS = 146,
+            CANCEL_VISIBLE_BEHIND = 147, BACKGROUND_VISIBLE_BEHIND_CHANGED = 148,
+            ENTER_ANIMATION_COMPLETE = 149, START_BINDER_TRACKING = 150, STOP_BINDER_TRACKING = 151,
+            MULTI_WINDOW_MODE_CHANGED = 152, PICTURE_IN_PICTURE_MODE_CHANGED = 153,
+            LOCAL_VOICE_INTERACTION_STARTED = 154, ATTACH_AGENT = 155, APPLICATION_INFO_CHANGED = 156,
+            RUN_ISOLATED_ENTRY_POINT = 157, EXECUTE_TRANSACTION = 159, RELAUNCH_ACTIVITY_LOCAL = 160,
+            PURGE_RESOURCES = 161, ATTACH_SPLASH_SCREEN_VIEW = 162, STOP_ACTIVITY = 163;
+        H() { super(android.os.Looper.getMainLooper()); }
+        @Override public void handleMessage(android.os.Message msg) {}
+        public static String codeToString(int code) {
+            switch (code) {
+                case LAUNCH_ACTIVITY: return "LAUNCH_ACTIVITY";
+                case PAUSE_ACTIVITY: return "PAUSE_ACTIVITY";
+                case RESUME_ACTIVITY: return "RESUME_ACTIVITY";
+                case DESTROY_ACTIVITY: return "DESTROY_ACTIVITY";
+                case BIND_APPLICATION: return "BIND_APPLICATION";
+                case NEW_INTENT: return "NEW_INTENT";
+                case RECEIVER: return "RECEIVER";
+                case CREATE_SERVICE: return "CREATE_SERVICE";
+                case STOP_SERVICE: return "STOP_SERVICE";
+                case EXECUTE_TRANSACTION: return "EXECUTE_TRANSACTION";
+                default: return Integer.toString(code);
+            }
+        }
+    }
+
+    /** Husk: an activity was attached (Activity.huskAttach); record it as ActivityThread does. */
+    public android.os.IBinder huskRegisterActivity(Activity activity) {
+        ActivityClientRecord r = new ActivityClientRecord();
+        r.token = new android.os.Binder();
+        r.activity = activity;
+        r.intent = activity.getIntent();
+        r.packageInfo = LoadedApk.self();
+        synchronized (mActivities) { mActivities.put(r.token, r); }
+        return r.token;
+    }
+    public void huskUnregisterActivity(Activity activity) {
+        synchronized (mActivities) {
+            for (int i = mActivities.size() - 1; i >= 0; i--) {
+                if (mActivities.valueAt(i).activity == activity) mActivities.removeAt(i);
+            }
+        }
+    }
 
     static final class AppBindData {
         LoadedApk info;
@@ -28,6 +94,7 @@ public final class ActivityThread {
     /** Husk: the app's Application was made (AppRunner.run). */
     public static void huskBind(Application app) {
         ActivityThread t = sCurrent;
+        if (t.mH == null) t.mH = new H();
         LoadedApk apk = LoadedApk.self();
         apk.huskSetApplication(app);
         AppBindData d = new AppBindData();
@@ -57,7 +124,11 @@ public final class ActivityThread {
     public String getProcessName() { return currentProcessName(); }
     public android.content.Context getSystemContext() { return currentApplication(); }
     public android.os.Looper getLooper() { return android.os.Looper.getMainLooper(); }
-    public android.os.Handler getHandler() { return new android.os.Handler(android.os.Looper.getMainLooper()); }
+    public android.os.Handler getHandler() {
+        H h = mH;
+        if (h == null) { h = new H(); mH = h; }
+        return h;
+    }
     public android.content.res.Configuration getConfiguration() { Application a = currentApplication(); return a != null ? a.getResources().getConfiguration() : new android.content.res.Configuration(); }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     public static final boolean DEBUG_BROADCAST = false;
@@ -94,8 +165,13 @@ public final class ActivityThread {
     public android.content.Context createDisplayContextIfNeeded(android.content.Context p0, android.app.ActivityThread.ReceiverData p1) { return null; }
     public android.content.Context createSystemUiContextForTesting(int p0) { return null; }
     public java.util.Map getActivitiesToBeDestroyed() { return new java.util.HashMap(); }
-    public android.app.Activity getActivity(android.os.IBinder p0) { return null; }
-    public android.app.ActivityThread.ActivityClientRecord getActivityClient(android.os.IBinder p0) { return null; }
+    public android.app.Activity getActivity(android.os.IBinder p0) {
+        ActivityClientRecord r = getActivityClient(p0);
+        return r != null ? r.activity : null;
+    }
+    public android.app.ActivityThread.ActivityClientRecord getActivityClient(android.os.IBinder p0) {
+        synchronized (mActivities) { return mActivities.get(p0); }
+    }
     public java.util.concurrent.Executor getExecutor() { return null; }
     public android.app.Activity getLastCreatedActivity() { return null; }
     public android.app.LoadedApk getPackageInfoNoCheck(android.content.pm.ApplicationInfo p0) { return LoadedApk.self(); }
@@ -142,6 +218,11 @@ public final class ActivityThread {
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write
     public static final class ActivityClientRecord {
         private final java.util.HashMap<String, Object> huskProps = new java.util.HashMap<>();
+        public Activity activity;
+        public android.content.Intent intent;
+        public android.content.pm.ActivityInfo activityInfo;
+        public boolean paused;
+        public boolean stopped;
         public android.os.IBinder assistToken;
         public android.os.IBinder initialCallerInfoAccessToken;
         public boolean isForward;

@@ -14,4 +14,10 @@ const char *gl_str(jobj *s);                    /* UTF-8; NULL for null */
 void *gl_array(jobj *arr, int32_t offset);      /* the elements from offset, or NULL */
 void *gl_buffer(jobj *buffer);                  /* a java.nio buffer's elements from its position, or NULL */
 
+/* Helpers for the hand-written GLES natives (String[] arguments, Buffer / String[] results), in husk-tl-dvm-gles30.c. */
+int32_t gl_str_array(jobj *arr, const char ***out);     /* a String[] as C strings: a malloc'd vector (caller frees it, the strings are borrowed); the count, or -1 */
+jobj *gl_string_array(const char *const *v, int32_t n); /* a String[] of the C strings */
+jobj *gl_direct_buffer(void *addr, int32_t cap);        /* a DirectByteBuffer over addr[0..cap), or NULL */
+int32_t gl_buffer_remaining(jobj *buffer);              /* elements from position to limit, or -1 */
+
 #endif

@@ -371,7 +371,7 @@ static BOOL replaceIcons(id list, NSArray<HuskNativeHomeTile *> *tiles, HuskNati
         ![list respondsToSelector:@selector(addIcon:)]) return NO;
     for (id icon in [[list icons] copy]) [list removeIcon:icon];
     for (HuskNativeHomeTile *tile in tiles) {
-        NSString *identifier = [@"org.husk.home." stringByAppendingString:tile.identifier];
+        NSString *identifier = [@"org.husk.home." stringByAppendingString:(tile.identifier ?: @"")];
         id icon = [[tileClass alloc] initWithLeafIdentifier:identifier applicationBundleID:identifier];
         if (!icon) return NO;
         objc_setAssociatedObject(icon, &tileKey, tile, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

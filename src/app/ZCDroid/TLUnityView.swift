@@ -95,6 +95,10 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// The app's other APKs -- splits, an asset pack -- which an SDL game's libraries and data may be in.
     private let extraApks: [String]
     private let dataDir: String
+    /// The /sdcard shared root resolved for this launch (1.0.41):
+    /// Android/Shared Storage when reachable, else the container
+    /// fallback. Set on the native side before the engine starts.
+    private let sharedStorage: String
     let engine: TLNativeEngine
     /// A portrait game is told its size when the screen is taller than wide, as a landscape one is when it is wider.
     private let portrait: Bool
@@ -242,7 +246,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// The app hid/showed its system bars: the host (ZC) hides/shows its own chrome to match.
     var onBarsHidden: ((Bool) -> Void)?
 
-    init(apk: String, extraApks: [String] = [], dataDir: String, engine: TLNativeEngine, portrait: Bool = false, scale: CGFloat = 2) {
+    init(apk: String, extraApks: [String] = [], dataDir: String, sharedStorage: String = TranslationLayer.sharedStorage.path, engine: TLNativeEngine, portrait: Bool = false, scale: CGFloat = 2) {
         self.apk = apk
         self.portrait = portrait
         switch engine {
@@ -263,6 +267,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         default: self.landscapeSide = .sensor
         }
         self.dataDir = dataDir
+        self.sharedStorage = sharedStorage
         self.engine = engine
         self.extraApks = extraApks
         super.init(frame: .zero)
@@ -361,6 +366,17 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             self.publishLayerState()
             husk_unity_set_paused(true)
             HuskLog.log("surface", "entered background; engine paused (frames=\(husk_unity_frames()) state=\(husk_unity_state()) jitHeld=\(husk_ios_jit_mapping_held()))")
+            // Flush now, not at exit (1.0.41): backgrounding is
+            // the last moment the core is guaranteed to run
+            // before a host kill, and the host's staging
+            // writeback copies whatever is on disk when the
+            // process dies. The pause above already queues the
+            // activity's onPause (which flushes preferences);
+            // this direct flush covers a pause queue that has
+            // not drained yet. Off the main queue: it waits.
+            DispatchQueue.global(qos: .utility).async {
+                ZCDroidModel.flushGuestData(reason: "background")
+            }
         }
         NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
@@ -532,14 +548,17 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         // 24pt floor: no bar sits on a window side edge (1.0.32).
         let statusBarH = window?.windowScene?.statusBarManager?.statusBarFrame.height ?? 0
         let topEdge = max(s.top, statusBarH, topFloor)
-        // The host's Android navigation bar (52pt, drawn over the guest's
-        // bottom edge) is the surface's bottom inset, as Android's nav bar
-        // is: the guest safe area reports only the home indicator (34pt),
-        // so bottom-anchored dialogs slid under the bar and their buttons
-        // could not be tapped (Wandoujia, Jonny 22:11 CST). Floor every
-        // component sourced from the window's bottom edge at the bar's
-        // height (1.0.32).
-        let sb = max(s.bottom, 52)
+        // The host's Android navigation bar is the surface's bottom inset,
+        // as Android's nav bar is. The guest's bottom safe area already
+        // carries the bar's whole reserved room (ZC 2.0.0.39 unified the
+        // rule, 2.0.0.50 made maximized unconditional: 52pt at the screen's
+        // bottom, 42pt floating, 0 folded or switched off), so it is
+        // reported as-is (1.0.41). The 52pt floor from 1.0.32 predates
+        // that contract -- the guest then reported only the home
+        // indicator and dialogs slid under the bar (Wandoujia, Jonny
+        // 22:11 CST) -- and now it invents a bar-height inset under a
+        // folded bar and 10pt too much under a floating one.
+        let sb = s.bottom
         switch presentationMode {
         case .rotatedTopRight:
             // Surface left = window top, surface top = window right.
@@ -1098,8 +1117,9 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         }
         for extra in extraApks.prefix(15) { husk_native_add_package(extra) }
         // Android's shared storage, one folder for every game: a game that keeps its data in a folder of its own on /sdcard finds it
-        // in Husk's "Shared Storage", which can be filled from Files or Finder.
-        husk_native_set_shared_storage(TranslationLayer.sharedStorage.path)
+        // under the shared root resolved at launch (1.0.41: the host layout's Android/Shared Storage, so the files live in the
+        // host's permanent home and show in Files; the container folder only when the host root is out of the sandbox's reach).
+        husk_native_set_shared_storage(sharedStorage)
         // The CA certificates and system fonts Android keeps under /system, as the app carries them.
         if let sys = Bundle.main.resourcePath.map({ $0 + "/android-system" }), FileManager.default.fileExists(atPath: sys) {
             husk_native_set_system_files(sys + "/cacerts", sys)
@@ -1681,6 +1701,8 @@ struct TLUnityScreen: UIViewRepresentable {
     let apk: String
     var extraApks: [String] = []
     let dataDir: String
+    /// The /sdcard shared root resolved for this launch (1.0.41).
+    var sharedStorage: String = TranslationLayer.sharedStorage.path
     var engine: TLNativeEngine = .unity
     var portrait = false
     var scale: CGFloat = 2
@@ -1698,9 +1720,9 @@ struct TLUnityScreen: UIViewRepresentable {
     private static var shared: [String: TLUnityUIView] = [:]
 
     /// The game's one view, made the first time it is asked for.
-    static func view(apk: String, extraApks: [String], dataDir: String, engine: TLNativeEngine, portrait: Bool, scale: CGFloat) -> TLUnityUIView {
+    static func view(apk: String, extraApks: [String], dataDir: String, sharedStorage: String = TranslationLayer.sharedStorage.path, engine: TLNativeEngine, portrait: Bool, scale: CGFloat) -> TLUnityUIView {
         if let view = shared[apk] { return view }
-        let view = TLUnityUIView(apk: apk, extraApks: extraApks, dataDir: dataDir, engine: engine, portrait: portrait, scale: scale)
+        let view = TLUnityUIView(apk: apk, extraApks: extraApks, dataDir: dataDir, sharedStorage: sharedStorage, engine: engine, portrait: portrait, scale: scale)
         shared[apk] = view
         return view
     }
@@ -1714,7 +1736,7 @@ struct TLUnityScreen: UIViewRepresentable {
             view.transform = .identity
             view.onStats = onStats; view.onThreeFingerTap = onThreeFingerTap; return view
         }
-        let view = TLUnityUIView(apk: apk, extraApks: extraApks, dataDir: dataDir, engine: engine, portrait: portrait, scale: scale)
+        let view = TLUnityUIView(apk: apk, extraApks: extraApks, dataDir: dataDir, sharedStorage: sharedStorage, engine: engine, portrait: portrait, scale: scale)
         view.windowed = windowed
         view.edgeBackEnabled = edgeBack
         view.localeTag = locale

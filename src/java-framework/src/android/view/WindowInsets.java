@@ -60,10 +60,14 @@ public final class WindowInsets {
     public boolean hasStableInsets() { return (mSystem.left | mSystem.top | mSystem.right | mSystem.bottom) != 0; }
     public boolean isConsumed() { return mConsumed && mCutoutConsumed; }
     public boolean isRound() { return false; }
-    public WindowInsets consumeSystemWindowInsets() { WindowInsets i = new WindowInsets(mSystem, mIme, true); i.mCutout = mCutout; i.mCutoutConsumed = mCutoutConsumed; return i; }
+    /* Consuming/replacing keeps the bars' visibility and the stable
+       insets (1.0.41): a child handed consumed insets still answers
+       isVisible and getInsetsIgnoringVisibility truthfully, as Android's
+       does -- the old copies reset both. */
+    public WindowInsets consumeSystemWindowInsets() { WindowInsets i = new WindowInsets(mSystem, mIme, true); i.mCutout = mCutout; i.mCutoutConsumed = mCutoutConsumed; i.mStatusVisible = mStatusVisible; i.mNavVisible = mNavVisible; i.mStable = mStable; return i; }
     public WindowInsets consumeStableInsets() { return this; }
     public WindowInsets consumeDisplayCutout() { WindowInsets i = new WindowInsets(this); i.mCutout = null; i.mCutoutConsumed = true; return i; }
-    public WindowInsets replaceSystemWindowInsets(int l, int t, int r, int b) { WindowInsets i = new WindowInsets(Insets.of(l, t, r, b), Insets.NONE, false); i.mCutout = mCutout; i.mCutoutConsumed = mCutoutConsumed; return i; }
+    public WindowInsets replaceSystemWindowInsets(int l, int t, int r, int b) { WindowInsets i = new WindowInsets(Insets.of(l, t, r, b), Insets.NONE, false); i.mCutout = mCutout; i.mCutoutConsumed = mCutoutConsumed; i.mStatusVisible = mStatusVisible; i.mNavVisible = mNavVisible; i.mStable = mStable; return i; }
     public WindowInsets replaceSystemWindowInsets(Rect r) { return replaceSystemWindowInsets(r.left, r.top, r.right, r.bottom); }
     public WindowInsets inset(int l, int t, int r, int b) { return replaceSystemWindowInsets(Math.max(0, getSystemWindowInsetLeft() - l), Math.max(0, getSystemWindowInsetTop() - t), Math.max(0, getSystemWindowInsetRight() - r), Math.max(0, getSystemWindowInsetBottom() - b)); }
     public WindowInsets inset(Insets i) { return inset(i.left, i.top, i.right, i.bottom); }
@@ -106,19 +110,39 @@ public final class WindowInsets {
     public android.view.RoundedCorner getRoundedCorner(int p) { return null; }
     @Override public String toString() { return "WindowInsets{systemWindowInsets=" + mSystem + " ime=" + mIme + (mConsumed ? " consumed" : "") + "}"; }
     public static final class Builder {
-        private Insets sys = Insets.NONE, ime = Insets.NONE; private DisplayCutout cut;
+        private Insets sys = Insets.NONE, ime = Insets.NONE, stable; private DisplayCutout cut;
+        private boolean statusVisible = true, navVisible = true;
         public Builder() {}
-        public Builder(WindowInsets w) { sys = w.mSystem; ime = w.mIme; cut = w.mCutout; }
+        public Builder(WindowInsets w) { sys = w.mSystem; ime = w.mIme; cut = w.mCutout; stable = w.mStable; statusVisible = w.mStatusVisible; navVisible = w.mNavVisible; }
         public Builder setSystemWindowInsets(Insets i) { sys = i; return this; }
-        public Builder setStableInsets(Insets i) { return this; }
-        public Builder setInsets(int types, Insets i) { if ((types & 8) != 0) ime = i; else sys = i; return this; }
-        public Builder setInsetsIgnoringVisibility(int types, Insets i) { return this; }
-        public Builder setVisible(int types, boolean v) { return this; }
+        public Builder setStableInsets(Insets i) { stable = i; return this; }
+        /* Per type, as Android's builder (1.0.41): AndroidX sets one type
+           at a time (statusBars, then navigationBars), and replacing the
+           whole system insets each time kept only the last type's values. */
+        public Builder setInsets(int types, Insets i) {
+            if ((types & 1) != 0) sys = Insets.of(sys.left, i.top, sys.right, sys.bottom);
+            if ((types & 2) != 0) sys = Insets.of(i.left, sys.top, i.right, i.bottom);
+            if ((types & 8) != 0) ime = i;
+            if ((types & 128) != 0) cut = new DisplayCutout(new Rect(i.left, i.top, i.right, i.bottom), null);
+            return this;
+        }
+        public Builder setInsetsIgnoringVisibility(int types, Insets i) {
+            Insets s = stable != null ? stable : Insets.NONE;
+            if ((types & 1) != 0) s = Insets.of(s.left, i.top, s.right, s.bottom);
+            if ((types & 2) != 0) s = Insets.of(i.left, s.top, i.right, i.bottom);
+            stable = s;
+            return this;
+        }
+        public Builder setVisible(int types, boolean v) {
+            if ((types & 1) != 0) statusVisible = v;
+            if ((types & 2) != 0) navVisible = v;
+            return this;
+        }
         public Builder setDisplayCutout(DisplayCutout c) { cut = c; return this; }
         public Builder setSystemGestureInsets(Insets i) { return this; }
         public Builder setMandatorySystemGestureInsets(Insets i) { return this; }
         public Builder setTappableElementInsets(Insets i) { return this; }
-        public WindowInsets build() { WindowInsets w = new WindowInsets(sys, ime, false); w.mCutout = cut; return w; }
+        public WindowInsets build() { WindowInsets w = new WindowInsets(sys, ime, false); w.mCutout = cut; w.mStable = stable; w.mStatusVisible = statusVisible; w.mNavVisible = navVisible; return w; }
         // ---- generated by tools/compat/fillmembers.py (Builder): the platform's members this class does not write (signatures only)
         public android.view.WindowInsets.Builder setBoundingRects(int p0, java.util.List p1) { return this; }
         public android.view.WindowInsets.Builder setBoundingRectsIgnoringVisibility(int p0, java.util.List p1) { return this; }

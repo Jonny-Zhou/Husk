@@ -6,6 +6,53 @@
 
 jobj *dvm_new_string_utf8(const char *s);
 
+/* Hand-written: gen/gles.py cannot emit String[] arguments. ANGLE over Metal is ES 3.0 and has no
+ * separable programs, so glCreateShaderProgramv is emulated from the ES 3.0 shader/program entry
+ * points (the glShaderSource/glCompileShader/glLinkProgram adapters still downgrade 310 es shaders).
+ * As in the spec, a program whose shader fails to compile or link is still returned, with the
+ * failure in its info log; 0 means the shader or program could not be created at all. */
+#include <stdlib.h>
+
+static bool G31_glCreateShaderProgramv_0(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self;
+    ret->j = 0;
+    const char **src;
+    int32_t n = gl_str_array(a[1].l, &src);
+    if (n < 0) return true;
+    for (int32_t i = 0; i < n; i++) if (!src[i]) { free(src); return true; }
+    static int32_t (*create_shader)(int32_t);
+    static void (*source)(int32_t, int32_t, const char *const *, const int32_t *);
+    static void (*compile)(int32_t);
+    static int32_t (*create_program)(void);
+    static void (*attach)(int32_t, int32_t);
+    static void (*link)(int32_t);
+    static void (*del_shader)(int32_t);
+    static void (*prog_param)(int32_t, int32_t, int32_t);
+    if (!create_shader) create_shader = (int32_t (*)(int32_t))gl_fn("glCreateShader");
+    if (!source) source = (void (*)(int32_t, int32_t, const char *const *, const int32_t *))gl_fn("glShaderSource");
+    if (!compile) compile = (void (*)(int32_t))gl_fn("glCompileShader");
+    if (!create_program) create_program = (int32_t (*)(void))gl_fn("glCreateProgram");
+    if (!attach) attach = (void (*)(int32_t, int32_t))gl_fn("glAttachShader");
+    if (!link) link = (void (*)(int32_t))gl_fn("glLinkProgram");
+    if (!del_shader) del_shader = (void (*)(int32_t))gl_fn("glDeleteShader");
+    if (!prog_param) prog_param = (void (*)(int32_t, int32_t, int32_t))gl_fn("glProgramParameteri");
+    if (!create_shader || !source || !compile || !create_program || !attach || !link || !del_shader) { free(src); return true; }
+    int32_t shader = create_shader(a[0].i);
+    if (!shader) { free(src); return true; }
+    source(shader, n, src, NULL);
+    free(src);
+    compile(shader);
+    int32_t program = create_program();
+    if (!program) { del_shader(shader); return true; }
+    attach(program, shader);
+    if (prog_param) prog_param(program, 0x8258 /* GL_PROGRAM_SEPARABLE */, 1);
+    link(program);
+    del_shader(shader);
+    ret->j = (uint32_t)program;
+    return true;
+}
+
 static bool G31__nativeClassInit_0(jobj *self, const jvalue *a, jvalue *ret)
 {
     (void)self; (void)a;
@@ -904,6 +951,7 @@ const gl_native k_gles31[] = {
     { "glBindImageTexture", "(IIIZIII)V", G31_glBindImageTexture_0 },
     { "glBindProgramPipeline", "(I)V", G31_glBindProgramPipeline_0 },
     { "glBindVertexBuffer", "(IIJI)V", G31_glBindVertexBuffer_0 },
+    { "glCreateShaderProgramv", "(I[Ljava/lang/String;)I", G31_glCreateShaderProgramv_0 },
     { "glDeleteProgramPipelines", "(ILjava/nio/IntBuffer;)V", G31_glDeleteProgramPipelines_0 },
     { "glDeleteProgramPipelines", "(I[II)V", G31_glDeleteProgramPipelines_1 },
     { "glDispatchCompute", "(III)V", G31_glDispatchCompute_0 },

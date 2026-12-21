@@ -188,11 +188,60 @@ static bool G32_glGetDebugMessageLog_0(jobj *self, const jvalue *a, jvalue *ret)
 }
 static bool G32_glGetDebugMessageLog_1(jobj *self, const jvalue *a, jvalue *ret)
 {
-    (void)self; (void)a;
-    static int32_t (*f)(int32_t, void *, void *, void *, void *, void *, void *);
-    if (!f) f = (int32_t (*)(int32_t, void *, void *, void *, void *, void *, void *))gl_fn("glGetDebugMessageLog");
+    (void)self;
+    /* Hand-fixed: the generated form dropped the C function's bufSize (the ByteBuffer's remaining). */
+    static int32_t (*f)(int32_t, int32_t, void *, void *, void *, void *, void *, void *);
+    if (!f) f = (int32_t (*)(int32_t, int32_t, void *, void *, void *, void *, void *, void *))gl_fn("glGetDebugMessageLog");
     if (!f) { ret->j = 0; return true; }
-    ret->j = (uint32_t)f(a[0].i, gl_buffer(a[1].l), gl_buffer(a[2].l), gl_buffer(a[3].l), gl_buffer(a[4].l), gl_buffer(a[5].l), gl_buffer(a[6].l));
+    int32_t rem = gl_buffer_remaining(a[6].l);
+    ret->j = (uint32_t)f(a[0].i, rem < 0 ? 0 : rem, gl_buffer(a[1].l), gl_buffer(a[2].l), gl_buffer(a[3].l), gl_buffer(a[4].l), gl_buffer(a[5].l), gl_buffer(a[6].l));
+    return true;
+}
+/* Hand-written: the String[] forms gen/gles.py cannot emit. The debug-message setters are no-ops in
+ * this stack, so the log is empty unless the driver itself queued messages; either way the result is
+ * the messages the driver returns, split by their lengths, never null. */
+#include <stdlib.h>
+static jobj *debug_log_strings(int32_t count, int32_t *sources, int32_t *types, int32_t *ids, int32_t *sevs)
+{
+    if (count <= 0) return gl_string_array(NULL, 0);
+    static uint32_t (*f)(int32_t, int32_t, void *, void *, void *, void *, void *, void *);
+    if (!f) f = (uint32_t (*)(int32_t, int32_t, void *, void *, void *, void *, void *, void *))gl_fn("glGetDebugMessageLog");
+    if (!f) return gl_string_array(NULL, 0);
+    int32_t bufSize = count * 512;
+    if (bufSize > 1 << 20) bufSize = 1 << 20;
+    int32_t *lens = malloc(sizeof(*lens) * (size_t)count);
+    char *msg = malloc((size_t)bufSize);
+    if (!lens || !msg) { free(lens); free(msg); return gl_string_array(NULL, 0); }
+    uint32_t got = f(count, bufSize, sources, types, ids, sevs, lens, msg);
+    if (got > (uint32_t)count) got = (uint32_t)count;
+    const char **strs = malloc(sizeof(*strs) * (got ? got : 1));
+    size_t total = 0;
+    for (uint32_t i = 0; i < got; i++) total += (size_t)(lens[i] > 0 ? lens[i] : 0) + 1;
+    char *arena = malloc(total ? total : 1);
+    if (!strs || !arena) { free(lens); free(msg); free(strs); free(arena); return gl_string_array(NULL, 0); }
+    size_t off = 0, used = 0;
+    for (uint32_t i = 0; i < got; i++) {
+        int32_t l = lens[i] > 0 ? lens[i] : 0;
+        if (off + (size_t)l > (size_t)bufSize) l = (int32_t)((size_t)bufSize - off);
+        strs[i] = arena + used;
+        memcpy(arena + used, msg + off, (size_t)l); arena[used + (size_t)l] = 0;
+        used += (size_t)l + 1;
+        off += (size_t)(lens[i] > 0 ? lens[i] : 0) + 1;
+    }
+    jobj *arr = gl_string_array(strs, (int32_t)got);
+    free(lens); free(msg); free(strs); free(arena);
+    return arr;
+}
+static bool G32_glGetDebugMessageLog_2(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self;
+    ret->j = 0; ret->l = debug_log_strings(a[0].i, gl_buffer(a[1].l), gl_buffer(a[2].l), gl_buffer(a[3].l), gl_buffer(a[4].l));
+    return true;
+}
+static bool G32_glGetDebugMessageLog_3(jobj *self, const jvalue *a, jvalue *ret)
+{
+    (void)self;
+    ret->j = 0; ret->l = debug_log_strings(a[0].i, gl_array(a[1].l, a[2].i), gl_array(a[3].l, a[4].i), gl_array(a[5].l, a[6].i), gl_array(a[7].l, a[8].i));
     return true;
 }
 static bool G32_glGetGraphicsResetStatus_0(jobj *self, const jvalue *a, jvalue *ret)
@@ -560,6 +609,8 @@ const gl_native k_gles32[] = {
     { "glFramebufferTexture", "(IIII)V", G32_glFramebufferTexture_0 },
     { "glGetDebugMessageLog", "(II[II[II[II[II[II[BI)I", G32_glGetDebugMessageLog_0 },
     { "glGetDebugMessageLog", "(ILjava/nio/IntBuffer;Ljava/nio/IntBuffer;Ljava/nio/IntBuffer;Ljava/nio/IntBuffer;Ljava/nio/IntBuffer;Ljava/nio/ByteBuffer;)I", G32_glGetDebugMessageLog_1 },
+    { "glGetDebugMessageLog", "(ILjava/nio/IntBuffer;Ljava/nio/IntBuffer;Ljava/nio/IntBuffer;Ljava/nio/IntBuffer;)[Ljava/lang/String;", G32_glGetDebugMessageLog_2 },
+    { "glGetDebugMessageLog", "(I[II[II[II[II)[Ljava/lang/String;", G32_glGetDebugMessageLog_3 },
     { "glGetGraphicsResetStatus", "()I", G32_glGetGraphicsResetStatus_0 },
     { "glGetObjectLabel", "(II)Ljava/lang/String;", G32_glGetObjectLabel_0 },
     { "glGetObjectPtrLabel", "(J)Ljava/lang/String;", G32_glGetObjectPtrLabel_0 },

@@ -56,6 +56,7 @@ bool tl_ld_covers(const void *addr, size_t bytes);
 #include <libkern/OSCacheControl.h>
 #include <unistd.h>
 #include <utime.h>
+#include <zlib.h>
 
 /* ------------------------------------------------------------ path mapping */
 
@@ -107,6 +108,21 @@ static int synth_file_n(const void *content, size_t n)
     lseek(fd, 0, SEEK_SET);
     return fd;
 }
+
+/* memfd_create: an anonymous file the guest can mmap and share by descriptor -- an unlinked
+ * temporary in the app's own folder, as the synthetic files above are made. */
+static int b_memfd_create(const char *name, unsigned flags)
+{
+    (void)name;
+    int fd = synth_file_n("", 0);
+    if (fd < 0) { tl_set_guest_errno(24); return -1; }
+    if (flags & 1u /* MFD_CLOEXEC */) {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+    return fd;
+}
+static int b_readahead(int fd, int64_t offset, size_t count) { (void)fd; (void)offset; (void)count; return 0; }
 
 /* The guest process's name (its package), as /proc reports it. Apps read /proc/<pid>/cmdline to learn
  * which process they are (Wandoujia's AFU log class splits it in <clinit>; WeChat and Woodbox gate
@@ -1441,6 +1457,26 @@ static void *b_readdir(void *dp)
     g->ent.d_ino = e->d_ino; g->ent.d_off = 0; g->ent.d_reclen = sizeof(guest_dirent); g->ent.d_type = e->d_type;
     snprintf(g->ent.d_name, sizeof(g->ent.d_name), "%s", e->d_name);
     return &g->ent;
+}
+static int b_readdir_r(void *dp, guest_dirent *entry, guest_dirent **result)
+{
+    guest_dirent *e = b_readdir(dp);
+    if (!e) { if (result) *result = NULL; return 0; }
+    *entry = *e;
+    if (result) *result = entry;
+    return 0;
+}
+
+/* The gz file family: gzopen crosses the path boundary, the rest work on the opaque host
+ * gzFile gzopen/gzdopen hand back, so they are the host's own. */
+long long gzseek64(gzFile file, long long offset, int whence);
+long long gztell64(gzFile file);
+long long gzoffset64(gzFile file);
+static void *b_gzopen(const char *path, const char *mode)
+{
+    char b[1024];
+    TL_ERRNO_BEGIN(); void *f = gzopen(tl_path_resolve(path, b, sizeof(b)), mode); TL_ERRNO_END();
+    return f;
 }
 static int b_closedir(void *dp) { guest_dir *g = dp; int r = g->dir ? closedir(g->dir) : 0; for (size_t i = 0; i < g->n; i++) free(g->names[i]); free(g->names); free(g->types); free(g); return r; }
 
@@ -3121,15 +3157,73 @@ static int b_close_range(unsigned int first, unsigned int last, int flags)
     for (unsigned int fd = first; fd <= last; fd++) { vfd_release((int)fd); close((int)fd); }
     return 0;
 }
-/* No password/group database in the guest: lookups answer "not found" (MT管理器 and
- * Chromium probe getgrgid; a stub returning a garbage pointer would be worse). */
-static void *b_getgrgid(unsigned int gid) { (void)gid; tl_set_guest_errno(2); return NULL; }
-static int b_getgrgid_r(unsigned int gid, void *grp, char *buf, size_t len, void **result)
+/* The guest's group and protocol tables: the handful of entries Android itself answers with.
+ * Unknown names/ids are "not found", as before; a stub returning a garbage pointer would be worse. */
+typedef struct { char *gr_name; char *gr_passwd; unsigned gr_gid; char **gr_mem; } guest_group;
+typedef struct { char *p_name; char **p_aliases; int p_proto; } guest_protoent;
+static char *g_empty_names[] = { NULL };
+struct tl_group_ent { const char *name; unsigned gid; };
+static const struct tl_group_ent g_groups[] = {
+    { "root", 0 }, { "system", 1000 }, { "shell", 2000 }, { "u0_a100", TL_APP_UID },
+};
+static guest_group g_group_out;
+static void *group_by(unsigned gid, const char *name)
 {
-    (void)gid; (void)grp; (void)buf; (void)len;
-    if (result) *result = NULL;
-    return 2;
+    for (size_t i = 0; i < sizeof(g_groups) / sizeof(g_groups[0]); i++) {
+        if (name ? !strcmp(g_groups[i].name, name) : g_groups[i].gid == gid) {
+            g_group_out.gr_name = (char *)g_groups[i].name;
+            g_group_out.gr_passwd = (char *)"x";
+            g_group_out.gr_gid = g_groups[i].gid;
+            g_group_out.gr_mem = g_empty_names;
+            return &g_group_out;
+        }
+    }
+    tl_set_guest_errno(2);
+    return NULL;
 }
+static void *b_getgrgid(unsigned int gid) { return group_by(gid, NULL); }
+static void *b_getgrnam(const char *name) { return name ? group_by(0, name) : NULL; }
+static int group_r(unsigned gid, const char *name, void *grp, char *buf, size_t len, void **result)
+{
+    if (result) *result = NULL;
+    const struct tl_group_ent *found = NULL;
+    for (size_t i = 0; i < sizeof(g_groups) / sizeof(g_groups[0]); i++)
+        if (name ? !strcmp(g_groups[i].name, name) : g_groups[i].gid == gid) { found = &g_groups[i]; break; }
+    if (!found) return 0;
+    size_t nl = strlen(found->name) + 1;
+    size_t need = nl + 2 + sizeof(char *) + 8;
+    if (!buf || len < need) return 34;   /* ERANGE */
+    guest_group *g = grp;
+    char *p = buf;
+    g->gr_name = p; memcpy(p, found->name, nl); p += nl;
+    g->gr_passwd = p; *p++ = 'x'; *p++ = 0;
+    p = (char *)(((uintptr_t)p + 7) & ~(uintptr_t)7);
+    char **mem = (char **)p; mem[0] = NULL;
+    g->gr_mem = mem;
+    g->gr_gid = found->gid;
+    if (result) *result = g;
+    return 0;
+}
+static int b_getgrgid_r(unsigned int gid, void *grp, char *buf, size_t len, void **result) { return group_r(gid, NULL, grp, buf, len, result); }
+static int b_getgrnam_r(const char *name, void *grp, char *buf, size_t len, void **result) { return name ? group_r(0, name, grp, buf, len, result) : 22; }
+static const struct { const char *name; int proto; } g_protos[] = {
+    { "icmp", 1 }, { "tcp", 6 }, { "udp", 17 }, { "raw", 255 },
+};
+static guest_protoent g_proto_out;
+static void *proto_by(int proto, const char *name)
+{
+    for (size_t i = 0; i < sizeof(g_protos) / sizeof(g_protos[0]); i++) {
+        if (name ? !strcmp(g_protos[i].name, name) : g_protos[i].proto == proto) {
+            g_proto_out.p_name = (char *)g_protos[i].name;
+            g_proto_out.p_aliases = g_empty_names;
+            g_proto_out.p_proto = g_protos[i].proto;
+            return &g_proto_out;
+        }
+    }
+    return NULL;
+}
+static void *b_getprotobynumber(int proto) { return proto_by(proto, NULL); }
+static void *b_getprotobyname(const char *name) { return name ? proto_by(0, name) : NULL; }
 static void *b_getpwuid(unsigned int uid) { (void)uid; tl_set_guest_errno(2); return NULL; }
 static void *b_getpwnam(const char *name) { (void)name; tl_set_guest_errno(2); return NULL; }
 static int b_getpwuid_r(unsigned int uid, void *pwd, char *buf, size_t len, void **result)
@@ -3184,6 +3278,14 @@ const tl_bionic_entry tl_tab_io[] = {
     TL_WRAP("OPENSSL_memory_alloc", b_OPENSSL_memory_alloc), TL_WRAP("OPENSSL_memory_free", b_OPENSSL_memory_free), TL_WRAP("OPENSSL_memory_get_size", b_OPENSSL_memory_get_size),
     TL_WRAP("close_range", b_close_range),
     TL_WRAP("getgrgid", b_getgrgid), TL_WRAP("getgrgid_r", b_getgrgid_r),
+    TL_WRAP("getgrnam", b_getgrnam), TL_WRAP("getgrnam_r", b_getgrnam_r),
+    TL_WRAP("getprotobynumber", b_getprotobynumber), TL_WRAP("getprotobyname", b_getprotobyname),
+    TL_WRAP("memfd_create", b_memfd_create), TL_WRAP("readahead", b_readahead),
+    TL_WRAP("gzopen", b_gzopen), TL_WRAP("gzopen64", b_gzopen),
+    TL_DIRECT(gzdopen), TL_DIRECT(gzclose), TL_DIRECT(gzread), TL_DIRECT(gzwrite), TL_DIRECT(gzgets), TL_DIRECT(gzputs),
+    TL_DIRECT(gzputc), TL_DIRECT(gzgetc), TL_DIRECT(gzungetc), TL_DIRECT(gzeof), TL_DIRECT(gzrewind), TL_DIRECT(gzflush),
+    TL_DIRECT(gzseek), TL_DIRECT(gzseek64), TL_DIRECT(gztell), TL_DIRECT(gztell64), TL_DIRECT(gzoffset), TL_DIRECT(gzoffset64),
+    TL_DIRECT(gzerror), TL_DIRECT(gzclearerr), TL_DIRECT(gzsetparams), TL_DIRECT(gzbuffer),
     TL_WRAP("getpwuid", b_getpwuid), TL_WRAP("getpwnam", b_getpwnam),
     TL_WRAP("getpwuid_r", b_getpwuid_r), TL_WRAP("getpwnam_r", b_getpwnam_r),
     TL_WRAP("execvpe", b_execvpe),
@@ -3199,7 +3301,7 @@ const tl_bionic_entry tl_tab_io[] = {
     TL_WRAP("mkfifo", b_mkfifo), TL_WRAP("mknod", b_mknod), TL_WRAP("mknodat", b_mknodat), TL_WRAP("mkfifoat", b_mkfifoat),
     TL_WRAP("eventfd_write", b_eventfd_write), TL_WRAP("eventfd_read", b_eventfd_read), TL_WRAP("setmntent", b_setmntent),
     TL_WRAP("getmntent", b_getmntent), TL_WRAP("getmntent_r", b_getmntent_r), TL_WRAP("endmntent", b_endmntent),
-    TL_WRAP("ftruncate", b_ftruncate), TL_WRAP("ftruncate64", b_ftruncate), TL_WRAP("truncate", b_truncate), TL_WRAP("isatty", b_isatty), TL_WRAP("flock", b_flock),
+    TL_WRAP("ftruncate", b_ftruncate), TL_WRAP("ftruncate64", b_ftruncate), TL_WRAP("truncate", b_truncate), TL_WRAP("truncate64", b_truncate), TL_WRAP("isatty", b_isatty), TL_WRAP("flock", b_flock),
     TL_WRAP("unlink", b_unlink), TL_WRAP("rmdir", b_rmdir), TL_WRAP("mkdir", b_mkdir), TL_WRAP("access", b_access),
     TL_WRAP("chmod", b_chmod), TL_WRAP("fchmod", b_fchmod), TL_WRAP("link", b_link), TL_WRAP("symlink", b_symlink),
     TL_WRAP("readlink", b_readlink), TL_WRAP("realpath", b_realpath), TL_WRAP("getcwd", b_getcwd), TL_WRAP("__getcwd_chk", b___getcwd_chk),
@@ -3207,7 +3309,7 @@ const tl_bionic_entry tl_tab_io[] = {
     TL_WRAP("__umask_chk", b___umask_chk), TL_WRAP("sendfile", b_sendfile), TL_WRAP("sendfile64", b_sendfile),
     TL_WRAP("stat", b_stat), TL_WRAP("fstatat", b_fstatat), TL_WRAP("fstatat64", b_fstatat), TL_WRAP("lstat", b_lstat), TL_WRAP("fstat", b_fstat), TL_WRAP("lstat64", b_lstat), TL_WRAP("fstat64", b_fstat), TL_WRAP("statfs", b_statfs), TL_WRAP("statfs64", b_statfs), TL_WRAP("fstatfs", b_fstatfs), TL_WRAP("fstatfs64", b_fstatfs),
     TL_WRAP("fcntl", b_fcntl), TL_WRAP("ioctl", b_ioctl),
-    TL_WRAP("scandir", b_scandir), TL_WRAP("alphasort", b_alphasort), TL_WRAP("versionsort", b_alphasort), TL_WRAP("opendir", b_opendir), TL_WRAP("fdopendir", b_fdopendir), TL_WRAP("dirfd", b_dirfd), TL_WRAP("rewinddir", b_rewinddir), TL_WRAP("readdir", b_readdir), TL_WRAP("closedir", b_closedir),
+    TL_WRAP("scandir", b_scandir), TL_WRAP("alphasort", b_alphasort), TL_WRAP("versionsort", b_alphasort), TL_WRAP("opendir", b_opendir), TL_WRAP("fdopendir", b_fdopendir), TL_WRAP("dirfd", b_dirfd), TL_WRAP("rewinddir", b_rewinddir), TL_WRAP("readdir", b_readdir), TL_WRAP("readdir_r", b_readdir_r), TL_WRAP("readdir64_r", b_readdir_r), TL_WRAP("closedir", b_closedir),
     TL_WRAP("mmap", b_mmap), TL_WRAP("mmap64", b_mmap), TL_WRAP("readdir64", b_readdir), TL_WRAP("munmap", b_munmap), TL_WRAP("mprotect", b_mprotect), TL_WRAP("madvise", b_madvise),
     TL_WRAP("mremap", b_mremap),
     TL_WRAP("clock_gettime", b_clock_gettime), TL_WRAP("clock_getres", b_clock_getres), TL_WRAP("gettimeofday", b_gettimeofday),

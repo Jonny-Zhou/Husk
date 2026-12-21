@@ -406,7 +406,7 @@ static NSString *sniff_js(void)
 
 /* ---- husk.Web's natives: the main thread does the work */
 
-static NSString *nstr(jobj *s) { const char *u = s ? tl_jni_string(s) : NULL; return u ? [NSString stringWithUTF8String:u] : nil; }
+static NSString *nstr(jobj *s) { const char *u = s ? tl_jni_string(s) : NULL; return u ? tl_nsstring(u) : nil; }
 static NSData *nbytes(jobj *b) { return b && b->kind == TL_K_PRIM_ARRAY ? [NSData dataWithBytes:b->arr.data length:b->arr.len] : nil; }
 static NSArray<NSString *> *nstrs(jobj *arr)
 {
@@ -526,7 +526,7 @@ NAT(W_loadData)
            dialog is made of iframes on files in the app's folder); WebKit only lets a file:// page do that, so such a page gets
            the app's data folder as its base */
         NSURL *b = base.length && ![base isEqualToString:@"about:blank"] ? [NSURL URLWithString:base] : nil;
-        if (!b) { extern const char *tl_data_dir(void); b = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tl_data_dir()] isDirectory:YES]; }
+        if (!b) { extern const char *tl_data_dir(void); b = [NSURL fileURLWithPath:tl_nsstring(tl_data_dir()) isDirectory:YES]; }
         [h.web loadData:data ?: [NSData data] MIMEType:mime characterEncodingName:enc baseURL:b];
     });
     return true;
@@ -719,7 +719,7 @@ NAT(W_cookieSet)
     NSString *u = nstr(a[0].l), *v = nstr(a[1].l);
     NSURL *url = u ? [NSURL URLWithString:u] : nil;
     if (!url || !v) { *ret = Z(false); return true; }
-    if (!url.host && url.scheme == nil) url = [NSURL URLWithString:[@"https://" stringByAppendingString:u]];     /* Android takes "example.com" too */
+    if (!url.host && url.scheme == nil) url = [NSURL URLWithString:tl_nsappend(@"https://", u)];     /* Android takes "example.com" too */
     NSArray *cs = [NSHTTPCookie cookiesWithResponseHeaderFields:@{ @"Set-Cookie": v } forURL:url];
     cookies_put(cs);
     *ret = Z(cs.count > 0);
@@ -730,7 +730,7 @@ NAT(W_cookieGet)
     (void)self;
     NSString *u = nstr(a[0].l);
     NSURL *url = u ? [NSURL URLWithString:u] : nil;
-    if (url && !url.host) url = [NSURL URLWithString:[@"https://" stringByAppendingString:u]];
+    if (url && !url.host) url = [NSURL URLWithString:tl_nsappend(@"https://", u)];
     NSString *h = cookie_header(url);
     *ret = L(h ? tl_jni_new_string(h.UTF8String) : NULL);
     return true;
@@ -869,7 +869,7 @@ bool tl_web_tap(float px, float py)
 }
 void tl_web_snapshot(const char *png)
 {
-    NSString *path = [NSString stringWithUTF8String:png];
+    NSString *path = tl_nsstring(png);
     dispatch_async(dispatch_get_main_queue(), ^{
         for (HuskWeb *h in g_views.allValues) {
             if (h.web.hidden) continue;
@@ -886,7 +886,7 @@ void tl_web_snapshot(const char *png)
 }
 void tl_web_eval_log(const char *js)
 {
-    NSString *s = [NSString stringWithUTF8String:js];
+    NSString *s = tl_nsstring(js);
     dispatch_async(dispatch_get_main_queue(), ^{
         for (HuskWeb *h in g_views.allValues)
             [h.web evaluateJavaScript:s completionHandler:^(id r, NSError *err) { tl_log_line("web: eval -> %s", err ? err.localizedDescription.UTF8String : [[r description] UTF8String] ?: "null"); }];

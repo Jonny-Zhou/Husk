@@ -160,7 +160,7 @@ static NSDictionary *parse_headers(const char *h)
 {
     if (!h || !*h) return nil;
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
-    NSString *s = [NSString stringWithUTF8String:h];
+    NSString *s = tl_nsstring(h);
     for (NSString *line in [s componentsSeparatedByString:@"\n"]) {
         NSRange c = [line rangeOfString:@":"];
         if (c.location == NSNotFound) continue;
@@ -178,7 +178,7 @@ NAT(P_open)
     const char *url = tl_jni_string(a[1].l);
     const char *headers = tl_jni_string(a[2].l);
     if (!mp || !url) { *ret = I(-2); return true; }
-    NSString *us = [NSString stringWithUTF8String:url];
+    NSString *us = tl_nsstring(url);
     NSURL *u = [us hasPrefix:@"http://"] || [us hasPrefix:@"https://"] ? [NSURL URLWithString:us] : [NSURL fileURLWithPath:us];
     if (!u) { *ret = I(-2); return true; }
     NSDictionary *hd = parse_headers(headers);

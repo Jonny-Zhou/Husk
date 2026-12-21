@@ -242,6 +242,64 @@ static int b_rwlock_wrlock(void *g)    { return rc(pthread_rwlock_wrlock(obj_hos
 static int b_rwlock_tryrdlock(void *g) { return rc(pthread_rwlock_tryrdlock(obj_host(g, make_rwlock))); }
 static int b_rwlock_trywrlock(void *g) { return rc(pthread_rwlock_trywrlock(obj_host(g, make_rwlock))); }
 static int b_rwlock_unlock(void *g)    { return rc(pthread_rwlock_unlock(obj_host(g, make_rwlock))); }
+static int b_rwlockattr_init(long *a)    { *a = 0; return 0; }
+static int b_rwlockattr_destroy(long *a) { (void)a; return 0; }
+static int b_rwlockattr_setpshared(long *a, int ps) { if (ps != 0 && ps != 1) return 22; *a = (*a & ~1L) | (ps ? 1L : 0); return 0; }
+static int b_rwlockattr_getpshared(const long *a, int *ps) { *ps = (int)(*a & 1L); return 0; }
+static int b_rwlockattr_setkind_np(long *a, int kind) { if (kind < 0 || kind > 2) return 22; *a = (*a & ~6L) | ((long)kind << 1); return 0; }
+static int b_rwlockattr_getkind_np(const long *a, int *kind) { *kind = (int)((*a >> 1) & 3L); return 0; }
+
+/* --------------------------------------------------------------- barriers */
+
+typedef struct { pthread_mutex_t m; pthread_cond_t c; unsigned count, arrived, generation; } host_barrier;
+
+static void *make_barrier(uint32_t value)
+{
+    host_barrier *b = calloc(1, sizeof(*b));
+    pthread_mutex_init(&b->m, NULL);
+    pthread_cond_init(&b->c, NULL);
+    b->count = value ? value : 1;
+    return b;
+}
+static int b_barrier_init(void *g, const void *attr, unsigned count)
+{
+    (void)attr;
+    if (count == 0) return 22;
+    guest_obj *o = g;
+    memset(g, 0, 32);
+    o->value = count;
+    return 0;
+}
+static int b_barrier_destroy(void *g)
+{
+    guest_obj *o = g;
+    if (atomic_load(&o->magic) == MAGIC_READY) {
+        host_barrier *b = o->host;
+        pthread_cond_destroy(&b->c); pthread_mutex_destroy(&b->m); free(b);
+    }
+    memset(g, 0, 32);
+    return 0;
+}
+static int b_barrier_wait(void *g)
+{
+    host_barrier *b = obj_host(g, make_barrier);
+    pthread_mutex_lock(&b->m);
+    unsigned gen = b->generation;
+    if (++b->arrived >= b->count) {
+        b->arrived = 0;
+        b->generation++;
+        pthread_cond_broadcast(&b->c);
+        pthread_mutex_unlock(&b->m);
+        return -1;   /* PTHREAD_BARRIER_SERIAL_THREAD */
+    }
+    while (b->generation == gen) pthread_cond_wait(&b->c, &b->m);
+    pthread_mutex_unlock(&b->m);
+    return 0;
+}
+static int b_barrierattr_init(int *a)    { *a = 0; return 0; }
+static int b_barrierattr_destroy(int *a) { (void)a; return 0; }
+static int b_barrierattr_setpshared(int *a, int ps) { if (ps != 0 && ps != 1) return 22; *a = ps; return 0; }
+static int b_barrierattr_getpshared(const int *a, int *ps) { *ps = *a; return 0; }
 
 /* ---------------------------------------------------------------- semaphores */
 
@@ -406,6 +464,13 @@ static int b_attr_setguardsize(guest_attr *a, size_t n) { a->guard_size = n; ret
 static int b_attr_setscope(guest_attr *a, int scope) { (void)a; return scope == 0 ? 0 : 95; }    /* only PTHREAD_SCOPE_SYSTEM, as bionic */
 static int b_attr_getscope(const guest_attr *a, int *scope) { (void)a; *scope = 0; return 0; }
 static int b_attr_getstack(const guest_attr *a, void **base, size_t *size) { *base = a->stack_base; *size = a->stack_size; return 0; }
+static int b_attr_setstack(guest_attr *a, void *base, size_t size)
+{
+    if (!base || size < 16384) return 22;
+    a->stack_base = base;
+    a->stack_size = size;
+    return 0;
+}
 
 static int b_getattr_np(pthread_t t, guest_attr *a)
 {
@@ -533,6 +598,42 @@ static int b_create(pthread_t *out, const guest_attr *attr, void *(*fn)(void *),
     return 0;
 }
 
+/* clone(fn, stack, flags, arg, ...): the thread-creating form crash reporters use. The guest's
+ * stack and sharing flags have no host counterpart; a detached host thread running fn(arg) is
+ * what the caller observes, and the answer is the new thread's tid, as gettid will report it. */
+typedef struct { int (*fn)(void *); void *arg; } clone_ctx;
+
+static void *clone_thunk(void *p)
+{
+    clone_ctx c = *(clone_ctx *)p;
+    free(p);
+    thread_register();
+    tl_rt_thread_init();
+    tl_thread_altstack();
+    int r = c.fn(c.arg);
+    thread_unregister();
+    return (void *)(intptr_t)r;
+}
+
+static int b_clone(int (*fn)(void *), void *stack, int flags, void *arg, ...)
+{
+    (void)stack; (void)flags;
+    if (!fn) { tl_set_guest_errno(22); return -1; }
+    clone_ctx *c = malloc(sizeof(*c));
+    c->fn = fn; c->arg = arg;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 16u << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    int r = pthread_create(&t, &a, clone_thunk, c);
+    pthread_attr_destroy(&a);
+    if (r) { free(c); tl_set_guest_errno(rc(r)); return -1; }
+    uint64_t tid = 0;
+    pthread_threadid_np(t, &tid);
+    return (int)tid;
+}
+
 static int b_kill(pthread_t t, int sig)
 {
     if (getenv("TL_SIGNAL_TRACE")) { char nm[32] = "", tn[32] = ""; pthread_getname_np(pthread_self(), nm, sizeof(nm)); pthread_getname_np(t, tn, sizeof(tn)); tl_log_line("signal[%s]: pthread_kill(%s, %d)", nm, tn, sig); }
@@ -586,6 +687,12 @@ const tl_bionic_entry tl_tab_pthread[] = {
     TL_WRAP("pthread_rwlock_rdlock", b_rwlock_rdlock), TL_WRAP("pthread_rwlock_wrlock", b_rwlock_wrlock),
     TL_WRAP("pthread_rwlock_tryrdlock", b_rwlock_tryrdlock), TL_WRAP("pthread_rwlock_trywrlock", b_rwlock_trywrlock),
     TL_WRAP("pthread_rwlock_unlock", b_rwlock_unlock),
+    TL_WRAP("pthread_rwlockattr_init", b_rwlockattr_init), TL_WRAP("pthread_rwlockattr_destroy", b_rwlockattr_destroy),
+    TL_WRAP("pthread_rwlockattr_setpshared", b_rwlockattr_setpshared), TL_WRAP("pthread_rwlockattr_getpshared", b_rwlockattr_getpshared),
+    TL_WRAP("pthread_rwlockattr_setkind_np", b_rwlockattr_setkind_np), TL_WRAP("pthread_rwlockattr_getkind_np", b_rwlockattr_getkind_np),
+    TL_WRAP("pthread_barrier_init", b_barrier_init), TL_WRAP("pthread_barrier_destroy", b_barrier_destroy), TL_WRAP("pthread_barrier_wait", b_barrier_wait),
+    TL_WRAP("pthread_barrierattr_init", b_barrierattr_init), TL_WRAP("pthread_barrierattr_destroy", b_barrierattr_destroy),
+    TL_WRAP("pthread_barrierattr_setpshared", b_barrierattr_setpshared), TL_WRAP("pthread_barrierattr_getpshared", b_barrierattr_getpshared),
     TL_WRAP("sem_init", b_sem_init), TL_WRAP("sem_destroy", b_sem_destroy), TL_WRAP("sem_post", b_sem_post),
     TL_WRAP("sem_wait", b_sem_wait), TL_WRAP("sem_trywait", b_sem_trywait), TL_WRAP("sem_timedwait", b_sem_timedwait),
     TL_WRAP("sem_getvalue", b_sem_getvalue),
@@ -595,11 +702,12 @@ const tl_bionic_entry tl_tab_pthread[] = {
     TL_WRAP("pthread_getspecific", b_getspecific), TL_WRAP("pthread_setspecific", b_setspecific),
     TL_WRAP("pthread_attr_init", b_attr_init), TL_WRAP("pthread_attr_destroy", b_attr_destroy),
     TL_WRAP("pthread_attr_setdetachstate", b_attr_setdetachstate), TL_WRAP("pthread_attr_getdetachstate", b_attr_getdetachstate), TL_WRAP("pthread_attr_setstacksize", b_attr_setstacksize),
-    TL_WRAP("pthread_attr_getstacksize", b_attr_getstacksize), TL_WRAP("pthread_attr_getguardsize", b_attr_getguardsize), TL_WRAP("pthread_attr_setguardsize", b_attr_setguardsize), TL_WRAP("pthread_attr_setscope", b_attr_setscope), TL_WRAP("pthread_attr_getscope", b_attr_getscope), TL_WRAP("pthread_attr_getstack", b_attr_getstack),
+    TL_WRAP("pthread_attr_getstacksize", b_attr_getstacksize), TL_WRAP("pthread_attr_getguardsize", b_attr_getguardsize), TL_WRAP("pthread_attr_setguardsize", b_attr_setguardsize), TL_WRAP("pthread_attr_setscope", b_attr_setscope), TL_WRAP("pthread_attr_getscope", b_attr_getscope), TL_WRAP("pthread_attr_getstack", b_attr_getstack), TL_WRAP("pthread_attr_setstack", b_attr_setstack),
     TL_WRAP("pthread_attr_getschedparam", b_attr_getschedparam),
     TL_WRAP("pthread_attr_getschedpolicy", b_attr_getschedpolicy), TL_WRAP("pthread_attr_setinheritsched", b_attr_setinheritsched), TL_WRAP("pthread_attr_getinheritsched", b_attr_getinheritsched), TL_WRAP("pthread_attr_setschedpolicy", b_attr_setschedpolicy),
     TL_WRAP("pthread_getattr_np", b_getattr_np),
     TL_WRAP("pthread_create", b_create), TL_WRAP("pthread_join", b_join), TL_WRAP("pthread_detach", b_detach),
+    TL_WRAP("clone", b_clone), TL_WRAP("__clone", b_clone),
     TL_DIRECT(pthread_exit), TL_DIRECT(pthread_self), TL_DIRECT(pthread_equal),
     TL_WRAP("pthread_kill", b_kill), TL_WRAP("pthread_setname_np", b_setname_np),
     TL_WRAP("pthread_sigmask", b_sigmask), TL_WRAP("pthread_sigmask64", b_sigmask),

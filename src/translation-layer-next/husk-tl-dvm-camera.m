@@ -126,7 +126,7 @@ NAT(C_info)
 {
     (void)self;
     const char *idc = tl_jni_string(a[0].l);
-    AVCaptureDevice *dev = idc ? device_for_id([NSString stringWithUTF8String:idc]) : nil;
+    AVCaptureDevice *dev = idc ? device_for_id(tl_nsstring(idc)) : nil;
     if (!dev) { *ret = Z(false); return true; }
     int64_t *nums = a[1].l ? (int64_t *)((jobj *)a[1].l)->arr.data : NULL;
     jobj *objs = a[2].l;
@@ -198,12 +198,31 @@ NAT(C_info)
 
 /* ------------------------------------------------------------------ session */
 
-NAT(C_open)
+/* Sessions are pooled per camera id (1.0.41): the Java camera2 layer and the
+ * NDK camera layer (husk-tl-ndk-media.c) share one AVCaptureSession and one
+ * frame queue per camera instead of fighting over the device input. The
+ * pool holds the camera; each opener holds a count, and the session stops
+ * and leaves the pool when the last count goes. */
+static NSMutableDictionary<NSString *, HuskCamera *> *g_pool;
+static NSMutableDictionary<NSString *, NSNumber *> *g_pool_refs;
+static NSLock *g_pool_lock;
+
+static void pool_init(void)
 {
-    (void)self;
-    const char *idc = tl_jni_string(a[0].l);
-    AVCaptureDevice *dev = idc ? device_for_id([NSString stringWithUTF8String:idc]) : nil;
-    if (!dev) { *ret = J(0); return true; }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_pool = [NSMutableDictionary dictionary];
+        g_pool_refs = [NSMutableDictionary dictionary];
+        g_pool_lock = [NSLock new];
+    });
+}
+
+/* err: 0 ok, 1 authorization denied, 2 no such camera / input failed */
+static HuskCamera *pool_open(NSString *cid, int *err)
+{
+    pool_init();
+    AVCaptureDevice *dev = cid ? device_for_id(cid) : nil;
+    if (!dev) { if (err) *err = 2; return nil; }
     AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     if (st == AVAuthorizationStatusNotDetermined) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -215,20 +234,62 @@ NAT(C_open)
     }
     if (st != AVAuthorizationStatusAuthorized) {
         tl_log_line("camera: authorization denied (status %ld)", (long)st);
-        *ret = J(-1); return true;
+        if (err) *err = 1;
+        return nil;
     }
-    HuskCamera *cam = [HuskCamera new];
+    [g_pool_lock lock];
+    HuskCamera *cam = g_pool[cid];
+    if (cam) {
+        g_pool_refs[cid] = @(g_pool_refs[cid].intValue + 1);
+        [g_pool_lock unlock];
+        if (err) *err = 0;
+        return cam;
+    }
+    cam = [HuskCamera new];
     cam.device = dev;
     cam.frames = [NSMutableArray array];
     cam.lock = [NSLock new];
     cam.session = [AVCaptureSession new];
-    NSError *err = nil;
-    cam.input = [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
+    NSError *nerr = nil;
+    cam.input = [AVCaptureDeviceInput deviceInputWithDevice:dev error:&nerr];
     if (!cam.input || ![cam.session canAddInput:cam.input]) {
-        tl_log_line("camera: input failed: %s", err ? err.localizedDescription.UTF8String : "?");
-        *ret = J(0); return true;
+        tl_log_line("camera: input failed: %s", nerr ? nerr.localizedDescription.UTF8String : "?");
+        [g_pool_lock unlock];
+        if (err) *err = 2;
+        return nil;
     }
     [cam.session addInput:cam.input];
+    g_pool[cid] = cam;
+    g_pool_refs[cid] = @1;
+    [g_pool_lock unlock];
+    if (err) *err = 0;
+    return cam;
+}
+
+static void pool_close(HuskCamera *cam)
+{
+    if (!cam) return;
+    pool_init();
+    [g_pool_lock lock];
+    NSString *found = nil;
+    for (NSString *cid in g_pool) if (g_pool[cid] == cam) { found = cid; break; }
+    bool last = true;
+    if (found) {
+        int refs = g_pool_refs[found].intValue - 1;
+        if (refs > 0) { g_pool_refs[found] = @(refs); last = false; }
+        else { [g_pool removeObjectForKey:found]; [g_pool_refs removeObjectForKey:found]; }
+    }
+    [g_pool_lock unlock];
+    if (last && cam.session.isRunning) [cam.session stopRunning];
+}
+
+NAT(C_open)
+{
+    (void)self;
+    const char *idc = tl_jni_string(a[0].l);
+    int err = 2;
+    HuskCamera *cam = idc ? pool_open(tl_nsstring(idc), &err) : nil;
+    if (!cam) { *ret = J(err == 1 ? -1 : 0); return true; }
     *ret = J((int64_t)(uintptr_t)(__bridge_retained void *)cam);
     return true;
 }
@@ -429,10 +490,177 @@ NAT(C_close)
     (void)self;
     HuskCamera *cam = CAM(a[0]);
     if (cam) {
-        if (cam.session.isRunning) [cam.session stopRunning];
+        pool_close(cam);
         (void)(__bridge_transfer HuskCamera *)(void *)(uintptr_t)a[0].j;
     }
     return true;
+}
+
+/* ------------------------------------------------- the NDK camera's bridge (1.0.41)
+ * libcamera2ndk (husk-tl-ndk-media.c) drives the same pooled sessions as the
+ * Java layer above, through plain C so the NDK surface can stay a .c file. */
+
+#include "husk-tl-ndk-media.h"
+
+int tl_cam_bridge_count(void) { return (int)cameras().count; }
+
+bool tl_cam_bridge_id(int index, char *out, size_t cap)
+{
+    if (!out || !cap || index < 0 || index >= tl_cam_bridge_count()) return false;
+    snprintf(out, cap, "%d", index);
+    return true;
+}
+
+bool tl_cam_bridge_info(const char *cid, tl_cam_info *out)
+{
+    if (!cid || !out) return false;
+    AVCaptureDevice *dev = device_for_id(tl_nsstring(cid));
+    if (!dev) return false;
+    memset(out, 0, sizeof(*out));
+    out->facing = dev.position == AVCaptureDevicePositionFront ? 0 : 1;
+    out->sensor_orientation = dev.position == AVCaptureDevicePositionFront ? 270 : 90;
+    out->flash = dev.hasFlash ? 1 : 0;
+    NSMutableArray<NSString *> *sizes = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenRange = [NSMutableSet set];
+    out->fps_min = 1000;
+    for (AVCaptureDeviceFormat *f in dev.formats) {
+        CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(f.formatDescription);
+        if (d.width <= 0) continue;
+        NSString *s = [NSString stringWithFormat:@"%dx%d", d.width, d.height];
+        if (![seen containsObject:s]) { [seen addObject:s]; [sizes addObject:s]; }
+        if (d.width * d.height > out->max_w * out->max_h) { out->max_w = d.width; out->max_h = d.height; }
+        for (AVFrameRateRange *r in f.videoSupportedFrameRateRanges) {
+            int lo = (int)lround(r.minFrameRate), hi = (int)lround(r.maxFrameRate);
+            NSString *k = [NSString stringWithFormat:@"%d-%d", lo, hi];
+            if (![seenRange containsObject:k] && out->nranges < 16) {
+                [seenRange addObject:k];
+                out->fps_ranges[out->nranges][0] = lo;
+                out->fps_ranges[out->nranges][1] = hi;
+                out->nranges++;
+            }
+            if (lo < out->fps_min) out->fps_min = lo;
+            if (hi > out->fps_max) out->fps_max = hi;
+        }
+        if (!out->focal_mm && f.videoFieldOfView > 1) {
+            double fov = f.videoFieldOfView * M_PI / 180.0;
+            out->focal_mm = (float)(d.width / (2.0 * tan(fov / 2.0)) * 0.0056);
+        }
+    }
+    [sizes sortUsingComparator:^NSComparisonResult(NSString *x, NSString *y) {
+        NSArray *xp = [x componentsSeparatedByString:@"x"], *yp = [y componentsSeparatedByString:@"x"];
+        long xa = [xp[0] intValue] * (long)[xp[1] intValue], ya = [yp[0] intValue] * (long)[yp[1] intValue];
+        return xa < ya ? NSOrderedDescending : (xa > ya ? NSOrderedAscending : NSOrderedSame);
+    }];
+    for (NSString *s in sizes) {
+        if (out->nsizes >= 32) break;
+        snprintf(out->sizes[out->nsizes++], sizeof(out->sizes[0]), "%s", s.UTF8String);
+    }
+    if (out->fps_min == 1000) out->fps_min = 15;
+    if (!out->fps_max) out->fps_max = 30;
+    if (!out->focal_mm) out->focal_mm = 4.0f;
+    out->max_zoom = (float)dev.maxAvailableVideoZoomFactor;
+    if (out->max_zoom < 1) out->max_zoom = 1;
+    out->min_focus_diopters = 0.1f;
+    return true;
+}
+
+void *tl_cam_bridge_open(const char *cid, int *err)
+{
+    HuskCamera *cam = cid ? pool_open(tl_nsstring(cid), err) : nil;
+    if (!cam && err && !*err) *err = 2;
+    return cam ? (__bridge_retained void *)cam : NULL;
+}
+
+bool tl_cam_bridge_configure(void *h, int w, int hgt, int fps, bool want_still)
+{
+    HuskCamera *cam = (__bridge HuskCamera *)h;
+    if (!cam) return false;
+    jvalue a[5];
+    a[0].j = (int64_t)(uintptr_t)h;
+    a[1].i = w; a[2].i = hgt; a[3].i = fps; a[4].z = want_still;
+    jvalue ret;
+    return C_configure(NULL, a, &ret) && ret.z;
+}
+
+void tl_cam_bridge_start(void *h)
+{
+    HuskCamera *cam = (__bridge HuskCamera *)h;
+    if (cam && !cam.session.isRunning) [cam.session startRunning];
+}
+
+void tl_cam_bridge_stop(void *h)
+{
+    HuskCamera *cam = (__bridge HuskCamera *)h;
+    if (cam && cam.session.isRunning) [cam.session stopRunning];
+}
+
+void *tl_cam_bridge_next_frame(void *h, int64_t *pts_us, int *w, int *hgt)
+{
+    HuskCamera *cam = (__bridge HuskCamera *)h;
+    if (!cam) return NULL;
+    HuskFrame *f = nil;
+    [cam.lock lock];
+    if (cam.frames.count) { f = cam.frames.firstObject; [cam.frames removeObjectAtIndex:0]; }
+    [cam.lock unlock];
+    if (!f) return NULL;
+    if (pts_us) *pts_us = f.ptsUs;
+    if (w) *w = (int)CVPixelBufferGetWidth(f.pb);
+    if (hgt) *hgt = (int)CVPixelBufferGetHeight(f.pb);
+    return CVPixelBufferRetain(f.pb);
+}
+
+uint8_t *tl_cam_bridge_capture_still(void *h, int flash_mode, int *w, int *hgt, size_t *len)
+{
+    HuskCamera *cam = (__bridge HuskCamera *)h;
+    if (!cam || !cam.photoOut) return NULL;
+    if (!cam.session.isRunning) [cam.session startRunning];
+    cam.photoData = nil; cam.photoW = 0; cam.photoH = 0;
+    cam.photoSem = dispatch_semaphore_create(0);
+    AVCapturePhotoSettings *settings = [AVCapturePhotoSettings photoSettings];
+    settings.flashMode = flash_mode == 1 ? AVCaptureFlashModeOn : (flash_mode == 2 ? AVCaptureFlashModeAuto : AVCaptureFlashModeOff);
+    [cam.photoOut capturePhotoWithSettings:settings delegate:cam];
+    if (dispatch_semaphore_wait(cam.photoSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)8 * NSEC_PER_SEC)) != 0 || !cam.photoData) {
+        tl_log_line("camera: still capture timed out");
+        return NULL;
+    }
+    if (w) *w = cam.photoW;
+    if (hgt) *hgt = cam.photoH;
+    if (len) *len = cam.photoData.length;
+    uint8_t *out = malloc(cam.photoData.length ? cam.photoData.length : 1);
+    if (out) memcpy(out, cam.photoData.bytes, cam.photoData.length);
+    return out;
+}
+
+void tl_cam_bridge_set_torch(void *h, bool on)
+{
+    HuskCamera *cam = (__bridge HuskCamera *)h;
+    if (cam && cam.device.hasTorch) {
+        NSError *err = nil;
+        if ([cam.device lockForConfiguration:&err]) {
+            cam.device.torchMode = on ? AVCaptureTorchModeOn : AVCaptureTorchModeOff;
+            [cam.device unlockForConfiguration];
+        }
+    }
+}
+
+void tl_cam_bridge_set_zoom(void *h, float ratio)
+{
+    HuskCamera *cam = (__bridge HuskCamera *)h;
+    if (!cam) return;
+    NSError *err = nil;
+    if ([cam.device lockForConfiguration:&err]) {
+        CGFloat max = cam.device.maxAvailableVideoZoomFactor;
+        cam.device.videoZoomFactor = ratio < 1 ? 1 : (ratio > max ? max : ratio);
+        [cam.device unlockForConfiguration];
+    }
+}
+
+void tl_cam_bridge_close(void *h)
+{
+    if (!h) return;
+    pool_close((__bridge HuskCamera *)h);
+    (void)(__bridge_transfer HuskCamera *)h;
 }
 
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_camera[] = {

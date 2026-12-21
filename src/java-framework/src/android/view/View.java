@@ -544,7 +544,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean willNotCacheDrawing() { return true; }
     public void setKeepScreenOn(boolean b) { mKeepScreenOn = b; if (mRoot != null) mRoot.keepScreenOn(b); }
     public boolean getKeepScreenOn() { return mKeepScreenOn; }
-    public void setFitsSystemWindows(boolean f) { mFitsSystemWindows = f; }
+    public void setFitsSystemWindows(boolean f) { if (mFitsSystemWindows != f) { mFitsSystemWindows = f; requestApplyInsets(); } }
     public boolean getFitsSystemWindows() { return mFitsSystemWindows; }
     public boolean fitsSystemWindows() { return mFitsSystemWindows; }
     public void setSoundEffectsEnabled(boolean e) { mSoundEnabled = e; }
@@ -947,7 +947,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         mLastInsets = i;
         return mOnApplyInsets != null ? mOnApplyInsets.onApplyWindowInsets(this, i) : onApplyWindowInsets(i);
     }
-    public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l) { mOnApplyInsets = l; }
+    /* As Android: setting the listener asks for a fresh dispatch. Without
+       it a listener set after the first dispatch -- a fragment's
+       onViewCreated, a late setContentView -- never fired until the next
+       insets change, and the view stayed unpadded under the bars (1.0.41). */
+    public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l) { mOnApplyInsets = l; requestApplyInsets(); }
     /* null on Android only before the view is attached; Unity reads it from a posted runnable that can run before Husk attaches its view */
     public WindowInsets getRootWindowInsets() { return mRoot != null ? mRoot.insets() : husk.ViewRoot.screenInsets(); }
     public WindowInsets computeSystemWindowInsets(WindowInsets in, Rect outLocal) { outLocal.set(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(), in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom()); return in.consumeSystemWindowInsets(); }

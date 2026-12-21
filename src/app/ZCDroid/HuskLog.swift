@@ -203,9 +203,33 @@ enum HuskLog {
         }
     }
 
+    /// Flush core-buffered guest data before the process goes
+    /// (1.0.41): SharedPreferences apply() writes still queued
+    /// and a sync(), so the host's staging writeback -- which
+    /// retires the container copy into Android/data and
+    /// Android/Shared Storage when the core stops -- copies
+    /// complete data. Every deliberate _exit passes through
+    /// markCleanExit/markFatalExit, so the flush lives here
+    /// rather than at each exit site. Bounded at 2.5 s: a
+    /// wedged guest (the unload-timeout and stuck-engine exits
+    /// are exactly that case) must not hold the exit open; the
+    /// native flush waits 2 s internally and the semaphore
+    /// covers a DVM entry blocked by stuck guest code.
+    private static func flushGuestDataForExit(_ why: String) {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            husk_native_flush_for_exit()
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 2.5) == .timedOut {
+            log("boot", "flush for exit (\(why)) timed out at 2.5s; exiting anyway")
+        }
+    }
+
     /// Record an orderly exit so the next boot does not report a phantom
     /// SIGKILL. Called before deliberate exit(0) paths and on willTerminate.
     static func markCleanExit(_ why: String) {
+        flushGuestDataForExit(why)
         log("boot", "clean exit (\(why))")
         flushNow()
         writeMarker("clean \(why)")
@@ -216,6 +240,7 @@ enum HuskLog {
     /// is the host's signal to stop relaunching this app instead of
     /// loop-restarting a crasher. The caller exits right after.
     static func markFatalExit(_ why: String) {
+        flushGuestDataForExit(why)
         log("boot", "fatal exit (\(why))")
         flushNow()
         writeMarker("fatal \(why)")

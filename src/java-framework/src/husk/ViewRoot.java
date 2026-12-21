@@ -65,36 +65,28 @@ public final class ViewRoot implements ViewParent {
     private WindowInsets computeInsets() {
         boolean full = mLp.type == WindowManager.LayoutParams.TYPE_BASE_APPLICATION || mLp.type == WindowManager.LayoutParams.TYPE_APPLICATION;
         if (!full) return WindowInsets.huskOf(0, 0, 0, 0, Math.max(0, sImeBottom - (screenH() - mY - mH)), null);
-        /* Per-bar, as Android: hiding the status bar alone zeroes the top
-           inset (content expands under it) and hiding the navigation bar
-           alone zeroes the bottom. The old both-bars rule left the top
-           inset standing for FLAG_FULLSCREEN-only apps, so hidden-status
-           content never spread and the status strip showed through. */
-        boolean statusHidden = statusBarHidden(), navHidden = navBarHidden();
-        if (!statusHidden && !navHidden) {
-            // bars showing: the top is the status bar, the bottom the home indicator, the sides only the notch and the screen's
-            // corners -- a cutout, which a window that lays out into it (short edges, always) covers. A fullscreen window (no status
-            // bar) is a game's: on iOS it draws under the home indicator too, so it gets the whole screen from the first layout
-            // (games that size themselves once, as PvZ does, otherwise keep the smaller size after hiding the bars)
-            WindowManager.LayoutParams wa = windowAttrs();
-            int mode = wa.layoutInDisplayCutoutMode;
-            boolean into = mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES || mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-            boolean fs = (wa.flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0;
-            if (!into && !fs) return screenInsets();
-            return WindowInsets.huskOf(into ? 0 : sInsets[0], sInsets[1], into ? 0 : sInsets[2], fs ? 0 : sInsets[3], sImeBottom, cutout(),
-                    true, true, android.graphics.Insets.of(sInsets[0], sInsets[1], sInsets[2], sInsets[3]));
-        }
-        // a bar hidden: its inset goes; what is left is the cutout, unless the window lays out into it (short edges, always),
-        // in which case the app gets the whole screen and keeps its UI clear of the notch itself (getDisplayCutout)
-        DisplayCutout c = cutout();
-        int mode = windowAttrs().layoutInDisplayCutoutMode;
+        /* The host's bars never actually hide (1.0.41): ZC draws its status
+           tint strip and Android navigation bar over the guest in every
+           state and reserves the room through the guest's safe area; of
+           bar-colors.json it reads only the colors, never the visibility
+           fields. The 1.0.34 per-bar rule zeroed a hidden bar's inset as
+           Android does when the bar really leaves, so single-bar-hide apps
+           (a player hiding the nav bar, a reader hiding the status bar)
+           expanded under host bars that were still drawn and their
+           controls could not be tapped (Jonny 11:07 CST); the both-bars
+           rule before it kept single-bar-hide content clear. Report the
+           bars as they physically are -- insets always the host's safe
+           area, visible always -- whatever the app asked for. The app's
+           hide/show requests still reach the host's colors and the
+           system-ui listener (reportRuntimeBars/tellSystemUi); they just
+           cannot move content under a bar that is still there. The sides
+           stay the cutout's: a window that lays out into it (short edges,
+           always) covers them itself. */
+        WindowManager.LayoutParams wa = windowAttrs();
+        int mode = wa.layoutInDisplayCutoutMode;
         boolean into = mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES || mode == WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-        int left = into ? 0 : sInsets[0], right = into ? 0 : sInsets[2];
-        int top = statusHidden ? (into ? 0 : (c != null ? c.getSafeInsetTop() : 0)) : sInsets[1];
-        int bottom = navHidden ? 0 : sInsets[3];
-        if (statusHidden && navHidden && !into && c != null) { left = c.getSafeInsetLeft(); right = c.getSafeInsetRight(); }
-        return WindowInsets.huskOf(left, top, right, bottom, sImeBottom, c,
-                !statusHidden, !navHidden, android.graphics.Insets.of(sInsets[0], sInsets[1], sInsets[2], sInsets[3]));
+        return WindowInsets.huskOf(into ? 0 : sInsets[0], sInsets[1], into ? 0 : sInsets[2], sInsets[3], sImeBottom, cutout(),
+                true, true, android.graphics.Insets.of(sInsets[0], sInsets[1], sInsets[2], sInsets[3]));
     }
     /** The window's attributes as the app last set them (an activity may change getWindow().getAttributes() in place). */
     private WindowManager.LayoutParams windowAttrs() {
