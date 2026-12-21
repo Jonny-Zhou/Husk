@@ -172,7 +172,7 @@ with zipfile.ZipFile(ipa) as z:
         fail(f"manifest contractVersion {manifest.get('contractVersion')}")
     if manifest.get("minHostVersion") != "2.0.0.25":
         fail(f"manifest minHostVersion {manifest.get('minHostVersion')}")
-    if manifest.get("recommendedHostVersion") != "2.0.0.44":
+    if manifest.get("recommendedHostVersion") != "2.0.0.64":
         fail(f"manifest recommendedHostVersion {manifest.get('recommendedHostVersion')}")
     entries = {e["path"]: e for e in manifest["files"]}
     DATA_FILES = ("java-runtime/husk-framework.dex",
