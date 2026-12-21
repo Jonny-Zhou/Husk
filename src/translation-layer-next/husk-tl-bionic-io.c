@@ -1469,9 +1469,10 @@ static int b_readdir_r(void *dp, guest_dirent *entry, guest_dirent **result)
 
 /* The gz file family: gzopen crosses the path boundary, the rest work on the opaque host
  * gzFile gzopen/gzdopen hand back, so they are the host's own. */
-long long gzseek64(gzFile file, long long offset, int whence);
-long long gztell64(gzFile file);
-long long gzoffset64(gzFile file);
+/* Darwin zlib has no *64 names; off_t is 64-bit on arm64, so the plain calls are the 64-bit ones. */
+static long long b_gzseek64(gzFile file, long long offset, int whence) { return gzseek(file, (off_t)offset, whence); }
+static long long b_gztell64(gzFile file) { return gztell(file); }
+static long long b_gzoffset64(gzFile file) { return gzoffset(file); }
 static void *b_gzopen(const char *path, const char *mode)
 {
     char b[1024];
@@ -3284,7 +3285,7 @@ const tl_bionic_entry tl_tab_io[] = {
     TL_WRAP("gzopen", b_gzopen), TL_WRAP("gzopen64", b_gzopen),
     TL_DIRECT(gzdopen), TL_DIRECT(gzclose), TL_DIRECT(gzread), TL_DIRECT(gzwrite), TL_DIRECT(gzgets), TL_DIRECT(gzputs),
     TL_DIRECT(gzputc), TL_DIRECT(gzgetc), TL_DIRECT(gzungetc), TL_DIRECT(gzeof), TL_DIRECT(gzrewind), TL_DIRECT(gzflush),
-    TL_DIRECT(gzseek), TL_DIRECT(gzseek64), TL_DIRECT(gztell), TL_DIRECT(gztell64), TL_DIRECT(gzoffset), TL_DIRECT(gzoffset64),
+    TL_DIRECT(gzseek), TL_WRAP("gzseek64", b_gzseek64), TL_DIRECT(gztell), TL_WRAP("gztell64", b_gztell64), TL_DIRECT(gzoffset), TL_WRAP("gzoffset64", b_gzoffset64),
     TL_DIRECT(gzerror), TL_DIRECT(gzclearerr), TL_DIRECT(gzsetparams), TL_DIRECT(gzbuffer),
     TL_WRAP("getpwuid", b_getpwuid), TL_WRAP("getpwnam", b_getpwnam),
     TL_WRAP("getpwuid_r", b_getpwuid_r), TL_WRAP("getpwnam_r", b_getpwnam_r),
