@@ -1779,11 +1779,15 @@ static env_t *thread_env(void)
 }
 
 static int32_t vm_DestroyJavaVM(void *vm) { (void)vm; return 0; }
-static int32_t vm_Attach(void *vm, void **penv, void *args) { (void)vm; (void)args; *penv = thread_env(); return 0; }
+/* penv may be NULL: MPaaS attaches with AttachCurrentThread(NULL, NULL) just
+   to register the thread and fetches the env later (1.0.43, Alipay crash:
+   vm_Attach+20 fault 0x0 on thread HomeGrid during libmpaas_clientdatabase
+   JNI_OnLoad). ART tolerates it; so do we. */
+static int32_t vm_Attach(void *vm, void **penv, void *args) { (void)vm; (void)args; if (penv) *penv = thread_env(); else thread_env(); return 0; }
 static int32_t vm_Detach(void *vm) { (void)vm; return 0; }
-static int32_t vm_GetEnv(void *vm, void **penv, int32_t version) { (void)vm; (void)version; *penv = thread_env(); return 0; }
+static int32_t vm_GetEnv(void *vm, void **penv, int32_t version) { (void)vm; (void)version; if (penv) *penv = thread_env(); return 0; }
 static const void *g_vm_fns[8] = { NULL, NULL, NULL, vm_DestroyJavaVM, vm_Attach, vm_Detach, vm_GetEnv, vm_Attach };
-static int32_t jni_GetJavaVM(void *env, void **vm) { (void)env; *vm = &g_vm; return 0; }
+static int32_t jni_GetJavaVM(void *env, void **vm) { (void)env; if (vm) *vm = &g_vm; return 0; }
 
 void *tl_jni_vm(void) { tl_jni_init(); return &g_vm; }
 void *tl_jni_env(void) { return thread_env(); }

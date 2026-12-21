@@ -319,6 +319,23 @@ void tl_materialize_system_lib_stubs(const char *dir)
         made++;
     }
     if (made) tl_log_line("ld: %d system-library stubs laid into %s", made, dir);
+    /* and flat in the parent lib dir (1.0.43): loaders spelling the search
+       path data/lib/<soname> find the same stubs */
+    size_t dl = strlen(dir);
+    if (dl > 6 && !strcmp(dir + dl - 6, "/arm64")) {
+        char parent[1100];
+        snprintf(parent, sizeof(parent), "%.*s", (int)(dl - 6), dir);
+        int flat = 0;
+        for (int i = 0; libs[i]; i++) {
+            char p[1100];
+            snprintf(p, sizeof(p), "%s/%s", parent, libs[i]);
+            struct stat st;
+            if (stat(p, &st) == 0) continue;
+            tl_write_system_lib_stub(p, libs[i]);
+            flat++;
+        }
+        if (flat) tl_log_line("ld: %d system-library stubs laid into %s", flat, parent);
+    }
 }
 
 const char *tl_path_resolve(const char *path, char *buf, size_t n)
@@ -398,7 +415,11 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
             if (strncmp(path, roots[i], l) || !path[l] || path[l] == '/') continue;
             const char *rest = strchr(path + l, '/');
             if (rest && (!strcmp(rest, "/lib/arm64") || !strncmp(rest, "/lib/arm64/", 11)))
-                snprintf(buf, n, "%s/lib%s", tl_data_dir(), rest + 10);
+                /* the extracted libraries and the system stubs live in
+                   data/lib/arm64 (1.0.43: this used to drop the arm64
+                   component, so file-graph loaders -- WeChat's cso --
+                   looked one directory above the stubs) */
+                snprintf(buf, n, "%s/lib/arm64%s", tl_data_dir(), rest + 10);
             else
                 snprintf(buf, n, "%s%s", tl_data_dir(), rest ? rest : "");
             return buf;
@@ -466,11 +487,20 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
             const char *dash = memchr(pkg, '-', plen);
             if (dash) plen = (size_t)(dash - pkg);
             /* the running app's extracted libraries: /data/app/<pkg>/lib/arm64/<soname>
-               (the path maps and dl_iterate_phdr report) is the library directory's file */
+               (the path maps and dl_iterate_phdr report) is the library directory's file;
+               the legacy /data/app/lib/arm64/<soname> spelling (the nativeLibraryDir
+               cores before 1.0.43 reported) lands in the same place */
+            if (slash && plen == 3 && !strncmp(pkg, "lib", 3)
+                && (!strcmp(slash, "/arm64") || !strncmp(slash, "/arm64/", 7))) {
+                snprintf(buf, n, "%s/lib%s", dd, slash);
+                return buf;
+            }
             if (slash && g_proc_name[0] && plen == strlen(g_proc_name) && !strncmp(pkg, g_proc_name, plen)
                 && (!strcmp(slash, "/lib") || !strcmp(slash, "/lib/arm64") || !strncmp(slash, "/lib/", 5))) {
-                const char *f = !strncmp(slash, "/lib/arm64/", 11) ? slash + 10 : slash;
-                snprintf(buf, n, "%s%s", dd, f);
+                if (!strncmp(slash, "/lib/arm64/", 11) || !strcmp(slash, "/lib/arm64"))
+                    snprintf(buf, n, "%s/lib/arm64%s", dd, slash + 10);
+                else
+                    snprintf(buf, n, "%s%s", dd, slash);
                 return buf;
             }
             snprintf(buf, n, "%.*s/%.*s%s", (int)al, dd, (int)plen, pkg, slash ? slash : "");

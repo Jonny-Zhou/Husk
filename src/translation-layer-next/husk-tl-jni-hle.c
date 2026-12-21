@@ -1475,7 +1475,11 @@ void tl_hle_configure(const char *pkg, const char *apk, const char *data, int w,
     snprintf(H.cache, sizeof(H.cache), "%s/cache", data);
     snprintf(H.ext_files, sizeof(H.ext_files), "%s/sdcard/Android/data/%s/files", data, pkg);
     snprintf(H.ext_cache, sizeof(H.ext_cache), "%s/sdcard/Android/data/%s/cache", data, pkg);
-    snprintf(H.native_lib, sizeof(H.native_lib), "/data/app/lib/arm64");
+    /* the package-qualified spelling Android reports (1.0.43): file-graph
+       loaders (WeChat's cso) append sonames to nativeLibraryDir, and
+       /data/app/<pkg>/lib/arm64/<soname> resolves onto the extracted
+       libraries and system stubs; the bare /data/app/lib/arm64 did not */
+    snprintf(H.native_lib, sizeof(H.native_lib), "/data/app/%s/lib/arm64", pkg);
     H.width = w; H.height = h;
     { float tl_surface_density(void); H.density = tl_surface_density(); }
     H.version_name[0] = 0; H.version_code = 0;

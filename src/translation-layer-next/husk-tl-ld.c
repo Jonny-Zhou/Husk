@@ -9,6 +9,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <pthread.h>
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 #include "husk-tl-internal.h"
+#include "husk-tl-bionic.h"
 #include "husk-tl-a64.h"
 #include "husk-tl-arm32.h"
 #include "husk-tl-xmem.h"
@@ -797,6 +799,180 @@ static const elf_phdr k_sys_phdr[] = {
     { PT_LOAD_, PF_R_ | PF_W_, 0x110000, 0x110000, 0x110000, 0x10000, 0x10000, 0x1000 },
 };
 
+/* Real ELF images at the system bases (1.0.43). dl_iterate_phdr used to
+ * report the fake bases above with a host-side phdr array and nothing
+ * mapped at the base itself. ELF parsers that read the header at
+ * dlpi_addr directly (ByteDance's libnpth_dl, Douyin: ldrh [base,#0x3a]
+ * fault 0x7c0000003a) died on the unmapped page. Each system library now
+ * gets a real readable image at its reported base: ELF header, the same
+ * three PT_LOADs maps shows plus PT_DYNAMIC, and a dynsym (SysV + GNU
+ * hash) of the bionic symbols that library provides. st_value is
+ * hostaddr - base, so the parsers' usual bias + st_value lands on the
+ * host implementation, exactly where the loader binds imports. */
+#define SYS_IMG_SIZE 0x120000u
+#define SYS_DYN_OFF 0x1000u
+#define SYS_SYM_OFF 0x10000u
+static bool g_sys_img_ok[sizeof(k_sys_libs) / sizeof(k_sys_libs[0])];
+
+static uint32_t sys_elf_hash(const char *s)
+{
+    uint32_t h = 0;
+    while (*s) { h = (h << 4) + (uint8_t)*s++; uint32_t g = h & 0xf0000000u; if (g) h ^= g >> 24; h &= ~g; }
+    return h;
+}
+static uint32_t sys_gnu_hash(const char *s)
+{
+    uint32_t h = 5381;
+    while (*s) h = h * 33 + (uint8_t)*s++;
+    return h;
+}
+
+/* Which bionic tables a system library's image carries. */
+static bool sys_lib_wants(const char *soname, const tl_bionic_entry *tab, const char *name)
+{
+    if (!strcmp(soname, "libc.so"))
+        return tab == tl_tab_core || tab == tl_tab_str || tab == tl_tab_io || tab == tl_tab_io2 ||
+               tab == tl_tab_str2 || tab == tl_tab_net || tab == tl_tab_pthread || tab == tl_tab_sys ||
+               tab == tl_tab_ldbl || tab == tl_tab_ndk;
+    if (!strcmp(soname, "libdl.so") || !strcmp(soname, "linker64"))
+        return !strncmp(name, "dl", 2) || !strncmp(name, "__loader_", 9) || !strcmp(name, "android_dlopen_ext");
+    if (!strcmp(soname, "libm.so"))
+        return tab == tl_tab_ldbl;
+    if (!strcmp(soname, "liblog.so"))
+        return !strncmp(name, "__android_log", 13) || !strcmp(name, "syslog") || !strcmp(name, "openlog") ||
+               !strcmp(name, "closelog") || !strcmp(name, "vsyslog");
+    if (!strcmp(soname, "libstdc++.so"))
+        return tab == tl_tab_cxx;
+    return false;
+}
+
+static void sys_image_build(size_t idx)
+{
+    const sys_lib *sl = &k_sys_libs[idx];
+    const char *soname = strrchr(sl->path, '/');
+    soname = soname ? soname + 1 : sl->path;
+    void *img = mmap((void *)sl->base, SYS_IMG_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (img == MAP_FAILED) { tl_log_line("ld: system image %s could not be mapped at %#lx", sl->path, (unsigned long)sl->base); return; }
+    uint8_t *b = img;
+    static const tl_bionic_entry *const tabs[] = { tl_tab_core, tl_tab_str, tl_tab_io, tl_tab_io2, tl_tab_str2,
+        tl_tab_net, tl_tab_pthread, tl_tab_ndk, tl_tab_ndk_media, tl_tab_egl, tl_tab_cxx, tl_tab_opensles,
+        tl_tab_sys, tl_tab_ldbl, tl_tab_jvm, tl_tab_art };
+    /* count + size the string table */
+    size_t nsym = 1, strsz = 1 + strlen(soname) + 1;
+    for (size_t t = 0; t < sizeof(tabs) / sizeof(tabs[0]); t++)
+        for (const tl_bionic_entry *e = tabs[t]; e->name; e++)
+            if (e->addr && sys_lib_wants(soname, tabs[t], e->name)) { nsym++; strsz += strlen(e->name) + 1; }
+    size_t sym_off = SYS_SYM_OFF;
+    size_t str_off = sym_off + nsym * sizeof(elf_sym);
+    size_t hash_off = (str_off + strsz + 7) & ~(size_t)7;
+    size_t nbucket = 64;
+    size_t gnu_off = hash_off + (2 + nbucket + nsym) * 4;
+    size_t gnu_nbucket = 64, gnu_bloom = 4;
+    size_t end = gnu_off + (4 + gnu_bloom * 2 + gnu_nbucket + nsym) * 4;
+    if (end > 0x110000) { tl_log_line("ld: system image %s tables overflow (%zu)", sl->path, end); return; }
+    /* ELF header */
+    elf_ehdr eh; memset(&eh, 0, sizeof(eh));
+    memcpy(eh.e_ident, "\177ELF\2\1\1", 7);
+    eh.e_type = 3; eh.e_machine = EM_AARCH64_; eh.e_version = 1;
+    eh.e_phoff = sizeof(elf_ehdr); eh.e_ehsize = sizeof(elf_ehdr);
+    eh.e_phentsize = sizeof(elf_phdr); eh.e_phnum = 4;
+    memcpy(b, &eh, sizeof(eh));
+    /* program headers: the three loads maps shows, plus PT_DYNAMIC */
+    elf_phdr ph[4] = {
+        { PT_LOAD_, PF_R_, 0, 0, 0, 0x10000, 0x10000, 0x1000 },
+        { PT_LOAD_, PF_R_ | PF_X_, 0x10000, 0x10000, 0x10000, 0x100000, 0x100000, 0x1000 },
+        { PT_LOAD_, PF_R_ | PF_W_, 0x110000, 0x110000, 0x110000, 0x10000, 0x10000, 0x1000 },
+        { PT_DYNAMIC_, PF_R_, SYS_DYN_OFF, SYS_DYN_OFF, SYS_DYN_OFF, 9 * sizeof(elf_dyn), 9 * sizeof(elf_dyn), 8 },
+    };
+    memcpy(b + sizeof(elf_ehdr), ph, sizeof(ph));
+    /* dynsym + strtab */
+    elf_sym *syms = (elf_sym *)(b + sym_off);
+    char *strs = (char *)(b + str_off);
+    size_t soff = 1;
+    memcpy(strs + soff, soname, strlen(soname) + 1);
+    uint32_t soname_off = (uint32_t)soff;
+    soff += strlen(soname) + 1;
+    /* collect first (deduped), then emit sorted by GNU-hash bucket: the
+       GNU chain walk assumes a bucket's symbols are contiguous */
+    const tl_bionic_entry **pick = malloc(nsym * sizeof(*pick));
+    size_t npick = 0;
+    for (size_t t = 0; t < sizeof(tabs) / sizeof(tabs[0]); t++) {
+        for (const tl_bionic_entry *e = tabs[t]; e->name; e++) {
+            if (!e->addr || !sys_lib_wants(soname, tabs[t], e->name)) continue;
+            bool dup = false;
+            for (size_t k = 0; k < npick; k++) if (!strcmp(pick[k]->name, e->name)) { dup = true; break; }
+            if (!dup) pick[npick++] = e;
+        }
+    }
+    for (size_t i = 1; i < npick; i++) {   /* insertion sort by bucket; counts are small */
+        const tl_bionic_entry *e = pick[i];
+        uint32_t bk = sys_gnu_hash(e->name) % 64;
+        size_t j = i;
+        while (j > 0 && sys_gnu_hash(pick[j - 1]->name) % 64 > bk) { pick[j] = pick[j - 1]; j--; }
+        pick[j] = e;
+    }
+    size_t si = 1;
+    for (size_t k = 0; k < npick; k++) {
+        const tl_bionic_entry *e = pick[k];
+        size_t nl = strlen(e->name) + 1;
+        memcpy(strs + soff, e->name, nl);
+        syms[si].st_name = (uint32_t)soff;
+        syms[si].st_info = 0x12;   /* GLOBAL FUNC */
+        syms[si].st_other = 0;
+        syms[si].st_shndx = 1;
+        syms[si].st_value = (uint64_t)((uintptr_t)e->addr - sl->base);
+        syms[si].st_size = 0;
+        soff += nl;
+        si++;
+    }
+    free(pick);
+    nsym = si;
+    /* SysV hash */
+    uint32_t *hash = (uint32_t *)(b + hash_off);
+    hash[0] = (uint32_t)nbucket; hash[1] = (uint32_t)nsym;
+    uint32_t *bucket = hash + 2, *chain = bucket + nbucket;
+    for (size_t k = 1; k < nsym; k++) {
+        uint32_t bk = sys_elf_hash(strs + syms[k].st_name) % (uint32_t)nbucket;
+        chain[k] = bucket[bk];
+        bucket[bk] = (uint32_t)k;
+    }
+    /* GNU hash */
+    uint32_t *gnu = (uint32_t *)(b + gnu_off);
+    gnu[0] = (uint32_t)gnu_nbucket; gnu[1] = 1; gnu[2] = (uint32_t)gnu_bloom; gnu[3] = 6;
+    uint64_t *bloom = (uint64_t *)(gnu + 4);
+    uint32_t *gbucket = (uint32_t *)(bloom + gnu_bloom);
+    uint32_t *gchain = gbucket + gnu_nbucket;
+    for (size_t k = 1; k < nsym; k++) {
+        uint32_t h = sys_gnu_hash(strs + syms[k].st_name);
+        bloom[(h / 64) % gnu_bloom] |= (1ull << (h % 64)) | (1ull << ((h >> 6) % 64));
+        uint32_t bk = h % (uint32_t)gnu_nbucket;
+        if (!gbucket[bk]) gbucket[bk] = (uint32_t)k;
+        gchain[k - 1] = h & ~1u;
+    }
+    for (size_t k = 1; k < nsym; k++) {
+        uint32_t bk = sys_gnu_hash(strs + syms[k].st_name) % (uint32_t)gnu_nbucket;
+        if (k + 1 >= nsym || sys_gnu_hash(strs + syms[k + 1].st_name) % (uint32_t)gnu_nbucket != bk)
+            gchain[k - 1] |= 1u;   /* last in its (contiguous) bucket */
+    }
+    /* dynamic */
+    elf_dyn dyn[9] = {
+        { DT_HASH_, hash_off }, { DT_GNU_HASH_, gnu_off }, { DT_STRTAB_, str_off },
+        { DT_SYMTAB_, sym_off }, { DT_STRSZ_, strsz }, { 11 /* DT_SYMENT */, sizeof(elf_sym) },
+        { DT_SONAME_, soname_off }, { 30 /* DT_FLAGS */, 0 }, { DT_NULL_, 0 },
+    };
+    memcpy(b + SYS_DYN_OFF, dyn, sizeof(dyn));
+    mprotect(b, 0x110000, PROT_READ);
+    g_sys_img_ok[idx] = true;
+    tl_log_line("ld: system image %s at %#lx (%zu symbols)", sl->path, (unsigned long)sl->base, nsym - 1);
+}
+
+static pthread_once_t g_sys_img_once = PTHREAD_ONCE_INIT;
+static void sys_images_build_all(void)
+{
+    for (size_t i = 0; i < sizeof(k_sys_libs) / sizeof(k_sys_libs[0]); i++) sys_image_build(i);
+}
+static void sys_images_ensure(void) { pthread_once(&g_sys_img_once, sys_images_build_all); }
+
 /* /proc/self/maps as the app's code sees it: each library it loaded, one line per load
  * segment at its address under its load path, plus the system libraries and special
  * mappings Android always shows (Unity and IL2CPP find their own library there; crash
@@ -828,6 +1004,7 @@ static long maps_key(void)
 
 size_t tl_ld_maps(char *buf, size_t n, const char *libdir)
 {
+    sys_images_ensure();
     (void)libdir;
     if (n) buf[0] = 0;
     pthread_mutex_lock(&G.lock);
@@ -928,6 +1105,7 @@ size_t tl_ld_maps(char *buf, size_t n, const char *libdir)
 
 int tl_ld_iterate(tl_ld_phdr_cb cb, void *user)
 {
+    sys_images_ensure();
     int r = 0;
     for (int i = 0; i < nlibs_acq() && !r; i++) {
         tl_lib *L = G.libs[i];
@@ -935,9 +1113,14 @@ int tl_ld_iterate(tl_ld_phdr_cb cb, void *user)
         char path[1100];
         r = cb((uintptr_t)(L->rx - L->base_vaddr), lib_path(L, path, sizeof(path)), L->phdr, L->phnum, user);
     }
-    /* the system libraries maps shows, with the segments maps shows for them */
-    for (size_t i = 0; i < sizeof(k_sys_libs) / sizeof(k_sys_libs[0]) && !r; i++)
-        r = cb(k_sys_libs[i].base, k_sys_libs[i].path, k_sys_phdr, sizeof(k_sys_phdr) / sizeof(k_sys_phdr[0]), user);
+    /* the system libraries maps shows, with the segments maps shows for them;
+       the phdr pointer is the image's own (1.0.43), so a parser reading
+       either the phdrs or the ELF header at the base finds the same thing */
+    for (size_t i = 0; i < sizeof(k_sys_libs) / sizeof(k_sys_libs[0]) && !r; i++) {
+        const void *ph = g_sys_img_ok[i] ? (const void *)(k_sys_libs[i].base + sizeof(elf_ehdr)) : (const void *)k_sys_phdr;
+        unsigned pn = g_sys_img_ok[i] ? 4 : (unsigned)(sizeof(k_sys_phdr) / sizeof(k_sys_phdr[0]));
+        r = cb(k_sys_libs[i].base, k_sys_libs[i].path, ph, pn, user);
+    }
     return r;
 }
 

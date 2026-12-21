@@ -914,7 +914,13 @@ final class ZCDroidModel: ObservableObject {
         // Staging fallback (1.0.40): the host stages a reachable copy in
         // the core container; if a named path is missing (layout moved,
         // older host), fall back to the staged locations before failing.
-        for i in apkPaths.indices where !FileManager.default.fileExists(atPath: apkPaths[i]) {
+        // A zero-byte staging file (an interrupted host copy) counts as
+        // missing too (1.0.43).
+        func apkUsable(_ path: String) -> Bool {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+            return ((attrs?[.size] as? NSNumber)?.int64Value ?? 0) > 0
+        }
+        for i in apkPaths.indices where !apkUsable(apkPaths[i]) {
             let name = (apkPaths[i] as NSString).lastPathComponent
             let candidates = [
                 Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(package)/\(name)").path,
@@ -923,7 +929,7 @@ final class ZCDroidModel: ObservableObject {
                 Self.androidAppsRoot.appendingPathComponent("\(package)/\(name)").path,
                 Self.androidAppsRoot.appendingPathComponent("\(package)/base.apk").path,
             ]
-            if let hit = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+            if let hit = candidates.first(where: apkUsable) {
                 HuskLog.log("zcdroid", "apk staging fallback: \(apkPaths[i]) -> \(hit)")
                 apkPaths[i] = hit
             } else if let shellHit = Self.shellApk(package: package, name: name) {
@@ -932,10 +938,27 @@ final class ZCDroidModel: ObservableObject {
                 // or the shell folder is not named by package.
                 HuskLog.log("zcdroid", "apk staging fallback (shell): \(apkPaths[i]) -> \(shellHit)")
                 apkPaths[i] = shellHit
+            } else {
+                HuskLog.log("zcdroid", "apk staging missing: \(apkPaths[i]) (checked \(candidates.count) candidates + shells)")
+            }
+            // Self-heal the staging copy (1.0.43): a fallback hit outside
+            // the staging folder is copied in, so the next launch finds
+            // the named path even if the host's staging step is skipped.
+            let staging = Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(package)/\(name)")
+            if apkUsable(apkPaths[i]), apkPaths[i] != staging.path, !apkUsable(staging.path) {
+                do {
+                    try FileManager.default.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? FileManager.default.removeItem(at: staging)
+                    try FileManager.default.copyItem(atPath: apkPaths[i], toPath: staging.path)
+                    HuskLog.log("zcdroid", "apk staging self-heal: copied \(apkPaths[i]) -> \(staging.path)")
+                    apkPaths[i] = staging.path
+                } catch {
+                    HuskLog.log("zcdroid", "apk staging self-heal failed: \(error.localizedDescription)")
+                }
             }
         }
-        for path in apkPaths where !FileManager.default.fileExists(atPath: path) {
-            fail("找不到 APK 文件：\n\(path)\n请确认 ZC 已把应用文件放进核心的 Documents。")
+        for path in apkPaths where !apkUsable(path) {
+            fail("APK staging 缺失：\n\(path)\n宿主没有把应用文件放进核心容器。请回 ZC 重新打开这个应用（宿主会重新 staging），仍失败请把 zcdroid.log 发给 Muse。")
             return
         }
         // Bar colors are per-app: drop the previous app's file so the host
