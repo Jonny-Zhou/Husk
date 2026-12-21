@@ -1178,3 +1178,5 @@ struct ZCDroidRunView: View {
         return runtime.isEmpty ? core : core + "\n---- runtime log ----\n" + runtime
     }
 }
+
+// 1.0.40 staging fallback build
