@@ -688,13 +688,13 @@ static NSString *string_value(AVMetadataItem *item)
 static NSArray<NSString *> *identifiers_for_key(NSString *key)
 {
     if ([key isEqualToString:@"title"])
-        return @[ AVMetadataIdentifierCommonTitle, AVMetadataIdentifieriTunesMetadataSongName,
+        return @[ @"title", AVMetadataIdentifieriTunesMetadataSongName,
                   AVMetadataIdentifierID3MetadataTitleDescription, AVMetadataIdentifierQuickTimeMetadataTitle ];
     if ([key isEqualToString:@"artist"])
-        return @[ AVMetadataIdentifierCommonArtist, AVMetadataIdentifieriTunesMetadataArtist,
+        return @[ @"artist", AVMetadataIdentifieriTunesMetadataArtist,
                   AVMetadataIdentifierID3MetadataLeadPerformer, AVMetadataIdentifierQuickTimeMetadataArtist ];
     if ([key isEqualToString:@"album"])
-        return @[ AVMetadataIdentifierCommonAlbumName, AVMetadataIdentifieriTunesMetadataAlbum,
+        return @[ @"albumName", AVMetadataIdentifieriTunesMetadataAlbum,
                   AVMetadataIdentifierID3MetadataAlbumTitle, AVMetadataIdentifierQuickTimeMetadataAlbum ];
     if ([key isEqualToString:@"albumArtist"])
         return @[ AVMetadataIdentifieriTunesMetadataAlbumArtist, AVMetadataIdentifierID3MetadataBand ];
@@ -702,9 +702,9 @@ static NSArray<NSString *> *identifiers_for_key(NSString *key)
         return @[ AVMetadataIdentifieriTunesMetadataComposer, AVMetadataIdentifierID3MetadataComposer,
                   AVMetadataIdentifierQuickTimeMetadataComposer ];
     if ([key isEqualToString:@"author"])
-        return @[ AVMetadataIdentifierCommonCreator ];
+        return @[ @"creator" ];
     if ([key isEqualToString:@"writer"])
-        return @[ AVMetadataIdentifierID3MetadataWriter, AVMetadataIdentifierCommonCreator ];
+        return @[ @"creator" ];
     if ([key isEqualToString:@"genre"])
         return @[ AVMetadataIdentifieriTunesMetadataUserGenre, AVMetadataIdentifierID3MetadataContentType ];
     if ([key isEqualToString:@"year"])
@@ -717,7 +717,7 @@ static NSArray<NSString *> *identifiers_for_key(NSString *key)
 static NSString *date_metadata(HuskExtractor *ex)
 {
     AVMetadataItem *item = find_item(ex.metadataItems,
-        @[ AVMetadataIdentifierCommonCreationDate, AVMetadataIdentifieriTunesMetadataReleaseDate,
+        @[ @"creationDate", AVMetadataIdentifieriTunesMetadataReleaseDate,
            AVMetadataIdentifierID3MetadataRecordingTime, AVMetadataIdentifierID3MetadataYear,
            AVMetadataIdentifierQuickTimeMetadataCreationDate ]);
     if (!item) return nil;
@@ -808,7 +808,7 @@ NAT(X_metadata)
     } else if ([key isEqualToString:@"date"]) {
         result = date_metadata(ex);
     } else if ([key isEqualToString:@"compilation"]) {
-        AVMetadataItem *item = find_item(ex.metadataItems, @[ AVMetadataIdentifieriTunesMetadataCompilation ]);
+        AVMetadataItem *item = find_item(ex.metadataItems, @[ @"com.apple.iTunes/cpil" ]);
         if (item) {
             id v = item.value;
             BOOL comp = NO;
@@ -833,7 +833,7 @@ NAT(X_artwork)
     if (!ex) { *ret = L(NULL); return true; }
     ensure_metadata(ex);
     AVMetadataItem *item = find_item(ex.metadataItems,
-        @[ AVMetadataIdentifierCommonArtwork, AVMetadataIdentifieriTunesMetadataCoverArt,
+        @[ @"artwork", AVMetadataIdentifieriTunesMetadataCoverArt,
            AVMetadataIdentifierID3MetadataAttachedPicture ]);
     NSData *data = nil;
     if (item) {
