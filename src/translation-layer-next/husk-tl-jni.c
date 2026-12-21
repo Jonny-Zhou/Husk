@@ -1783,9 +1783,23 @@ static int32_t vm_DestroyJavaVM(void *vm) { (void)vm; return 0; }
    to register the thread and fetches the env later (1.0.43, Alipay crash:
    vm_Attach+20 fault 0x0 on thread HomeGrid during libmpaas_clientdatabase
    JNI_OnLoad). ART tolerates it; so do we. */
-static int32_t vm_Attach(void *vm, void **penv, void *args) { (void)vm; (void)args; if (penv) *penv = thread_env(); else thread_env(); return 0; }
+/* The NULL-penv attach is counted and named (1.0.44): the guest gets no
+   env from the call and must fetch one later (GetEnv below hands out the
+   registered thread's env), so the log must show the pattern was hit and
+   how often, not just that it no longer faults. */
+static void note_null_penv(const char *what)
+{
+    static _Atomic int hits;
+    int n = atomic_fetch_add(&hits, 1) + 1;
+    if (n <= 3 || n % 1000 == 0) {
+        char tn[32] = "?";
+        pthread_getname_np(pthread_self(), tn, sizeof(tn));
+        tl_log_line("jni: %s with NULL penv (hit %d) on thread %s: thread registered, env fetched later", what, n, tn);
+    }
+}
+static int32_t vm_Attach(void *vm, void **penv, void *args) { (void)vm; (void)args; if (penv) *penv = thread_env(); else { thread_env(); note_null_penv("AttachCurrentThread"); } return 0; }
 static int32_t vm_Detach(void *vm) { (void)vm; return 0; }
-static int32_t vm_GetEnv(void *vm, void **penv, int32_t version) { (void)vm; (void)version; if (penv) *penv = thread_env(); return 0; }
+static int32_t vm_GetEnv(void *vm, void **penv, int32_t version) { (void)vm; (void)version; if (penv) *penv = thread_env(); else note_null_penv("GetEnv"); return 0; }
 static const void *g_vm_fns[8] = { NULL, NULL, NULL, vm_DestroyJavaVM, vm_Attach, vm_Detach, vm_GetEnv, vm_Attach };
 static int32_t jni_GetJavaVM(void *env, void **vm) { (void)env; if (vm) *vm = &g_vm; return 0; }
 

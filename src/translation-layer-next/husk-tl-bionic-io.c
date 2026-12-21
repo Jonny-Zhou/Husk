@@ -266,40 +266,29 @@ void tl_set_system_fonts_dir(const char *dir) { snprintf(g_sysfonts, sizeof(g_sy
 static char g_extrafonts[1024];
 void tl_set_extra_fonts_dir(const char *dir) { snprintf(g_extrafonts, sizeof(g_extrafonts), "%s", dir ? dir : ""); }
 
-/* A minimal arm64 shared object carrying the given SONAME: a header, a load
- * segment and a dynamic section (SONAME only), which ELF readers such as
- * SoLoader's MinElf and WeChat's cso graph builder parse to list a
- * library's dependencies (none). The stub is never mapped as code --
- * dlopen and the loader answer system sonames from Husk's own tables --
- * it exists so file-based dependency checks find a regular file. */
-void tl_write_system_lib_stub(const char *path, const char *soname)
+/* A system library as a regular file, for loaders that parse files:
+ * SoLoader's MinElf and WeChat's cso graph builder list dependencies
+ * from it, and libnpth_dl resolves symbols from its sections. The file
+ * is the loader's own system image (1.0.44: sections and dynsym, the
+ * same render as the memory at the library's base); the 272-byte
+ * SONAME-only stub it replaces parsed as empty to section walkers. The
+ * file is never mapped as code -- dlopen and the loader answer system
+ * sonames from Husk's own tables. Returns whether a non-empty file is
+ * in place afterwards. */
+bool tl_write_system_lib_stub(const char *path, const char *soname)
 {
-    uint8_t elf[0x110]; memset(elf, 0, sizeof(elf));
-    #define W16(o, v) do { elf[o] = (uint8_t)(v); elf[(o) + 1] = (uint8_t)((v) >> 8); } while (0)
-    #define W32(o, v) do { W16(o, (v) & 0xffff); W16((o) + 2, ((uint32_t)(v)) >> 16); } while (0)
-    #define W64(o, v) do { W32(o, (uint32_t)(v)); W32((o) + 4, (uint32_t)((uint64_t)(v) >> 32)); } while (0)
-    static const uint8_t ident[16] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
-    memcpy(elf, ident, 16);
-    W16(16, 3); W16(18, 0xb7); W32(20, 1); W64(32, 64); W16(52, 64); W16(54, 56); W16(56, 2); W16(58, 64);
-    W32(64, 1); W32(68, 4); W64(72, 0); W64(80, 0); W64(88, 0); W64(96, sizeof(elf)); W64(104, sizeof(elf)); W64(112, 0x1000);
-    W32(120, 2); W32(124, 6); W64(128, 0xb0); W64(136, 0xb0); W64(144, 0xb0); W64(152, 64); W64(160, 64); W64(168, 8);
-    size_t sl = strlen(soname);
-    if (sl > 0x1e) sl = 0x1e;
-    W64(0xb0, 5); W64(0xb8, 0xf0);                  /* DT_STRTAB */
-    W64(0xc0, 10); W64(0xc8, sl + 2);               /* DT_STRSZ */
-    W64(0xd0, 14); W64(0xd8, 1);                    /* DT_SONAME */
-    memcpy(elf + 0xf1, soname, sl);
-    #undef W64
-    #undef W32
-    #undef W16
-    FILE *f = fopen(path, "wb");
-    if (f) { fwrite(elf, 1, sizeof(elf), f); fclose(f); }
+    bool tl_ld_write_system_image(const char *path, const char *soname);
+    if (!tl_ld_write_system_image(path, soname)) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && st.st_size > 0;
 }
 
 /* Lay the system-library stubs into the app's native library directory
  * (1.0.42): loaders whose load paths are only that directory (WeChat's
  * cso) then find liblog.so and friends as regular files. A file the app
- * itself placed there is never overwritten. */
+ * itself placed there is never overwritten; an empty stand-in is (it
+ * can only be one of ours). Writes are verified (1.0.44): the count
+ * used to report attempts, so a failed lay looked like success. */
 void tl_materialize_system_lib_stubs(const char *dir)
 {
     if (!dir || !dir[0]) return;
@@ -309,16 +298,19 @@ void tl_materialize_system_lib_stubs(const char *dir)
         "libvulkan.so", "libnativewindow.so", "libjnigraphics.so", "libcamera2ndk.so", "libstdc++.so",
         "libOpenMAXAL.so", "libneuralnetworks.so", "libbinder_ndk.so", "libsync.so", "libamidi.so", NULL };
     mkdir(dir, 0777);
-    int made = 0;
+    int made = 0, failed = 0;
     for (int i = 0; libs[i]; i++) {
         char p[1100];
         snprintf(p, sizeof(p), "%s/%s", dir, libs[i]);
         struct stat st;
-        if (stat(p, &st) == 0) continue;
-        tl_write_system_lib_stub(p, libs[i]);
-        made++;
+        /* a real library the app placed is never this small; a pre-1.0.44
+           stub is 272 bytes and parses as empty to section walkers */
+        if (stat(p, &st) == 0 && st.st_size >= 2048) continue;
+        if (tl_write_system_lib_stub(p, libs[i])) made++;
+        else { failed++; tl_log_line("ld: system-library stub %s could not be laid (%s)", p, strerror(errno)); }
     }
     if (made) tl_log_line("ld: %d system-library stubs laid into %s", made, dir);
+    if (failed) tl_log_line("ld: %d system-library stubs FAILED to lay into %s", failed, dir);
     /* and flat in the parent lib dir (1.0.43): loaders spelling the search
        path data/lib/<soname> find the same stubs */
     size_t dl = strlen(dir);
@@ -330,12 +322,29 @@ void tl_materialize_system_lib_stubs(const char *dir)
             char p[1100];
             snprintf(p, sizeof(p), "%s/%s", parent, libs[i]);
             struct stat st;
-            if (stat(p, &st) == 0) continue;
-            tl_write_system_lib_stub(p, libs[i]);
-            flat++;
+            if (stat(p, &st) == 0 && st.st_size >= 2048) continue;
+            if (tl_write_system_lib_stub(p, libs[i])) flat++;
         }
         if (flat) tl_log_line("ld: %d system-library stubs laid into %s", flat, parent);
     }
+}
+
+/* A system soname reached through a guest path, logged once per
+ * (soname, route) pair (1.0.44): the next device log must show which
+ * spelling a file-graph loader actually used, and that it landed. */
+static void stub_hit(const char *soname, const char *route)
+{
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    static char seen[64][80];
+    static int nseen;
+    char key[80];
+    snprintf(key, sizeof(key), "%s|%s", soname, route);
+    pthread_mutex_lock(&m);
+    bool again = false;
+    for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], key)) again = true;
+    if (!again && nseen < 64) snprintf(seen[nseen++], sizeof(seen[0]), "%s", key);
+    pthread_mutex_unlock(&m);
+    if (!again) tl_log_line("ld: stub hit %s via %s", soname, route);
 }
 
 const char *tl_path_resolve(const char *path, char *buf, size_t n)
@@ -402,7 +411,8 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
         if (soname) {
             snprintf(buf, n, "%s/.husk-sys-%s", tl_data_dir(), soname);
             struct stat st;
-            if (stat(buf, &st) != 0) tl_write_system_lib_stub(buf, soname);
+            if (stat(buf, &st) != 0 || st.st_size < 2048) tl_write_system_lib_stub(buf, soname);
+            stub_hit(soname, !strncmp(path, "/apex/", 6) ? "apex path" : "system path");
             return buf;
         }
     }
@@ -414,12 +424,19 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
             size_t l = strlen(roots[i]);
             if (strncmp(path, roots[i], l) || !path[l] || path[l] == '/') continue;
             const char *rest = strchr(path + l, '/');
-            if (rest && (!strcmp(rest, "/lib/arm64") || !strncmp(rest, "/lib/arm64/", 11)))
+            if (rest && (!strcmp(rest, "/lib/arm64") || !strncmp(rest, "/lib/arm64/", 11) ||
+                         !strcmp(rest, "/lib/arm64-v8a") || !strncmp(rest, "/lib/arm64-v8a/", 15))) {
                 /* the extracted libraries and the system stubs live in
                    data/lib/arm64 (1.0.43: this used to drop the arm64
                    component, so file-graph loaders -- WeChat's cso --
-                   looked one directory above the stubs) */
-                snprintf(buf, n, "%s/lib/arm64%s", tl_data_dir(), rest + 10);
+                   looked one directory above the stubs; 1.0.44 also
+                   accepts the arm64-v8a spelling some loaders use) */
+                const char *tail = !strncmp(rest, "/lib/arm64-v8a", 14) ? rest + 14 : rest + 10;
+                snprintf(buf, n, "%s/lib/arm64%s", tl_data_dir(), tail);
+                { bool tl_bionic_is_system_lib(const char *soname);
+                  const char *leaf = strrchr(rest, '/');
+                  if (leaf && tl_bionic_is_system_lib(leaf + 1)) stub_hit(leaf + 1, "data/user lib path"); }
+            }
             else
                 snprintf(buf, n, "%s%s", tl_data_dir(), rest ? rest : "");
             return buf;
@@ -493,14 +510,22 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n)
             if (slash && plen == 3 && !strncmp(pkg, "lib", 3)
                 && (!strcmp(slash, "/arm64") || !strncmp(slash, "/arm64/", 7))) {
                 snprintf(buf, n, "%s/lib%s", dd, slash);
+                { bool tl_bionic_is_system_lib(const char *soname);
+                  const char *leaf = strrchr(slash, '/');
+                  if (leaf && tl_bionic_is_system_lib(leaf + 1)) stub_hit(leaf + 1, "legacy /data/app/lib path"); }
                 return buf;
             }
             if (slash && g_proc_name[0] && plen == strlen(g_proc_name) && !strncmp(pkg, g_proc_name, plen)
                 && (!strcmp(slash, "/lib") || !strcmp(slash, "/lib/arm64") || !strncmp(slash, "/lib/", 5))) {
                 if (!strncmp(slash, "/lib/arm64/", 11) || !strcmp(slash, "/lib/arm64"))
                     snprintf(buf, n, "%s/lib/arm64%s", dd, slash + 10);
+                else if (!strncmp(slash, "/lib/arm64-v8a/", 15) || !strcmp(slash, "/lib/arm64-v8a"))
+                    snprintf(buf, n, "%s/lib/arm64%s", dd, slash + 14);
                 else
                     snprintf(buf, n, "%s%s", dd, slash);
+                { bool tl_bionic_is_system_lib(const char *soname);
+                  const char *leaf = strrchr(slash, '/');
+                  if (leaf && tl_bionic_is_system_lib(leaf + 1)) stub_hit(leaf + 1, "data/app lib path"); }
                 return buf;
             }
             snprintf(buf, n, "%.*s/%.*s%s", (int)al, dd, (int)plen, pkg, slash ? slash : "");

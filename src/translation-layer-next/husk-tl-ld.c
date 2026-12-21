@@ -17,6 +17,7 @@
 #include <sys/ucontext.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,8 @@ typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, 
 typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size; } elf_sym;
 typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } elf_rela;
 typedef struct { int64_t d_tag; uint64_t d_val; } elf_dyn;
+typedef struct { uint32_t sh_name, sh_type; uint64_t sh_flags, sh_addr, sh_offset, sh_size;
+                 uint32_t sh_link, sh_info; uint64_t sh_addralign, sh_entsize; } elf_shdr;
 
 enum {
     PT_LOAD_ = 1, PT_DYNAMIC_ = 2, PT_TLS_ = 7, PT_GNU_RELRO_ = 0x6474e552,
@@ -516,9 +519,13 @@ static bool fetch_from_file(const char *path, uint8_t **out, size_t *len)
 
 tl_lib *tl_ld_find_lib(const char *name) { return find_loaded(name); }
 
+static pthread_mutex_t g_scope_lock = PTHREAD_MUTEX_INITIALIZER;
 static void build_scope(tl_lib *L)
 {
-    if (L->deps_ready) return;
+    /* Its own lock: symbol lookup reaches here from threads that do not
+       hold g_big (constructors run without it since 1.0.44). */
+    pthread_mutex_lock(&g_scope_lock);
+    if (L->deps_ready) { pthread_mutex_unlock(&g_scope_lock); return; }
     L->ndeps = 0;
     tl_lib *queue[MAX_DEPS + 1];
     int qh = 0, qt = 0;
@@ -537,6 +544,7 @@ static void build_scope(tl_lib *L)
         }
     }
     L->deps_ready = true;
+    pthread_mutex_unlock(&g_scope_lock);
 }
 
 /* Symbol lookup the way a library sees it: its own scope, then the system. */
@@ -808,11 +816,27 @@ static const elf_phdr k_sys_phdr[] = {
  * three PT_LOADs maps shows plus PT_DYNAMIC, and a dynsym (SysV + GNU
  * hash) of the bionic symbols that library provides. st_value is
  * hostaddr - base, so the parsers' usual bias + st_value lands on the
- * host implementation, exactly where the loader binds imports. */
+ * host implementation, exactly where the loader binds imports.
+ *
+ * 1.0.44: the image also carries section headers. libnpth_dl parses by
+ * section (its fault read e_shentsize at +0x3a, and it carries .dynsym /
+ * .gnu.hash name strings): with e_shoff = 0 its section walk found no
+ * dynsym in memory, and its file walk found none either -- the on-disk
+ * stub at the reported path was a 272-byte header with no sections. The
+ * same render now backs both: the in-memory image, and the stub files
+ * file-based loaders open (tl_ld_write_system_image).
+ *
+ * The base is probed before anything is mapped there: MAP_FIXED would
+ * silently unmap whatever the phone already holds at the fake base.
+ * vm_allocate with VM_FLAGS_FIXED fails cleanly on an occupied range;
+ * on failure the image moves to a nearby free base and maps /
+ * dl_iterate_phdr report the base actually used. */
 #define SYS_IMG_SIZE 0x120000u
 #define SYS_DYN_OFF 0x1000u
 #define SYS_SYM_OFF 0x10000u
-static bool g_sys_img_ok[sizeof(k_sys_libs) / sizeof(k_sys_libs[0])];
+#define SYS_NLIBS (sizeof(k_sys_libs) / sizeof(k_sys_libs[0]))
+static bool g_sys_img_ok[SYS_NLIBS];
+static uintptr_t g_sys_base[SYS_NLIBS];   /* the base each image actually sits at (0 until built) */
 
 static uint32_t sys_elf_hash(const char *s)
 {
@@ -846,14 +870,16 @@ static bool sys_lib_wants(const char *soname, const tl_bionic_entry *tab, const 
     return false;
 }
 
-static void sys_image_build(size_t idx)
+/* Render one system library's ELF image into a fresh buffer.
+ *
+ * Memory layout (compact=false): the three PT_LOADs maps reports, tables
+ * in the second, section headers after them; the buffer is SYS_IMG_SIZE
+ * and *out_len is the full size. File layout (compact=true): one PT_LOAD
+ * covering the file, tables right after the dynamic section; *out_len is
+ * the file size. vaddr == offset in both, st_value is hostaddr - base in
+ * both, so a parser gets the same symbol addresses from either. */
+static uint8_t *sys_image_render(const char *soname, uintptr_t base, bool compact, size_t *out_len, size_t *out_nsym)
 {
-    const sys_lib *sl = &k_sys_libs[idx];
-    const char *soname = strrchr(sl->path, '/');
-    soname = soname ? soname + 1 : sl->path;
-    void *img = mmap((void *)sl->base, SYS_IMG_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    if (img == MAP_FAILED) { tl_log_line("ld: system image %s could not be mapped at %#lx", sl->path, (unsigned long)sl->base); return; }
-    uint8_t *b = img;
     static const tl_bionic_entry *const tabs[] = { tl_tab_core, tl_tab_str, tl_tab_io, tl_tab_io2, tl_tab_str2,
         tl_tab_net, tl_tab_pthread, tl_tab_ndk, tl_tab_ndk_media, tl_tab_egl, tl_tab_cxx, tl_tab_opensles,
         tl_tab_sys, tl_tab_ldbl, tl_tab_jvm, tl_tab_art };
@@ -862,29 +888,48 @@ static void sys_image_build(size_t idx)
     for (size_t t = 0; t < sizeof(tabs) / sizeof(tabs[0]); t++)
         for (const tl_bionic_entry *e = tabs[t]; e->name; e++)
             if (e->addr && sys_lib_wants(soname, tabs[t], e->name)) { nsym++; strsz += strlen(e->name) + 1; }
-    size_t sym_off = SYS_SYM_OFF;
+    size_t sym_off = compact ? SYS_DYN_OFF + 9 * sizeof(elf_dyn) : SYS_SYM_OFF;
+    sym_off = (sym_off + 7) & ~(size_t)7;
     size_t str_off = sym_off + nsym * sizeof(elf_sym);
     size_t hash_off = (str_off + strsz + 7) & ~(size_t)7;
     size_t nbucket = 64;
     size_t gnu_off = hash_off + (2 + nbucket + nsym) * 4;
     size_t gnu_nbucket = 64, gnu_bloom = 4;
-    size_t end = gnu_off + (4 + gnu_bloom * 2 + gnu_nbucket + nsym) * 4;
-    if (end > 0x110000) { tl_log_line("ld: system image %s tables overflow (%zu)", sl->path, end); return; }
+    size_t tables_end = gnu_off + (4 + gnu_bloom * 2 + gnu_nbucket + nsym) * 4;
+    static const char shstr[] = "\0.hash\0.gnu.hash\0.dynsym\0.dynstr\0.dynamic\0.text\0.shstrtab\0";
+    size_t shstr_off = (tables_end + 7) & ~(size_t)7;
+    size_t shoff = shstr_off + sizeof(shstr);
+    shoff = (shoff + 7) & ~(size_t)7;
+    enum { SH_NULL, SH_HASH, SH_GNUHASH, SH_DYNSYM, SH_DYNSTR, SH_DYNAMIC, SH_TEXT, SH_SHSTRTAB, SH_NUM };
+    size_t end = shoff + SH_NUM * sizeof(elf_shdr);
+    size_t cap = compact ? end : SYS_IMG_SIZE;
+    if (end > cap) { tl_log_line("ld: system image %s tables overflow (%zu)", soname, end); return NULL; }
+    uint8_t *b = calloc(1, cap);
+    if (!b) return NULL;
     /* ELF header */
     elf_ehdr eh; memset(&eh, 0, sizeof(eh));
     memcpy(eh.e_ident, "\177ELF\2\1\1", 7);
     eh.e_type = 3; eh.e_machine = EM_AARCH64_; eh.e_version = 1;
     eh.e_phoff = sizeof(elf_ehdr); eh.e_ehsize = sizeof(elf_ehdr);
-    eh.e_phentsize = sizeof(elf_phdr); eh.e_phnum = 4;
+    eh.e_phentsize = sizeof(elf_phdr); eh.e_phnum = compact ? 2 : 4;
+    eh.e_shoff = shoff; eh.e_shentsize = sizeof(elf_shdr); eh.e_shnum = SH_NUM; eh.e_shstrndx = SH_SHSTRTAB;
     memcpy(b, &eh, sizeof(eh));
-    /* program headers: the three loads maps shows, plus PT_DYNAMIC */
-    elf_phdr ph[4] = {
-        { PT_LOAD_, PF_R_, 0, 0, 0, 0x10000, 0x10000, 0x1000 },
-        { PT_LOAD_, PF_R_ | PF_X_, 0x10000, 0x10000, 0x10000, 0x100000, 0x100000, 0x1000 },
-        { PT_LOAD_, PF_R_ | PF_W_, 0x110000, 0x110000, 0x110000, 0x10000, 0x10000, 0x1000 },
-        { PT_DYNAMIC_, PF_R_, SYS_DYN_OFF, SYS_DYN_OFF, SYS_DYN_OFF, 9 * sizeof(elf_dyn), 9 * sizeof(elf_dyn), 8 },
-    };
-    memcpy(b + sizeof(elf_ehdr), ph, sizeof(ph));
+    /* program headers */
+    if (compact) {
+        elf_phdr ph[2] = {
+            { PT_LOAD_, PF_R_, 0, 0, 0, end, end, 0x1000 },
+            { PT_DYNAMIC_, PF_R_, SYS_DYN_OFF, SYS_DYN_OFF, SYS_DYN_OFF, 9 * sizeof(elf_dyn), 9 * sizeof(elf_dyn), 8 },
+        };
+        memcpy(b + sizeof(elf_ehdr), ph, sizeof(ph));
+    } else {
+        elf_phdr ph[4] = {
+            { PT_LOAD_, PF_R_, 0, 0, 0, 0x10000, 0x10000, 0x1000 },
+            { PT_LOAD_, PF_R_ | PF_X_, 0x10000, 0x10000, 0x10000, 0x100000, 0x100000, 0x1000 },
+            { PT_LOAD_, PF_R_ | PF_W_, 0x110000, 0x110000, 0x110000, 0x10000, 0x10000, 0x1000 },
+            { PT_DYNAMIC_, PF_R_, SYS_DYN_OFF, SYS_DYN_OFF, SYS_DYN_OFF, 9 * sizeof(elf_dyn), 9 * sizeof(elf_dyn), 8 },
+        };
+        memcpy(b + sizeof(elf_ehdr), ph, sizeof(ph));
+    }
     /* dynsym + strtab */
     elf_sym *syms = (elf_sym *)(b + sym_off);
     char *strs = (char *)(b + str_off);
@@ -895,6 +940,7 @@ static void sys_image_build(size_t idx)
     /* collect first (deduped), then emit sorted by GNU-hash bucket: the
        GNU chain walk assumes a bucket's symbols are contiguous */
     const tl_bionic_entry **pick = malloc(nsym * sizeof(*pick));
+    if (!pick) { free(b); return NULL; }
     size_t npick = 0;
     for (size_t t = 0; t < sizeof(tabs) / sizeof(tabs[0]); t++) {
         for (const tl_bionic_entry *e = tabs[t]; e->name; e++) {
@@ -919,8 +965,8 @@ static void sys_image_build(size_t idx)
         syms[si].st_name = (uint32_t)soff;
         syms[si].st_info = 0x12;   /* GLOBAL FUNC */
         syms[si].st_other = 0;
-        syms[si].st_shndx = 1;
-        syms[si].st_value = (uint64_t)((uintptr_t)e->addr - sl->base);
+        syms[si].st_shndx = SH_TEXT;
+        syms[si].st_value = (uint64_t)((uintptr_t)e->addr - base);
         syms[si].st_size = 0;
         soff += nl;
         si++;
@@ -961,17 +1007,132 @@ static void sys_image_build(size_t idx)
         { DT_SONAME_, soname_off }, { 30 /* DT_FLAGS */, 0 }, { DT_NULL_, 0 },
     };
     memcpy(b + SYS_DYN_OFF, dyn, sizeof(dyn));
-    mprotect(b, 0x110000, PROT_READ);
+    /* section headers (1.0.44): section-walking parsers (libnpth_dl) find
+       .dynsym / .gnu.hash by name; without them the image parsed as empty */
+    memcpy(b + shstr_off, shstr, sizeof(shstr));
+    elf_shdr *sh = (elf_shdr *)(b + shoff);
+    sh[SH_HASH] = (elf_shdr){ 1, 5 /* SHT_HASH */, 2 /* SHF_ALLOC */, hash_off, hash_off, (2 + nbucket + nsym) * 4, SH_DYNSYM, 0, 8, 4 };
+    sh[SH_GNUHASH] = (elf_shdr){ 7, 0x6ffffff6u /* SHT_GNU_HASH */, 2, gnu_off, gnu_off, (4 + gnu_bloom * 2 + gnu_nbucket + nsym) * 4, SH_DYNSYM, 0, 8, 0 };
+    sh[SH_DYNSYM] = (elf_shdr){ 17, 11 /* SHT_DYNSYM */, 2, sym_off, sym_off, nsym * sizeof(elf_sym), SH_DYNSTR, 1, 8, sizeof(elf_sym) };
+    sh[SH_DYNSTR] = (elf_shdr){ 25, 3 /* SHT_STRTAB */, 2, str_off, str_off, strsz, 0, 0, 1, 0 };
+    sh[SH_DYNAMIC] = (elf_shdr){ 33, 6 /* SHT_DYNAMIC */, 2, SYS_DYN_OFF, SYS_DYN_OFF, 9 * sizeof(elf_dyn), SH_DYNSTR, 0, 8, sizeof(elf_dyn) };
+    sh[SH_TEXT] = (elf_shdr){ 42, 1 /* SHT_PROGBITS */, 2 | 4 /* ALLOC|EXECINSTR */,
+        compact ? sym_off : 0x10000, compact ? sym_off : 0x10000, compact ? tables_end - sym_off : 0x100000, 0, 0, 16, 0 };
+    sh[SH_SHSTRTAB] = (elf_shdr){ 48, 3 /* SHT_STRTAB */, 0, 0, shstr_off, sizeof(shstr), 0, 0, 1, 0 };
+    if (out_len) *out_len = cap;
+    if (out_nsym) *out_nsym = nsym - 1;
+    return b;
+}
+
+/* Claim [base, base+SYS_IMG_SIZE) without disturbing anything already
+ * there. Returns the mapping, or NULL with *why set. */
+static void *sys_image_claim(uintptr_t base, int *why)
+{
+#if defined(__APPLE__)
+    vm_address_t a = (vm_address_t)base;
+    kern_return_t kr = vm_allocate(mach_task_self(), &a, SYS_IMG_SIZE, VM_FLAGS_FIXED);
+    if (kr != KERN_SUCCESS) { *why = (int)kr; return NULL; }
+    return (void *)(uintptr_t)a;
+#else
+    void *p = mmap((void *)base, SYS_IMG_SIZE, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON |
+#if defined(MAP_FIXED_NOREPLACE)
+                   MAP_FIXED_NOREPLACE,
+#else
+                   MAP_FIXED,
+#endif
+                   -1, 0);
+    if (p == MAP_FAILED) { *why = errno; return NULL; }
+    return p;
+#endif
+}
+
+static void sys_image_build(size_t idx)
+{
+    const sys_lib *sl = &k_sys_libs[idx];
+    const char *soname = strrchr(sl->path, '/');
+    soname = soname ? soname + 1 : sl->path;
+    /* the preferred base first, then 32 MiB steps down and up: a base the
+       phone already uses must never be unmapped from under it */
+    void *img = NULL;
+    uintptr_t base = 0;
+    int why = 0;
+    for (int k = 0; k <= 64 && !img; k++) {
+        uintptr_t cand = k == 0 ? sl->base
+            : (k & 1) ? sl->base - (uintptr_t)((k + 1) / 2) * 0x2000000ull
+                      : sl->base + (uintptr_t)(k / 2) * 0x2000000ull;
+        bool clash = false;
+        for (size_t j = 0; j < SYS_NLIBS; j++)
+            if (j != idx && g_sys_base[j] && cand < g_sys_base[j] + SYS_IMG_SIZE && g_sys_base[j] < cand + SYS_IMG_SIZE) clash = true;
+        if (clash) continue;
+        img = sys_image_claim(cand, &why);
+        if (img) base = cand;
+    }
+    if (!img) {
+        tl_log_line("ld: system image %s could not be mapped near %#lx (last error %d); parsers of its base will fault",
+                    sl->path, (unsigned long)sl->base, why);
+        return;
+    }
+    if (base != sl->base)
+        tl_log_line("ld: system image %s: preferred base %#lx is occupied; using %#lx",
+                    sl->path, (unsigned long)sl->base, (unsigned long)base);
+    size_t nsym = 0;
+    uint8_t *buf = sys_image_render(soname, base, false, NULL, &nsym);
+    if (!buf) {
+#if defined(__APPLE__)
+        vm_deallocate(mach_task_self(), (vm_address_t)base, SYS_IMG_SIZE);
+#else
+        munmap(img, SYS_IMG_SIZE);
+#endif
+        tl_log_line("ld: system image %s could not be rendered", sl->path);
+        return;
+    }
+    memcpy(img, buf, SYS_IMG_SIZE);
+    free(buf);
+    if (mprotect(img, 0x110000, PROT_READ) != 0)
+        tl_log_line("ld: system image %s: mprotect read-only failed (%s); image stays writable", sl->path, strerror(errno));
+    g_sys_base[idx] = base;
     g_sys_img_ok[idx] = true;
-    tl_log_line("ld: system image %s at %#lx (%zu symbols)", sl->path, (unsigned long)sl->base, nsym - 1);
+    tl_log_line("ld: system image %s at %#lx (%zu symbols, sections)", sl->path, (unsigned long)base, nsym);
 }
 
 static pthread_once_t g_sys_img_once = PTHREAD_ONCE_INIT;
 static void sys_images_build_all(void)
 {
-    for (size_t i = 0; i < sizeof(k_sys_libs) / sizeof(k_sys_libs[0]); i++) sys_image_build(i);
+    for (size_t i = 0; i < SYS_NLIBS; i++) sys_image_build(i);
 }
 static void sys_images_ensure(void) { pthread_once(&g_sys_img_once, sys_images_build_all); }
+
+/* The system library as a file (1.0.44): the same image the memory at its
+ * base holds, in the compact layout, so a loader that parses the file at
+ * the reported path (libnpth_dl opens it; WeChat's cso graphs from files)
+ * finds the same sections and symbols. A system soname without a memory
+ * image (libandroid.so and friends) gets the same render with base 0:
+ * its dynsym is empty, but the file is a well-formed ELF with sections,
+ * which is what file-graph loaders parse. False only when the render or
+ * the write fails. */
+bool tl_ld_write_system_image(const char *path, const char *soname)
+{
+    sys_images_ensure();
+    uintptr_t base = 0;
+    for (size_t i = 0; i < SYS_NLIBS; i++) {
+        const char *sn = strrchr(k_sys_libs[i].path, '/');
+        if (strcmp(sn ? sn + 1 : k_sys_libs[i].path, soname)) continue;
+        if (!g_sys_img_ok[i]) return false;
+        base = g_sys_base[i];
+        break;
+    }
+    size_t len = 0;
+    uint8_t *buf = sys_image_render(soname, base, true, &len, NULL);
+    if (!buf) return false;
+    FILE *f = fopen(path, "wb");
+    bool ok = f && fwrite(buf, 1, len, f) == len;
+    if (f) ok = fclose(f) == 0 && ok;
+    free(buf);
+    if (!ok) tl_log_line("ld: system image file %s could not be written (%s)", path, strerror(errno));
+    return ok;
+}
+
 
 /* /proc/self/maps as the app's code sees it: each library it loaded, one line per load
  * segment at its address under its load path, plus the system libraries and special
@@ -1058,13 +1219,14 @@ size_t tl_ld_maps(char *buf, size_t n, const char *libdir)
         }
     }
     pthread_mutex_unlock(&G.lock);
-    for (size_t i = 0; i < sizeof(k_sys_libs) / sizeof(k_sys_libs[0]); i++) {
-        uintptr_t b = k_sys_libs[i].base;
+    for (size_t i = 0; i < SYS_NLIBS; i++) {
+        uintptr_t b = g_sys_img_ok[i] ? g_sys_base[i] : k_sys_libs[i].base;
         MAP_LINE(b, "%lx-%lx r--p 00000000 fd:01 %d %s\n", (unsigned long)b, (unsigned long)(b + 0x10000), k_sys_libs[i].inode, k_sys_libs[i].path);
         MAP_LINE(b + 0x10000, "%lx-%lx r-xp 00010000 fd:01 %d %s\n", (unsigned long)(b + 0x10000), (unsigned long)(b + 0x110000), k_sys_libs[i].inode, k_sys_libs[i].path);
         MAP_LINE(b + 0x110000, "%lx-%lx rw-p 00110000 fd:01 %d %s\n", (unsigned long)(b + 0x110000), (unsigned long)(b + 0x120000), k_sys_libs[i].inode, k_sys_libs[i].path);
     }
-    MAP_LINE(0x5f00120000ull, "%lx-%lx rw-p 00000000 00:00 0 [heap]\n", 0x5f00120000ul, 0x5f00320000ul);
+    { uintptr_t hb = (g_sys_img_ok[SYS_NLIBS - 1] ? g_sys_base[SYS_NLIBS - 1] : k_sys_libs[SYS_NLIBS - 1].base) + SYS_IMG_SIZE;
+      MAP_LINE(hb, "%lx-%lx rw-p 00000000 00:00 0 [heap]\n", (unsigned long)hb, (unsigned long)(hb + 0x200000)); }
     MAP_LINE(0x70000000ull, "%lx-%lx r--p 00000000 fd:01 2100 /system/framework/boot.art\n", 0x70000000ul, 0x71000000ul);
     MAP_LINE(0x71000000ull, "%lx-%lx r-xp 00000000 fd:01 2101 /system/framework/boot.oat\n", 0x71000000ul, 0x72000000ul);
     MAP_LINE(0x72000000ull, "%lx-%lx rw-p 00000000 00:00 0 [anon:dalvik-main space]\n", 0x72000000ul, 0x73000000ul);
@@ -1116,10 +1278,11 @@ int tl_ld_iterate(tl_ld_phdr_cb cb, void *user)
     /* the system libraries maps shows, with the segments maps shows for them;
        the phdr pointer is the image's own (1.0.43), so a parser reading
        either the phdrs or the ELF header at the base finds the same thing */
-    for (size_t i = 0; i < sizeof(k_sys_libs) / sizeof(k_sys_libs[0]) && !r; i++) {
-        const void *ph = g_sys_img_ok[i] ? (const void *)(k_sys_libs[i].base + sizeof(elf_ehdr)) : (const void *)k_sys_phdr;
+    for (size_t i = 0; i < SYS_NLIBS && !r; i++) {
+        uintptr_t b = g_sys_img_ok[i] ? g_sys_base[i] : k_sys_libs[i].base;
+        const void *ph = g_sys_img_ok[i] ? (const void *)(b + sizeof(elf_ehdr)) : (const void *)k_sys_phdr;
         unsigned pn = g_sys_img_ok[i] ? 4 : (unsigned)(sizeof(k_sys_phdr) / sizeof(k_sys_phdr[0]));
-        r = cb(k_sys_libs[i].base, k_sys_libs[i].path, ph, pn, user);
+        r = cb(b, k_sys_libs[i].path, ph, pn, user);
     }
     return r;
 }
@@ -2195,8 +2358,11 @@ static bool reloc_one_into(tl_lib *L, uint64_t r_offset, uint32_t type, uint32_t
         return true;
     }
     case R_IRELATIVE: {
-        /* The resolver is guest code: run it, store what it returns. */
+        /* The resolver is guest code: run it, store what it returns. Named
+           in the log first (1.0.44): a resolver that dies takes the load
+           with it, and the log tail must say which one. */
         uint64_t (*resolver)(void) = (uint64_t (*)(void))(uintptr_t)(L->rx + ((uint64_t)addend - L->base_vaddr));
+        if (G.verbosity >= 1) tl_log_line("ld: %s: IFUNC resolver at +%#llx", L->name, (unsigned long long)((uint64_t)addend - L->base_vaddr));
         *place = resolver();
         return true;
     }
@@ -3224,6 +3390,9 @@ static void aot_fix_cxx_unwind(tl_lib *L)
 static bool relocate(tl_lib *L)
 {
     if (L->arm32) { L->state = 2; return true; }
+    /* Named before the work (1.0.44): relocation runs guest IFUNC
+       resolvers, and a death in there must be attributable. */
+    if (G.verbosity >= 1) tl_log_line("ld: %s: relocating", L->name);
     size_t count = 0;
     L->state = 1;
     bool ok = do_relas(L, L->rela_src ? L->rela_src : (const uint8_t *)at(L, L->rela), L->relasz, &count)
@@ -3415,6 +3584,7 @@ static tl_lib *load_locked(const char *name, int depth, bool system)
 
 tl_lib *tl_ld_load(const char *name)
 {
+    sys_images_ensure();   /* before any guest code can read a system base (1.0.44) */
     pthread_mutex_lock(&g_big);
     tl_lib *L = load_locked(name, 0, false);
     pthread_mutex_unlock(&g_big);
@@ -3506,55 +3676,140 @@ tl_lib *tl_ld_load32(const char *name)
     return L;
 }
 
+/* Constructors run guest code, and guest code starts threads that load
+ * libraries. Holding g_big across them (before 1.0.44) deadlocked any
+ * constructor that waited on such a thread: the thread blocked on g_big,
+ * the constructor blocked on the thread, and the log simply stopped --
+ * WeChat's libowl died exactly there (1.0.43 device log: libowl patch
+ * statistics, then nothing, no FATAL line). State transitions stay under
+ * g_big; the constructors themselves run without it. A watchdog names
+ * the library and constructor a long init is stuck in. */
+static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_init_name[96];
+static int g_init_ctor;
+static uint64_t g_init_since_ms;
+static bool g_init_active;
+
+static uint64_t ld_mono_ms(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static void *init_watchdog(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        struct timespec ts = { 5, 0 };
+        nanosleep(&ts, NULL);
+        pthread_mutex_lock(&g_init_mu);
+        bool active = g_init_active;
+        char name[96]; snprintf(name, sizeof(name), "%s", g_init_name);
+        int ctor = g_init_ctor;
+        uint64_t age = active ? ld_mono_ms() - g_init_since_ms : 0;
+        pthread_mutex_unlock(&g_init_mu);
+        if (active && age > 5000)
+            tl_log_line("ld: still initialising %s (constructor %d, %llus): a constructor waiting on another thread's load or on a lock this process holds",
+                        name, ctor, (unsigned long long)(age / 1000));
+    }
+    return NULL;
+}
+
+static void init_watchdog_spawn(void)
+{
+    pthread_t th;
+    if (pthread_create(&th, NULL, init_watchdog, NULL) == 0) pthread_detach(th);
+}
+static void init_watchdog_start(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, init_watchdog_spawn);
+}
+
+static void init_mark(const char *name, int ctor)
+{
+    pthread_mutex_lock(&g_init_mu);
+    snprintf(g_init_name, sizeof(g_init_name), "%s", name);
+    g_init_ctor = ctor;
+    if (!g_init_active) g_init_since_ms = ld_mono_ms();
+    g_init_active = true;
+    pthread_mutex_unlock(&g_init_mu);
+}
+
+static void init_unmark(void)
+{
+    pthread_mutex_lock(&g_init_mu);
+    g_init_active = false;
+    pthread_mutex_unlock(&g_init_mu);
+}
+
 static bool init_locked(tl_lib *L)
 {
-    if (!L || L->state >= 3) return true;
+    /* Caller holds g_big. Claims the library (state 3), snapshots its
+       scope, and returns with the constructors still to run. */
+    if (!L || L->state >= 3) return false;
     if (L->state < 2) return false;
     L->state = 3;
-    if (L->arm32) {
-        for (int i = L->ndeps - 1; i >= 0; i--) init_locked(L->deps[i]);
-        return tl_a32_init(L);
-    }
     build_scope(L);
-    /* Needed libraries initialise first, in the order the linker would run them: the
-     * deepest dependency first. The BFS list is shallowest-first, so walk it backwards. */
-    for (int i = L->ndeps - 1; i >= 0; i--) init_locked(L->deps[i]);
+    return true;
+}
+
+bool tl_ld_init(tl_lib *lib)
+{
+    if (!lib) return false;
+    init_watchdog_start();
+    pthread_mutex_lock(&g_big);
+    bool claimed = init_locked(lib);
+    tl_lib *deps[MAX_DEPS];
+    int nd = claimed ? lib->ndeps : 0;
+    if (claimed) memcpy(deps, lib->deps, (size_t)nd * sizeof(*deps));
+    pthread_mutex_unlock(&g_big);
+    if (!claimed) return lib->state >= 3;
+    if (lib->arm32) {
+        for (int i = nd - 1; i >= 0; i--) tl_ld_init(deps[i]);
+        bool ok = tl_a32_init(lib);
+        pthread_mutex_lock(&g_big); lib->state = 4; pthread_mutex_unlock(&g_big);
+        return ok;
+    }
+    /* Needed libraries initialise first, deepest first (the BFS scope is
+       shallowest-first, so walk it backwards), as the linker runs them. */
+    for (int i = nd - 1; i >= 0; i--) tl_ld_init(deps[i]);
 
     char *fallback_argv[] = { (char *)"app_process64", NULL };
     char *fallback_envp[] = { NULL };
     char **argv = G.argv ? G.argv : fallback_argv, **envp = G.envp ? G.envp : fallback_envp;
     int argc = 1;
     typedef void (*init_fn)(int, char **, char **);
-    if (L->init) ((init_fn)(L->rx + (L->init - L->base_vaddr)))(argc, argv, envp);
-    if (L->init_array) {
-        const uint64_t *fns = at(L, L->init_array);
-        size_t n = L->init_arraysz / 8;
+    size_t nctor = lib->init_arraysz / 8;
+    if (G.verbosity >= 1) tl_log_line("ld: %s: initialising (%s%zu constructors)", lib->name, lib->init ? "DT_INIT + " : "", nctor);
+    init_mark(lib->name, -1);
+    if (lib->init) ((init_fn)(lib->rx + (lib->init - lib->base_vaddr)))(argc, argv, envp);
+    if (lib->init_array) {
+        const uint64_t *fns = at(lib, lib->init_array);
         static int trace = -1;
-        if (trace < 0) trace = getenv("TL_INIT_TRACE") ? 1 : 0;   /* each constructor before and after it runs */
-        if (trace) tl_log_line("ld: %s: rx %p rw %p (%zu pages)", L->name, (void *)L->rx, (void *)L->rw, L->npages);
-        for (size_t i = 0; i < n; i++) {
+        if (trace < 0) trace = getenv("TL_INIT_TRACE") ? 1 : 0;
+        if (trace) tl_log_line("ld: %s: rx %p rw %p (%zu pages)", lib->name, (void *)lib->rx, (void *)lib->rw, lib->npages);
+        for (size_t i = 0; i < nctor; i++) {
             uint64_t f = fns[i];
             if (!f || f == ~0ull) continue;
-            if (trace) tl_log_line("ld: %s: constructor %zu at +%#llx", L->name, i, (unsigned long long)(f - (uint64_t)(uintptr_t)L->rx + L->base_vaddr));
-            /* TL_INIT_BREAK=<library>: a debugger stops here with the constructor's address in x0 and the image base in x1 */
+            /* Every constructor is named before it runs (1.0.44): the last
+               line of a dying log is the constructor that died. */
+            tl_log_line("ld: %s: constructor %zu/%zu at +%#llx", lib->name, i, nctor,
+                        (unsigned long long)(f - (uint64_t)(uintptr_t)lib->rx + lib->base_vaddr));
+            init_mark(lib->name, (int)i);
             { const char *b = getenv("TL_INIT_BREAK");
-              if (b && !strcmp(b, L->name)) __asm__ volatile("mov x0, %0\n mov x1, %1\n brk #0xf00d" :: "r"(f), "r"((uint64_t)(uintptr_t)L->rx) : "x0", "x1"); }
+              if (b && !strcmp(b, lib->name)) __asm__ volatile("mov x0, %0\n mov x1, %1\n brk #0xf00d" :: "r"(f), "r"((uint64_t)(uintptr_t)lib->rx) : "x0", "x1"); }
             ((init_fn)(uintptr_t)f)(argc, argv, envp);
-            if (trace) tl_log_line("ld: %s: constructor %zu returned", L->name, i);
+            if (trace) tl_log_line("ld: %s: constructor %zu returned", lib->name, i);
         }
     }
-    L->state = 4;
-    if (G.verbosity >= 1) tl_log_line("ld: %-36s initialised (%s%zu constructors)", L->name, L->init ? "DT_INIT + " : "", (size_t)(L->init_arraysz / 8));
-    if (g_on_init) g_on_init(L);
-    return true;
-}
-
-bool tl_ld_init(tl_lib *lib)
-{
+    init_unmark();
     pthread_mutex_lock(&g_big);
-    bool ok = init_locked(lib);
+    lib->state = 4;
     pthread_mutex_unlock(&g_big);
-    return ok;
+    if (G.verbosity >= 1) tl_log_line("ld: %-36s initialised (%s%zu constructors)", lib->name, lib->init ? "DT_INIT + " : "", nctor);
+    if (g_on_init) g_on_init(lib);
+    return true;
 }
 
 /* ------------------------------------------------------------ ahead of time */

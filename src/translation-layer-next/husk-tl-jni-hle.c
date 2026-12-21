@@ -720,7 +720,19 @@ static void Builder_show(tl_jcall *c)
 }
 static void Object_getClass(tl_jcall *c) { c->ret = vl(c->self && c->self->cls ? tl_jni_class_object(tl_jni_class_name(c->self)) : NULL); }
 static void Class_getClassLoader(tl_jcall *c) { c->ret = vl(make("dalvik/system/PathClassLoader")); }
-static void ClassLoader_findLibrary(tl_jcall *c) { char p[300]; snprintf(p, sizeof(p), "%s/lib%s.so", H.native_lib, S(c->args[0].l)); c->ret = vl(STR(p)); }
+static void ClassLoader_findLibrary(tl_jcall *c)
+{
+    char p[300]; snprintf(p, sizeof(p), "%s/lib%s.so", H.native_lib, S(c->args[0].l));
+    /* Android returns null when the library is not there (1.0.44): a path
+       for a missing library sends the guest into a load that fails later
+       and elsewhere. The APK's libraries and the system stubs are real
+       files in the library directory, so existence is checkable. */
+    char host[1200];
+    const char *tl_path_resolve(const char *path, char *buf, size_t n);
+    const char *r = tl_path_resolve(p, host, sizeof(host));
+    struct stat st;
+    c->ret = (r && stat(r, &st) == 0) ? vl(STR(p)) : vl(NULL);
+}
 static void SP_getInt(tl_jcall *c)
 {
     sp_kv *e = sp_find(sp_of(c->self), S(c->args[0].l));

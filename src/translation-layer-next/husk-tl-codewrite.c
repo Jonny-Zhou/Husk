@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/ucontext.h>
+#include <unistd.h>
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-ld.h"
@@ -127,6 +128,126 @@ static bool emulate(mcontext_t mc)
         }
     }
 
+    /* STLLR (store-release, no exclusive): the STLR form with o0 clear.
+       Missing before 1.0.44, so a release store through a read-only-view
+       pointer chained to a silent SIGBUS death. */
+    if ((insn & 0x3FFFFC00u) == 0x089F7C00u) {
+        unsigned bytes = 1u << (insn >> 30);
+        reg_bytes(mc, false, rt, bytes, buf);
+        return put(xreg(ss, rn, true), buf, bytes);
+    }
+
+    /* CASP (compare-and-swap pair): Rs/Rs+1 against memory, Rt/Rt+1 in. */
+    if ((insn & 0xBFE07C00u) == 0x08207C00u) {
+        unsigned bytes = (insn >> 30) & 1 ? 8 : 4;
+        unsigned rs = (insn >> 16) & 31;
+        uint64_t a = xreg(ss, rn, true);
+        uint64_t old0 = 0, old1 = 0;
+        const void *src = tl_ld_aot_writable((const void *)a, bytes * 2);
+        const uint8_t *mp = src ? (const uint8_t *)src : (const uint8_t *)a;
+        memcpy(&old0, mp, bytes);
+        memcpy(&old1, mp + bytes, bytes);
+        uint64_t mask = bytes == 8 ? ~0ull : 0xffffffffull;
+        if ((old0 & mask) == (xreg(ss, rs, false) & mask) && (old1 & mask) == (xreg(ss, rs + 1, false) & mask)) {
+            reg_bytes(mc, false, rt, bytes, buf);
+            if (!put(a, buf, bytes)) return false;
+            reg_bytes(mc, false, rt + 1, bytes, buf);
+            if (!put(a + bytes, buf, bytes)) return false;
+        }
+        set_xreg(ss, rs, old0);
+        if (rs + 1 != 31) set_xreg(ss, rs + 1, old1);   /* 31 would be the stack pointer, not a discard */
+        return true;
+    }
+
+    /* STXP / STLXP (store pair exclusive): store the pair, report success. */
+    if ((insn & 0x3FE00000u) == 0x08200000u) {
+        unsigned bytes = (insn >> 30) == 3 ? 8 : 4;
+        unsigned rt2 = (insn >> 10) & 31;
+        uint64_t a = xreg(ss, rn, true);
+        reg_bytes(mc, false, rt, bytes, buf);
+        if (!put(a, buf, bytes)) return false;
+        reg_bytes(mc, false, rt2, bytes, buf);
+        if (!put(a + bytes, buf, bytes)) return false;
+        set_xreg(ss, (insn >> 16) & 31, 0);
+        return true;
+    }
+
+    /* LSE atomic read-modify-write (LDADD/LDCLR/LDEOR/LDSET/LDSMAX/
+       LDSMIN/LDUMAX/LDUMIN/SWP, and the ST* forms with Rt = 31): what
+       std::atomic compiles to on armv8.1+ targets. None of these were
+       emulated before 1.0.44; one through a read-only-view pointer was
+       a silent SIGBUS death (WeChat's libowl constructors). */
+    if ((insn & 0x3F200C00u) == 0x38200000u) {
+        unsigned bytes = 1u << (insn >> 30);
+        unsigned rs = (insn >> 16) & 31, op = (insn >> 12) & 0xF;
+        uint64_t a = xreg(ss, rn, true);
+        uint64_t old = 0;
+        const void *src = tl_ld_aot_writable((const void *)a, bytes);
+        memcpy(&old, src ? src : (const void *)a, bytes);
+        uint64_t mask = bytes == 8 ? ~0ull : ((1ull << (8 * bytes)) - 1);
+        uint64_t sv = xreg(ss, rs, false) & mask;
+        uint64_t nv;
+        switch (op) {
+        case 0: nv = old + sv; break;                                  /* LDADD */
+        case 1: nv = old & ~sv; break;                                 /* LDCLR */
+        case 2: nv = old ^ sv; break;                                  /* LDEOR */
+        case 3: nv = old | sv; break;                                  /* LDSET */
+        case 4: nv = (int64_t)(old << (64 - 8 * bytes)) > (int64_t)(sv << (64 - 8 * bytes)) ? old : sv; break;  /* LDSMAX */
+        case 5: nv = (int64_t)(old << (64 - 8 * bytes)) < (int64_t)(sv << (64 - 8 * bytes)) ? old : sv; break;  /* LDSMIN */
+        case 6: nv = old > sv ? old : sv; break;                       /* LDUMAX */
+        case 7: nv = old < sv ? old : sv; break;                       /* LDUMIN */
+        case 8: nv = sv; break;                                        /* SWP */
+        default: return false;
+        }
+        nv &= mask;
+        memcpy(buf, &nv, bytes);
+        if (!put(a, buf, bytes)) return false;
+        if (rt != 31) set_xreg(ss, rt, old);
+        return true;
+    }
+
+    /* NEON structure stores (ST1-ST4, multiple structures): what an
+       inlined memcpy and struct stores compile to. ST1 copies its
+       registers consecutively; ST2-ST4 interleave by element size. */
+    if ((insn & 0xBF400000u) == 0x0C000000u) {
+        unsigned q = (insn >> 30) & 1, rm = (insn >> 16) & 31;
+        bool post = (insn >> 23) & 1;   /* bit 23: post-indexed (Rm counts); bit 22 is the load bit, excluded by the mask */
+        unsigned opc = (insn >> 12) & 0xF, size = (insn >> 10) & 3;
+        unsigned regbytes = q ? 16 : 8, esize = 1u << size;
+        unsigned nregs;
+        bool interleave = true;
+        switch (opc) {
+        case 0x7: nregs = 1; interleave = false; break;                /* ST1 */
+        case 0xA: nregs = 2; interleave = false; break;                /* ST1 x2 */
+        case 0x6: nregs = 3; interleave = false; break;                /* ST1 x3 */
+        case 0x2: nregs = 4; interleave = false; break;                /* ST1 x4 */
+        case 0x8: nregs = 2; break;                                    /* ST2 */
+        case 0x4: nregs = 3; break;                                    /* ST3 */
+        case 0x0: nregs = 4; break;                                    /* ST4 */
+        default: return false;
+        }
+        if (esize > regbytes) return false;
+        uint64_t a = xreg(ss, rn, true);
+        unsigned total = nregs * regbytes;
+        uint8_t vbuf[16];
+        if (!interleave) {
+            for (unsigned r = 0; r < nregs; r++) {
+                reg_bytes(mc, true, (rt + r) & 31, regbytes, vbuf);
+                if (!put(a + r * regbytes, vbuf, regbytes)) return false;
+            }
+        } else {
+            unsigned elems = regbytes / esize;
+            for (unsigned e = 0; e < elems; e++)
+                for (unsigned r = 0; r < nregs; r++) {
+                    reg_bytes(mc, true, (rt + r) & 31, regbytes, vbuf);
+                    if (!put(a + (e * nregs + r) * esize, vbuf + e * esize, esize)) return false;
+                }
+        }
+        if (post && rm == 31) set_xreg(ss, rn, a + total);              /* post-index by the transfer size */
+        else if (post) set_xreg(ss, rn, a + xreg(ss, rm, false));       /* post-index by register */
+        return true;
+    }
+
     /* STP / STNP: a pair. */
     if ((insn & 0x3A000000u) == 0x28000000u) {
         if ((insn >> 22) & 1) return false;                         /* a load */
@@ -189,6 +310,27 @@ static void chain(struct sigaction *prev, int sig, siginfo_t *info, void *uc)
     signal(sig, SIG_DFL);                                           /* nothing else wants it: let it fault again and end */
 }
 
+/* Async-signal-safe one-liner (write(2) to stderr, the native log): a
+ * fault this handler cannot emulate must not die silent -- on Darwin a
+ * protection fault is SIGBUS, which no other handler logs. */
+static void fault_log(const char *what, uint64_t pc, uint64_t addr, uint64_t lr)
+{
+    char buf[192];
+    size_t k = 0;
+    const char *p = "codewrite: ";
+    while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+    p = what;
+    while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+    struct { const char *tag; uint64_t v; } fields[3] = { { " pc=0x", pc }, { " addr=0x", addr }, { " lr=0x", lr } };
+    for (int f = 0; f < 3; f++) {
+        p = fields[f].tag;
+        while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+        for (int i = 60; i >= 0 && k < sizeof(buf) - 1; i -= 4) buf[k++] = "0123456789abcdef"[(fields[f].v >> i) & 0xf];
+    }
+    if (k < sizeof(buf) - 1) buf[k++] = '\n';
+    (void)write(2, buf, k);
+}
+
 static void on_fault(int sig, siginfo_t *info, void *uc)
 {
     ucontext_t *u = uc;
@@ -203,10 +345,37 @@ static void on_fault(int sig, siginfo_t *info, void *uc)
             g_emulated++;
             return;
         }
-        if (info && (tl_xmem_is_rx(info->si_addr) || tl_ld_aot_writable(info->si_addr, 1)) && emulate(u->uc_mcontext)) {
-            u->uc_mcontext->__ss.__pc += 4;
+        /* The same shape in the JIT region (1.0.44): a call through a
+           writable-view pointer (a relative vtable whose base the loader
+           handed out in the writable view, a function pointer read from
+           data) fetches from the writable view, which is not executable.
+           The executable view holds the same bytes a fixed distance
+           away: run there. */
+        uint64_t pc = u->uc_mcontext->__ss.__pc;
+        if (tl_xmem_contains((const void *)(uintptr_t)pc) && !tl_xmem_is_rx((const void *)(uintptr_t)pc)) {
+            static volatile long said;
+            if (said++ < 4) fault_log("fetch from the writable view redirected to the executable view", pc, info ? (uint64_t)(uintptr_t)info->si_addr : 0, u->uc_mcontext->__ss.__lr);
+            u->uc_mcontext->__ss.__pc = pc - (uint64_t)tl_xmem_delta();
             g_emulated++;
             return;
+        }
+        if (info && (tl_xmem_is_rx(info->si_addr) || tl_ld_aot_writable(info->si_addr, 1))) {
+            if (emulate(u->uc_mcontext)) {
+                u->uc_mcontext->__ss.__pc += 4;
+                g_emulated++;
+                return;
+            }
+            /* A store into code this handler does not understand: name it
+               before the chain lets it die (1.0.44). The instruction word
+               is in the log so the missing form can be added. */
+            uint32_t insn = *(const uint32_t *)(uintptr_t)pc;
+            char what[64];
+            const char *pre = "unhandled store into code insn=0x";
+            size_t k = 0;
+            while (*pre && k < sizeof(what) - 1) what[k++] = *pre++;
+            for (int i = 28; i >= 0 && k < sizeof(what) - 1; i -= 4) what[k++] = "0123456789abcdef"[(insn >> i) & 0xf];
+            what[k] = 0;
+            fault_log(what, pc, (uint64_t)(uintptr_t)info->si_addr, u->uc_mcontext->__ss.__lr);
         }
     }
     chain(sig == SIGBUS ? &g_prev_bus : &g_prev_segv, sig, info, uc);

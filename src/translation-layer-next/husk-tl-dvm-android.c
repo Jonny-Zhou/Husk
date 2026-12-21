@@ -1697,10 +1697,20 @@ static void *app_main(void *arg)
 static bool g_stub_hygiene_fresh;
 static void stub_lib(const char *name, uint64_t size, void *dir)
 {
-    (void)size;
     char p[1400]; snprintf(p, sizeof(p), "%s/%s", (const char *)dir, name);
     struct stat st;
-    if (stat(p, &st) != 0) { int fd = open(p, O_CREAT | O_WRONLY, 0755); if (fd >= 0) close(fd); return; }
+    bool have = stat(p, &st) == 0;
+    /* The file carries the APK's real bytes (1.0.44), as Android's
+       installer extraction would leave it: file-graph loaders (WeChat's
+       cso) parse these files, and the empty stand-ins written before
+       parsed as nothing. A size mismatch against the APK entry is the
+       tell -- it also heals stand-ins older cores left behind, which
+       the hygiene marker alone trusted forever. */
+    if (!have || st.st_size != (off_t)size) {
+        if (tl_ld_extract_lib(name, p)) return;
+        if (!have) { int fd = open(p, O_CREAT | O_WRONLY, 0755); if (fd >= 0) close(fd); }
+        return;
+    }
     if (g_stub_hygiene_fresh) return;
     /* Hygiene (1.0.33): a stale 32-bit copy from an earlier
        universal-package install must not sit where findLibrary

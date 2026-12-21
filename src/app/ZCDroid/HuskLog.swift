@@ -474,12 +474,16 @@ enum HuskLog {
 
     /// Turn "the app vanished with no crash log" into a labelled last line.
     ///
-    /// Deliberately does NOT touch SIGTRAP or SIGBUS: those belong to the JIT trap
+    /// Deliberately does NOT touch SIGTRAP: it belongs to the JIT trap
     /// guard in husk-ios-jit.c, which needs to step over an unserviced brk rather
-    /// than treat it as fatal. Stealing them here would break JIT detection.
+    /// than treat it as fatal. Stealing it here would break JIT detection.
+    /// SIGBUS is handled here but installed first (1.0.44): the trap guard
+    /// chains to it after logging, so a protection fault (Darwin's SIGBUS)
+    /// leaves the same FATAL line and death marker as a segfault instead
+    /// of dying silent.
     /// SIGPIPE is already set to SIG_IGN in start() and must stay that way.
     private static func installCrashHandlers() {
-        let fatal: [Int32] = [SIGSEGV, SIGABRT, SIGILL, SIGFPE, SIGSYS]
+        let fatal: [Int32] = [SIGSEGV, SIGABRT, SIGILL, SIGFPE, SIGSYS, SIGBUS]
         for sig in fatal {
             signal(sig) { received in
                 // Async-signal-safe only: write(2) straight to the fds, no
@@ -563,8 +567,8 @@ enum HuskLog {
             HuskLog.log("crash", ex.callStackSymbols.prefix(20).joined(separator: " | "))
             HuskLog.flushNow()
         }
-        log("boot", "crash handlers installed (SEGV/ABRT/ILL/FPE/SYS; "
-                  + "TRAP+BUS left to the JIT guard; SIGPIPE ignored)")
+        log("boot", "crash handlers installed (SEGV/ABRT/ILL/FPE/SYS/BUS; "
+                  + "TRAP left to the JIT guard, BUS chained after it; SIGPIPE ignored)")
     }
 
     // MARK: - Emitting

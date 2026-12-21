@@ -202,10 +202,16 @@ static void husk_trap_handler(int sig, siginfo_t *info, void *ctx)
 
     /* Not a JIT request: say so before dying, so the log distinguishes a
      * guest brk (assertion, __builtin_trap) from a silent SIGKILL. The
-     * re-raise below keeps the death explicit -- never stepped over. */
-    if (sig == SIGTRAP && ctx != NULL) {
+     * re-raise below keeps the death explicit -- never stepped over.
+     * SIGBUS gets the same line (1.0.44): on Darwin a protection fault
+     * (a store into the executable view, a fetch from the writable one)
+     * is SIGBUS, and it used to die here with no trace at all -- WeChat's
+     * libowl constructors ended a 1.0.43 log mid-initialisation that way. */
+    if (ctx != NULL && (sig == SIGTRAP || sig == SIGBUS)) {
         ucontext_t *uc = (ucontext_t *)ctx;
-        husk_trap_log("unserviced brk (not a JIT request); failing closed", uc->uc_mcontext->__ss.__pc, uc->uc_mcontext->__ss.__lr);
+        husk_trap_log(sig == SIGTRAP ? "unserviced brk (not a JIT request); failing closed"
+                                     : "bus error (not a JIT request); failing closed",
+                      uc->uc_mcontext->__ss.__pc, uc->uc_mcontext->__ss.__lr);
     }
 
     /* Not ours: restore and re-raise so a genuine breakpoint or bus error is
