@@ -806,6 +806,7 @@ static void draw_text(gcanvas *v, jobj *s, int start, int end, float x, float y,
 
 #define NAT(fn) static bool fn(jobj *self, const jvalue *a, jvalue *ret)
 static jvalue J(int64_t j) { jvalue v; v.j = j; return v; }
+static jvalue I(int32_t i) { jvalue v; v.i = i; return v; }
 static jvalue Ii(int32_t i) { jvalue v; v.j = (uint32_t)i; return v; }
 static jvalue Ff(float f) { jvalue v; v.j = 0; v.f = f; return v; }
 static jvalue Ll(void *p) { jvalue v; v.j = 0; v.l = p; return v; }
