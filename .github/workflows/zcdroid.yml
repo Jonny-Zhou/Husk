@@ -23,9 +23,6 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: zcdroid
-  cancel-in-progress: false
 
 jobs:
   build:
