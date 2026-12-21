@@ -39,6 +39,8 @@ public class Fragment {
     public void onActivityCreated(Bundle savedInstanceState) {}
     public void onStart() {}
     public void onResume() {}
+    public void onHiddenChanged(boolean hidden) {}
+    public void onLowMemory() {}
     public void onPause() {}
     public void onStop() {}
     public void onDestroyView() {}

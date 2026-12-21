@@ -21,6 +21,8 @@ public class WVStandardEventCenter {
             if (l != null) l.remove(listener);
         }
     }
+    public static void postNotificationToJS(String event, String data) { fireEvent(event, data); }
+    public static void postNotificationToJS(android.taobao.windvane.webview.IWVWebView webView, String event, String data) { fireEvent(event, data); }
     public static void fireEvent(String event, Object data) {
         java.util.List<WVStandardEventListener> l;
         synchronized (sListeners) { l = sListeners.get(event); l = l != null ? new java.util.ArrayList<>(l) : null; }

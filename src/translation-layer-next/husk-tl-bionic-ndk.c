@@ -1828,6 +1828,360 @@ static int b_AMediaCodec_setOutputSurface(mcodec *c, void *window)
     return 0;
 }
 
+/* signalEndOfInputStream: queue an EOS input buffer, waiting for a free slot like dequeueInputBuffer. */
+static int b_AMediaCodec_signalEndOfInputStream(mcodec *c)
+{
+    if (!c) return MEDIA_ERR;
+    pthread_mutex_lock(&c->lock);
+    int slot = -1;
+    for (int i = 0; i < 4; i++) if (!c->inused[i]) { slot = i; c->inused[i] = true; break; }
+    pthread_mutex_unlock(&c->lock);
+    if (slot < 0) slot = 0;
+    return b_AMediaCodec_queueInputBuffer(c, (size_t)slot, 0, 0, 0, 4 /* END_OF_STREAM */);
+}
+
+/* createInputSurface: hand back a window over a fresh SurfaceTexture. There is no encoder behind it
+ * (createEncoderByType returns NULL), so frames posted here are dropped; the surface exists so
+ * recorder setup code that only needs a valid window proceeds instead of failing on a missing symbol. */
+static int b_AMediaCodec_createInputSurface(mcodec *c, void **outWindow)
+{
+    if (!c || !outWindow) return MEDIA_ERR;
+    tl_jclass *cls = tl_jni_class("android/graphics/SurfaceTexture");
+    jobj *tex = cls ? tl_jni_new_object(cls) : NULL;
+    if (tex) {
+        jvalue a[1]; a[0].i = 0;
+        tl_jni_call(tex, "<init>", "(I)V", a);
+        if (tl_jni_pending()) { tl_jni_clear(); tex = NULL; }
+    }
+    if (!tex) return MEDIA_ERR;
+    tl_nwindow *w = calloc(1, sizeof(*w));
+    atomic_store(&w->refs, 1); w->format = 1; w->texture = tl_jni_ref(tex);
+    w->width = c->width > 0 ? c->width : 1280; w->height = c->height > 0 ? c->height : 720;
+    *outWindow = w;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- ASurfaceTexture (NDK) */
+
+typedef struct { jobj *tex; } tl_ast;
+static void *b_ASurfaceTexture_fromSurfaceTexture(void *env, void *texObj)
+{
+    (void)env;
+    if (!texObj) return NULL;
+    tl_ast *a = calloc(1, sizeof(*a));
+    a->tex = tl_jni_ref((jobj *)texObj);
+    return a;
+}
+static void b_ASurfaceTexture_release(tl_ast *a) { if (!a) return; if (a->tex) tl_jni_unref(a->tex); free(a); }
+static void b_ASurfaceTexture_updateTexImage(tl_ast *a) { if (a && a->tex) { tl_jni_call(a->tex, "updateTexImage", "()V", NULL); if (tl_jni_pending()) tl_jni_clear(); } }
+static int64_t b_ASurfaceTexture_getTimestamp(tl_ast *a)
+{
+    if (!a || !a->tex) return 0;
+    int64_t ts = tl_jni_call(a->tex, "getTimestamp", "()J", NULL).j;
+    if (tl_jni_pending()) { tl_jni_clear(); return 0; }
+    return ts;
+}
+static void b_ASurfaceTexture_attachToGLContext(tl_ast *a, uint32_t texName)
+{
+    if (!a || !a->tex) return;
+    jvalue v[1]; v[0].i = (int32_t)texName;
+    tl_jni_call(a->tex, "attachToGLContext", "(I)V", v);
+    if (tl_jni_pending()) tl_jni_clear();
+}
+static void b_ASurfaceTexture_detachFromGLContext(tl_ast *a) { if (a && a->tex) { tl_jni_call(a->tex, "detachFromGLContext", "()V", NULL); if (tl_jni_pending()) tl_jni_clear(); } }
+
+/* ---------------------------------------------------------------- AMediaMuxer (NDK): minimal MP4 writer */
+
+typedef struct { uint8_t *d; size_t n; int64_t pts; uint32_t flags; } mmux_sample;
+typedef struct {
+    bool is_video;
+    int width, height, sample_rate, channels;
+    uint8_t *csd; size_t csd_len;         /* csd-0 (AVC SPS/PPS Annex-B or AAC AudioSpecificConfig) */
+    mmux_sample *samples; size_t nsamples, cap;
+} mmux_track;
+typedef struct {
+    int fd; bool started;
+    mmux_track tracks[4]; int ntracks;
+} mmux;
+
+static void *b_AMediaMuxer_new(int fd, int format)
+{
+    (void)format;   /* 0 = MPEG_4; the only container written here */
+    if (fd < 0) return NULL;
+    mmux *m = calloc(1, sizeof(*m));
+    m->fd = dup(fd);
+    return m;
+}
+static int b_AMediaMuxer_addTrack(mmux *m, mfmt *fmt)
+{
+    if (!m || !fmt || m->ntracks >= 4) return -1;
+    mmux_track *t = &m->tracks[m->ntracks];
+    const char *mime = NULL;
+    b_AMediaFormat_getString(fmt, "mime", &mime);
+    t->is_video = mime && strstr(mime, "video") != NULL;
+    int32_t v;
+    if (b_AMediaFormat_getInt32(fmt, "width", &v)) t->width = v;
+    if (b_AMediaFormat_getInt32(fmt, "height", &v)) t->height = v;
+    if (b_AMediaFormat_getInt32(fmt, "sample-rate", &v)) t->sample_rate = v;
+    if (b_AMediaFormat_getInt32(fmt, "channel-count", &v)) t->channels = v;
+    void *csd; size_t csd_len;
+    if (b_AMediaFormat_getBuffer(fmt, "csd-0", &csd, &csd_len)) { t->csd = malloc(csd_len); memcpy(t->csd, csd, csd_len); t->csd_len = csd_len; }
+    return m->ntracks++;
+}
+static int b_AMediaMuxer_start(mmux *m) { if (!m) return MEDIA_ERR; m->started = true; return 0; }
+static int b_AMediaMuxer_writeSampleData(mmux *m, size_t trackIdx, const uint8_t *data, mbufinfo *info)
+{
+    if (!m || !data || !info || trackIdx >= (size_t)m->ntracks) return MEDIA_ERR;
+    mmux_track *t = &m->tracks[trackIdx];
+    if (t->nsamples == t->cap) { t->cap = t->cap ? t->cap * 2 : 64; t->samples = realloc(t->samples, t->cap * sizeof(*t->samples)); }
+    mmux_sample *s = &t->samples[t->nsamples++];
+    s->n = (size_t)info->size; s->d = malloc(s->n ? s->n : 1); memcpy(s->d, data + info->offset, s->n);
+    s->pts = info->presentationTimeUs; s->flags = info->flags;
+    return 0;
+}
+
+static void mmux_put32(uint8_t **p, uint32_t v) { (*p)[0] = v >> 24; (*p)[1] = v >> 16; (*p)[2] = v >> 8; (*p)[3] = v; *p += 4; }
+static void mmux_put16(uint8_t **p, uint16_t v) { (*p)[0] = v >> 8; (*p)[1] = v; *p += 2; }
+static void mmux_puttag(uint8_t **p, const char *tag) { memcpy(*p, tag, 4); *p += 4; }
+static void mmux_putbytes(uint8_t **p, const void *d, size_t n) { memcpy(*p, d, n); *p += n; }
+
+/* Annex-B -> length-prefixed, returns new buffer (caller frees); SPS/PPS extraction for avcC. */
+static uint8_t *mmux_annexb_to_avcc(const uint8_t *d, size_t n, size_t *out_n)
+{
+    uint8_t *out = malloc(n + 4 * 64); size_t o = 0, i = 0;
+    while (i + 3 < n) {
+        size_t sc = 0;
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) sc = 3;
+        else if (i + 4 < n && d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 0 && d[i + 3] == 1) sc = 4;
+        if (!sc) { i++; continue; }
+        size_t start = i + sc, end = start;
+        while (end + 3 < n && !(d[end] == 0 && d[end + 1] == 0 && (d[end + 2] == 1 || (end + 4 < n && d[end + 2] == 0 && d[end + 3] == 1)))) end++;
+        if (end + 3 >= n) end = n;
+        uint32_t len = (uint32_t)(end - start);
+        out[o++] = len >> 24; out[o++] = len >> 16; out[o++] = len >> 8; out[o++] = len;
+        memcpy(out + o, d + start, len); o += len;
+        i = end;
+    }
+    *out_n = o;
+    return out;
+}
+static bool mmux_find_nal(const uint8_t *d, size_t n, int type, const uint8_t **out, size_t *out_n)
+{
+    size_t i = 0;
+    while (i + 3 < n) {
+        size_t sc = 0;
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) sc = 3;
+        else if (i + 4 < n && d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 0 && d[i + 3] == 1) sc = 4;
+        if (!sc) { i++; continue; }
+        size_t start = i + sc, end = start;
+        while (end + 3 < n && !(d[end] == 0 && d[end + 1] == 0 && (d[end + 2] == 1 || (end + 4 < n && d[end + 2] == 0 && d[end + 3] == 1)))) end++;
+        if (end + 3 >= n) end = n;
+        if (start < end && (d[start] & 0x1f) == type) { *out = d + start; *out_n = end - start; return true; }
+        i = end;
+    }
+    return false;
+}
+
+static int b_AMediaMuxer_stop(mmux *m)
+{
+    if (!m || !m->started) return MEDIA_ERR;
+    m->started = false;
+    /* Convert video samples to length-prefixed form and note keyframes. */
+    for (int t = 0; t < m->ntracks; t++) {
+        mmux_track *tr = &m->tracks[t];
+        if (!tr->is_video) continue;
+        for (size_t i = 0; i < tr->nsamples; i++) {
+            size_t nn; uint8_t *conv = mmux_annexb_to_avcc(tr->samples[i].d, tr->samples[i].n, &nn);
+            if (nn > 0) { free(tr->samples[i].d); tr->samples[i].d = conv; tr->samples[i].n = nn; } else free(conv);
+        }
+    }
+    /* Layout: ftyp, mdat (samples interleaved by pts), moov. */
+    uint64_t ftyp_len = 32;
+    uint64_t mdat_header = 8;
+    uint64_t total_samples = 0;
+    for (int t = 0; t < m->ntracks; t++) for (size_t i = 0; i < m->tracks[t].nsamples; i++) total_samples += m->tracks[t].samples[i].n;
+    uint64_t mdat_start = ftyp_len + mdat_header;
+    /* Per-track sample offsets in interleaved order. */
+    uint64_t *offsets[4] = {0};
+    for (int t = 0; t < m->ntracks; t++) offsets[t] = calloc(m->tracks[t].nsamples ? m->tracks[t].nsamples : 1, sizeof(uint64_t));
+    size_t idx[4] = {0};
+    uint64_t pos = mdat_start;
+    for (;;) {
+        int best = -1; int64_t best_pts = INT64_MAX;
+        for (int t = 0; t < m->ntracks; t++) if (idx[t] < m->tracks[t].nsamples && m->tracks[t].samples[idx[t]].pts < best_pts) { best_pts = m->tracks[t].samples[idx[t]].pts; best = t; }
+        if (best < 0) break;
+        offsets[best][idx[best]] = pos;
+        pos += m->tracks[best].samples[idx[best]].n;
+        idx[best]++;
+    }
+    uint64_t moov_start = pos;
+    /* Build moov in memory (bounded: sample tables only). */
+    size_t moov_cap = 1 << 20;
+    for (int t = 0; t < m->ntracks; t++) moov_cap += m->tracks[t].nsamples * 24 + 4096;
+    uint8_t *moov = malloc(moov_cap); uint8_t *p = moov + 8;   /* size+tag patched later */
+    mmux_put32(&p, 108); mmux_puttag(&p, "mvhd"); mmux_put32(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, 0);
+    mmux_put32(&p, 1000);   /* timescale */
+    int64_t max_dur_ms = 0;
+    for (int t = 0; t < m->ntracks; t++) { mmux_track *tr = &m->tracks[t]; if (tr->nsamples) { int64_t d = tr->samples[tr->nsamples - 1].pts / 1000 + 33; if (d > max_dur_ms) max_dur_ms = d; } }
+    mmux_put32(&p, (uint32_t)max_dur_ms);
+    mmux_put32(&p, 0x00010000); mmux_put16(&p, 0x0100); mmux_put16(&p, 0);
+    mmux_put32(&p, 0); mmux_put32(&p, 0);
+    mmux_put32(&p, 0x00010000); mmux_put32(&p, 0); mmux_put32(&p, 0);
+    mmux_put32(&p, 0); mmux_put32(&p, 0x00010000); mmux_put32(&p, 0);
+    mmux_put32(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, 0x40000000);
+    for (int i = 0; i < 6; i++) mmux_put32(&p, 0);
+    mmux_put32(&p, (uint32_t)m->ntracks + 1);
+    for (int t = 0; t < m->ntracks; t++) {
+        mmux_track *tr = &m->tracks[t];
+        int timescale = tr->is_video ? 90000 : (tr->sample_rate > 0 ? tr->sample_rate : 44100);
+        int64_t dur = 0;
+        if (tr->nsamples) {
+            int64_t last = tr->samples[tr->nsamples - 1].pts;
+            int64_t step = tr->nsamples > 1 ? (last - tr->samples[0].pts) / (int64_t)(tr->nsamples - 1) : 33333;
+            dur = (last + step) * timescale / 1000000;
+        }
+        uint8_t *trak = p; p += 8;
+        mmux_put32(&p, 92); mmux_puttag(&p, "tkhd"); mmux_put32(&p, 0x00000003); mmux_put32(&p, 0); mmux_put32(&p, 0);
+        mmux_put32(&p, (uint32_t)t + 1); mmux_put32(&p, 0); mmux_put32(&p, (uint32_t)(dur * 1000 / timescale));
+        mmux_put32(&p, 0); mmux_put32(&p, 0);
+        mmux_put16(&p, 0); mmux_put16(&p, 0); mmux_put16(&p, tr->is_video ? 0 : 0x0100); mmux_put16(&p, 0);
+        mmux_put32(&p, 0x00010000); mmux_put32(&p, 0); mmux_put32(&p, 0);
+        mmux_put32(&p, 0); mmux_put32(&p, 0x00010000); mmux_put32(&p, 0);
+        mmux_put32(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, 0x40000000);
+        mmux_put32(&p, (uint32_t)(tr->width << 16)); mmux_put32(&p, (uint32_t)(tr->height << 16));
+        uint8_t *mdia = p; p += 8;
+        mmux_put32(&p, 32); mmux_puttag(&p, "mdhd"); mmux_put32(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, 0);
+        mmux_put32(&p, (uint32_t)timescale); mmux_put32(&p, (uint32_t)dur);
+        mmux_put16(&p, 0x55c4); mmux_put16(&p, 0);
+        { const char *hn0 = tr->is_video ? "VideoHandle" : "SoundHandle"; mmux_put32(&p, (uint32_t)(33 + strlen(hn0))); } mmux_puttag(&p, "hdlr"); mmux_put32(&p, 0); mmux_put32(&p, 0);
+        mmux_puttag(&p, tr->is_video ? "vide" : "soun");
+        mmux_put32(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, 0);
+        const char *hn = tr->is_video ? "VideoHandle" : "SoundHandle";
+        mmux_putbytes(&p, hn, strlen(hn) + 1);
+        uint8_t *minf = p; p += 8;
+        if (tr->is_video) { mmux_put32(&p, 20); mmux_puttag(&p, "vmhd"); mmux_put32(&p, 1); mmux_put16(&p, 0); mmux_put16(&p, 0); mmux_put16(&p, 0); mmux_put16(&p, 0); }
+        else { mmux_put32(&p, 16); mmux_puttag(&p, "smhd"); mmux_put32(&p, 0); mmux_put16(&p, 0); mmux_put16(&p, 0); }
+        mmux_put32(&p, 36); mmux_puttag(&p, "dinf"); mmux_put32(&p, 28); mmux_puttag(&p, "dref"); mmux_put32(&p, 0); mmux_put32(&p, 1);
+        mmux_put32(&p, 12); mmux_puttag(&p, "url "); mmux_put32(&p, 1);
+        uint8_t *stbl = p; p += 8;
+        /* stsd */
+        uint8_t *stsd = p; p += 8;
+        mmux_put32(&p, 0); mmux_put32(&p, 1);
+        if (tr->is_video) {
+            uint8_t *avc1 = p; p += 8;
+            for (int i = 0; i < 6; i++) *p++ = 0; mmux_put16(&p, 1);
+            mmux_put16(&p, 0); mmux_put16(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, 0);
+            mmux_put16(&p, (uint16_t)tr->width); mmux_put16(&p, (uint16_t)tr->height);
+            mmux_put32(&p, 0x00480000); mmux_put32(&p, 0x00480000); mmux_put32(&p, 0);
+            mmux_put16(&p, 1); for (int i = 0; i < 32; i++) *p++ = 0; mmux_put16(&p, 0x0018); mmux_put16(&p, 0xffff);
+            const uint8_t *sps = NULL, *pps = NULL; size_t sps_n = 0, pps_n = 0;
+            if (tr->csd) { mmux_find_nal(tr->csd, tr->csd_len, 7, &sps, &sps_n); mmux_find_nal(tr->csd, tr->csd_len, 8, &pps, &pps_n); }
+            uint8_t *avcc = p; p += 8;
+            *p++ = 1; *p++ = sps_n > 1 ? sps[1] : 0x64; *p++ = sps_n > 2 ? sps[2] : 0; *p++ = sps_n > 3 ? sps[3] : 0x1f;
+            *p++ = 0xff; *p++ = 0xe1;
+            mmux_put16(&p, (uint16_t)sps_n); if (sps) mmux_putbytes(&p, sps, sps_n);
+            *p++ = 1; mmux_put16(&p, (uint16_t)pps_n); if (pps) mmux_putbytes(&p, pps, pps_n);
+            uint8_t *q = avcc; mmux_put32(&q, (uint32_t)(p - avcc)); mmux_puttag(&q, "avcC");
+            q = avc1; mmux_put32(&q, (uint32_t)(p - avc1)); mmux_puttag(&q, "avc1");
+        } else {
+            uint8_t *mp4a = p; p += 8;
+            for (int i = 0; i < 6; i++) *p++ = 0; mmux_put16(&p, 1);
+            mmux_put32(&p, 0); mmux_put32(&p, 0);
+            mmux_put16(&p, (uint16_t)(tr->channels > 0 ? tr->channels : 2)); mmux_put16(&p, 16);
+            mmux_put16(&p, 0); mmux_put16(&p, 0);
+            mmux_put32(&p, (uint32_t)((tr->sample_rate > 0 ? tr->sample_rate : 44100) << 16));
+            uint8_t *esds = p; p += 8;
+            mmux_put32(&p, 0);
+            *p++ = 0x03; *p++ = 0x19; mmux_put16(&p, 0); *p++ = 0;
+            *p++ = 0x04; *p++ = 0x11; *p++ = 0x40; *p++ = 0x15;
+            mmux_put32(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, 0);
+            *p++ = 0x05; *p++ = (uint8_t)(tr->csd_len > 0 ? tr->csd_len : 2);
+            if (tr->csd) mmux_putbytes(&p, tr->csd, tr->csd_len); else { *p++ = 0x12; *p++ = 0x10; }
+            *p++ = 0x06; *p++ = 0x01; *p++ = 0x02;
+            uint8_t *q = esds; mmux_put32(&q, (uint32_t)(p - esds)); mmux_puttag(&q, "esds");
+            q = mp4a; mmux_put32(&q, (uint32_t)(p - mp4a)); mmux_puttag(&q, "mp4a");
+        }
+        { uint8_t *q = stsd; mmux_put32(&q, (uint32_t)(p - stsd)); mmux_puttag(&q, "stsd"); }
+        /* stts */
+        uint8_t *stts = p; p += 8; mmux_put32(&p, 0);
+        uint32_t nentries = 0; uint8_t *count_at = p; p += 4;
+        for (size_t i = 0; i < tr->nsamples;) {
+            int64_t delta;
+            if (i + 1 < tr->nsamples) delta = (tr->samples[i + 1].pts - tr->samples[i].pts) * timescale / 1000000;
+            else delta = tr->nsamples > 1 ? (tr->samples[i].pts - tr->samples[i - 1].pts) * timescale / 1000000 : timescale / 30;
+            if (delta <= 0) delta = 1;
+            size_t j = i + 1;
+            while (j < tr->nsamples) {
+                int64_t d2 = j + 1 < tr->nsamples ? (tr->samples[j + 1].pts - tr->samples[j].pts) * timescale / 1000000 : delta;
+                if (d2 != delta) break;
+                j++;
+            }
+            mmux_put32(&p, (uint32_t)(j - i)); mmux_put32(&p, (uint32_t)delta); nentries++;
+            i = j;
+        }
+        { uint8_t *q = count_at; mmux_put32(&q, nentries); q = stts; mmux_put32(&q, (uint32_t)(p - stts)); mmux_puttag(&q, "stts"); }
+        /* stss (video keyframes) */
+        if (tr->is_video) {
+            uint8_t *stss = p; p += 8; mmux_put32(&p, 0);
+            uint8_t *cnt = p; p += 4; uint32_t nk = 0;
+            for (size_t i = 0; i < tr->nsamples; i++) if (tr->samples[i].flags & 1) { mmux_put32(&p, (uint32_t)i + 1); nk++; }
+            if (nk == 0 && tr->nsamples) { mmux_put32(&p, 1); nk = 1; }
+            uint8_t *q = cnt; mmux_put32(&q, nk); q = stss; mmux_put32(&q, (uint32_t)(p - stss)); mmux_puttag(&q, "stss");
+        }
+        /* stsc: one chunk per sample */
+        { uint8_t *stsc = p; p += 8; mmux_put32(&p, 0); mmux_put32(&p, 1); mmux_put32(&p, 1); mmux_put32(&p, 1); mmux_put32(&p, 1);
+          uint8_t *q = stsc; mmux_put32(&q, (uint32_t)(p - stsc)); mmux_puttag(&q, "stsc"); }
+        /* stsz */
+        { uint8_t *stsz = p; p += 8; mmux_put32(&p, 0); mmux_put32(&p, 0); mmux_put32(&p, (uint32_t)tr->nsamples);
+          for (size_t i = 0; i < tr->nsamples; i++) mmux_put32(&p, (uint32_t)tr->samples[i].n);
+          uint8_t *q = stsz; mmux_put32(&q, (uint32_t)(p - stsz)); mmux_puttag(&q, "stsz"); }
+        /* stco */
+        { uint8_t *stco = p; p += 8; mmux_put32(&p, 0); mmux_put32(&p, (uint32_t)tr->nsamples);
+          for (size_t i = 0; i < tr->nsamples; i++) mmux_put32(&p, (uint32_t)offsets[t][i]);
+          uint8_t *q = stco; mmux_put32(&q, (uint32_t)(p - stco)); mmux_puttag(&q, "stco"); }
+        { uint8_t *q = stbl; mmux_put32(&q, (uint32_t)(p - stbl)); mmux_puttag(&q, "stbl"); }
+        { uint8_t *q = minf; mmux_put32(&q, (uint32_t)(p - minf)); mmux_puttag(&q, "minf"); }
+        { uint8_t *q = mdia; mmux_put32(&q, (uint32_t)(p - mdia)); mmux_puttag(&q, "mdia"); }
+        { uint8_t *q = trak; mmux_put32(&q, (uint32_t)(p - trak)); mmux_puttag(&q, "trak"); }
+    }
+    size_t moov_len = (size_t)(p - moov);
+    { uint8_t *q = moov; mmux_put32(&q, (uint32_t)moov_len); mmux_puttag(&q, "moov"); }
+    /* Write out. */
+    uint8_t ftyp[32]; uint8_t *fp = ftyp;
+    mmux_put32(&fp, 32); mmux_puttag(&fp, "ftyp"); mmux_puttag(&fp, "isom"); mmux_put32(&fp, 0x200);
+    mmux_puttag(&fp, "isom"); mmux_puttag(&fp, "iso2"); mmux_puttag(&fp, "avc1"); mmux_puttag(&fp, "mp41");
+    int rc = 0;
+    if (write(m->fd, ftyp, 32) != 32) rc = MEDIA_ERR;
+    uint8_t mh[8]; uint8_t *mp = mh; mmux_put32(&mp, (uint32_t)(mdat_header + total_samples)); mmux_puttag(&mp, "mdat");
+    if (write(m->fd, mh, 8) != 8) rc = MEDIA_ERR;
+    size_t widx[4] = {0};
+    for (;;) {
+        int best = -1; int64_t best_pts = INT64_MAX;
+        for (int t = 0; t < m->ntracks; t++) if (widx[t] < m->tracks[t].nsamples && m->tracks[t].samples[widx[t]].pts < best_pts) { best_pts = m->tracks[t].samples[widx[t]].pts; best = t; }
+        if (best < 0) break;
+        mmux_sample *s = &m->tracks[best].samples[widx[best]++];
+        if (write(m->fd, s->d, s->n) != (ssize_t)s->n) rc = MEDIA_ERR;
+    }
+    if (write(m->fd, moov, moov_len) != (ssize_t)moov_len) rc = MEDIA_ERR;
+    (void)moov_start;
+    free(moov);
+    for (int t = 0; t < m->ntracks; t++) free(offsets[t]);
+    return rc;
+}
+static int b_AMediaMuxer_delete(mmux *m)
+{
+    if (!m) return MEDIA_ERR;
+    if (m->started) b_AMediaMuxer_stop(m);
+    for (int t = 0; t < m->ntracks; t++) {
+        free(m->tracks[t].csd);
+        for (size_t i = 0; i < m->tracks[t].nsamples; i++) free(m->tracks[t].samples[i].d);
+        free(m->tracks[t].samples);
+    }
+    close(m->fd);
+    free(m);
+    return 0;
+}
+
 #define KEY(sym, text) static const char *g_##sym = text;
 KEY(AMEDIAFORMAT_KEY_CHANNEL_COUNT, "channel-count") KEY(AMEDIAFORMAT_KEY_COLOR_FORMAT, "color-format")
 KEY(AMEDIAFORMAT_KEY_COLOR_RANGE, "color-range") KEY(AMEDIAFORMAT_KEY_COLOR_STANDARD, "color-standard")
@@ -2108,6 +2462,13 @@ const tl_bionic_entry tl_tab_ndk[] = {
     TL_WRAP("AMediaFormat_setFloat", b_AMediaFormat_setFloat), TL_WRAP("AMediaFormat_setDouble", b_AMediaFormat_setDouble), TL_WRAP("AMediaFormat_setString", b_AMediaFormat_setString),
     TL_WRAP("AMediaFormat_setBuffer", b_AMediaFormat_setBuffer), TL_WRAP("AMediaFormat_setSize", b_media_noop),
     TL_WRAP("AMediaCodec_createCodecByName", b_AMediaCodec_createCodecByName), TL_WRAP("AMediaCodec_releaseOutputBufferAtTime", b_AMediaCodec_releaseOutputBufferAtTime),
+    TL_WRAP("AMediaCodec_signalEndOfInputStream", b_AMediaCodec_signalEndOfInputStream), TL_WRAP("AMediaCodec_createInputSurface", b_AMediaCodec_createInputSurface),
+    TL_WRAP("AMediaExtractor_getSampleFlags", b_media_zero),
+    TL_WRAP("AMediaMuxer_new", b_AMediaMuxer_new), TL_WRAP("AMediaMuxer_addTrack", b_AMediaMuxer_addTrack), TL_WRAP("AMediaMuxer_start", b_AMediaMuxer_start),
+    TL_WRAP("AMediaMuxer_stop", b_AMediaMuxer_stop), TL_WRAP("AMediaMuxer_delete", b_AMediaMuxer_delete), TL_WRAP("AMediaMuxer_writeSampleData", b_AMediaMuxer_writeSampleData),
+    TL_WRAP("ASurfaceTexture_fromSurfaceTexture", b_ASurfaceTexture_fromSurfaceTexture), TL_WRAP("ASurfaceTexture_release", b_ASurfaceTexture_release),
+    TL_WRAP("ASurfaceTexture_updateTexImage", b_ASurfaceTexture_updateTexImage), TL_WRAP("ASurfaceTexture_getTimestamp", b_ASurfaceTexture_getTimestamp),
+    TL_WRAP("ASurfaceTexture_attachToGLContext", b_ASurfaceTexture_attachToGLContext), TL_WRAP("ASurfaceTexture_detachFromGLContext", b_ASurfaceTexture_detachFromGLContext),
     TL_WRAP("AMediaCodec_getName", b_AMediaCodec_getName), TL_WRAP("AMediaCodec_setOutputSurface", b_AMediaCodec_setOutputSurface),
     TL_WRAP("AMediaFormat_getBuffer", b_AMediaFormat_getBuffer), TL_WRAP("AMediaFormat_toString", b_AMediaFormat_toString),
     MEDIA_DATA(AMEDIAFORMAT_KEY_BIT_RATE), MEDIA_DATA(AMEDIAFORMAT_KEY_I_FRAME_INTERVAL), MEDIA_DATA(AMEDIAFORMAT_KEY_MAX_INPUT_SIZE),

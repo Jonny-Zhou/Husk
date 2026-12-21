@@ -90,14 +90,24 @@ public final class Os {
         return statNative("fstat", e.file.getPath(), true);
     }
 
-    public static void access(String path, int mode) throws ErrnoException {
+    public static boolean access(String path, int mode) throws ErrnoException {
         StructStat st = statNative("access", path, true);
-        if (mode == OsConstants.F_OK) return;
+        if (mode == OsConstants.F_OK) return true;
         /* the owner bits when the file is ours, the other bits when it is not (the group is never ours to claim) */
         int bits = st.st_uid == android.os.Process.myUid() ? (st.st_mode >> 6) & 7 : st.st_mode & 7;
         if ((mode & OsConstants.R_OK) != 0 && (bits & 4) == 0) throw err("access", OsConstants.EACCES);
         if ((mode & OsConstants.W_OK) != 0 && (bits & 2) == 0) throw err("access", OsConstants.EACCES);
         if ((mode & OsConstants.X_OK) != 0 && (bits & 1) == 0) throw err("access", OsConstants.EACCES);
+        return true;
+    }
+
+    /** One process in the container: signalling ourselves is the only real case; others report ESRCH. */
+    public static void kill(int pid, int signal) throws ErrnoException {
+        if (pid == android.os.Process.myPid()) {
+            if (signal == OsConstants.SIGKILL || signal == OsConstants.SIGTERM) android.os.Process.killProcess(pid);
+            return;
+        }
+        throw err("kill", OsConstants.ESRCH);
     }
 
     public static FileDescriptor open(String path, int flags, int mode) throws ErrnoException {

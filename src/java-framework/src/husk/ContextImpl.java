@@ -147,7 +147,7 @@ public final class ContextImpl extends Context {
             { "android.media.AudioManager", AUDIO_SERVICE }, { "android.os.Vibrator", VIBRATOR_SERVICE }, { "android.view.WindowManager", WINDOW_SERVICE },
             { "android.content.ClipboardManager", CLIPBOARD_SERVICE }, { "android.view.inputmethod.InputMethodManager", INPUT_METHOD_SERVICE },
             { "android.hardware.SensorManager", SENSOR_SERVICE }, { "android.os.PowerManager", POWER_SERVICE }, { "android.app.ActivityManager", ACTIVITY_SERVICE },
-            { "android.view.LayoutInflater", LAYOUT_INFLATER_SERVICE }, { "android.net.ConnectivityManager", CONNECTIVITY_SERVICE },
+            { "android.view.LayoutInflater", LAYOUT_INFLATER_SERVICE }, { "android.net.ConnectivityManager", CONNECTIVITY_SERVICE }, { "android.net.TetheringManager", TETHERING_SERVICE },
             { "android.app.NotificationManager", NOTIFICATION_SERVICE }, { "android.app.AlarmManager", ALARM_SERVICE },
             { "android.view.accessibility.AccessibilityManager", ACCESSIBILITY_SERVICE }, { "android.app.UiModeManager", UI_MODE_SERVICE },
             { "android.hardware.display.DisplayManager", DISPLAY_SERVICE }, { "android.app.KeyguardManager", KEYGUARD_SERVICE },

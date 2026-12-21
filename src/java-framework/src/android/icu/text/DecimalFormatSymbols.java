@@ -23,6 +23,9 @@ public class DecimalFormatSymbols {
     public void setGroupingSeparator(char value) { syms.setGroupingSeparator(value); }
     public char getMinusSign() { return syms.getMinusSign(); }
     public void setMinusSign(char value) { syms.setMinusSign(value); }
+    private char plusSign = '+';
+    public char getPlusSign() { return plusSign; }
+    public void setPlusSign(char value) { plusSign = value; }
     public char getPercent() { return syms.getPercent(); }
     public void setPercent(char value) { syms.setPercent(value); }
     public char getPerMill() { return syms.getPerMill(); }

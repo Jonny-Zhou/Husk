@@ -6,4 +6,5 @@ public interface IWVWebView {
     android.content.Context getContext();
     void loadUrl(String url);
     String getUrl();
+    default Object getJsObject(String name) { return null; }
 }

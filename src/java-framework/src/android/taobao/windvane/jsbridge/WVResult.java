@@ -13,6 +13,10 @@ public class WVResult {
 
     public void setData(String data) { this.data = data; dataMap.clear(); }
     public void addData(String key, String value) { if (key != null) dataMap.put(key, value); }
+    public void addData(String key, Object value) { if (key != null && value != null) dataMap.put(key, String.valueOf(value)); }
+    public void addData(String key, org.json.JSONArray value) { if (key != null && value != null) dataMap.put(key, value.toString()); }
+    public void addData(String key, org.json.JSONObject value) { if (key != null && value != null) dataMap.put(key, value.toString()); }
+    public void setData(org.json.JSONObject data) { this.data = data == null ? null : data.toString(); dataMap.clear(); }
     public String getData() { return dataMap.isEmpty() ? data : dataJson(); }
     private String dataJson() {
         StringBuilder sb = new StringBuilder("{");

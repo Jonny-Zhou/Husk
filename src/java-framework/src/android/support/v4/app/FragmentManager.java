@@ -28,6 +28,23 @@ public class FragmentManager {
     }
     public List<Fragment> getFragments() { return new ArrayList<>(mFragments); }
     public void executePendingTransactions() {}
+
+    public static abstract class FragmentLifecycleCallbacks {
+        public void onFragmentPreAttached(FragmentManager fm, Fragment f, android.content.Context context) {}
+        public void onFragmentAttached(FragmentManager fm, Fragment f, android.content.Context context) {}
+        public void onFragmentViewDestroyed(FragmentManager fm, Fragment f) {}
+        public void onFragmentCreated(FragmentManager fm, Fragment f, android.os.Bundle savedInstanceState) {}
+        public void onFragmentViewCreated(FragmentManager fm, Fragment f, android.view.View v, android.os.Bundle savedInstanceState) {}
+        public void onFragmentStarted(FragmentManager fm, Fragment f) {}
+        public void onFragmentResumed(FragmentManager fm, Fragment f) {}
+        public void onFragmentPaused(FragmentManager fm, Fragment f) {}
+        public void onFragmentStopped(FragmentManager fm, Fragment f) {}
+        public void onFragmentDestroyed(FragmentManager fm, Fragment f) {}
+    }
+
+    private final java.util.List<FragmentLifecycleCallbacks> mCallbacks = new java.util.ArrayList<>();
+    public void registerFragmentLifecycleCallbacks(FragmentLifecycleCallbacks cb, boolean recursive) { if (cb != null) mCallbacks.add(cb); }
+    public void unregisterFragmentLifecycleCallbacks(FragmentLifecycleCallbacks cb) { mCallbacks.remove(cb); }
     public boolean popBackStackImmediate() { return false; }
     public void popBackStack() {}
     public int getBackStackEntryCount() { return 0; }

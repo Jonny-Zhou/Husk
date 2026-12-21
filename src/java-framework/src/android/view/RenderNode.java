@@ -72,7 +72,8 @@ public class RenderNode {
     public boolean setClipToBounds(boolean clip) { return false; }
     public boolean setUseCompositingLayer(boolean useLayer, android.graphics.Paint paint) { return false; }
     public boolean setLayerType(int layerType) { return false; }
-    public void setStaticMatrix(android.graphics.Matrix matrix) {}
+    public boolean setStaticMatrix(android.graphics.Matrix matrix) { return true; }
+    public boolean hasIdentityMatrix() { return true; }
     public void setAnimationMatrix(android.graphics.Matrix matrix) {}
     public boolean setCameraDistance(float distance) { boolean c = cameraDistance != distance; cameraDistance = distance; return c; }
     public float getCameraDistance() { return cameraDistance; }

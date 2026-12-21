@@ -12,6 +12,11 @@ public final class ServiceManager {
         return sPackage;
     }
     public static IBinder getService(String name) { return "package".equals(name) ? packageService() : null; }
+    public static IServiceManager getIServiceManager() {
+        return new IServiceManager() {
+            @Override public IBinder asBinder() { return null; }
+        };
+    }
     public static IBinder checkService(String name) { return getService(name); }
     public static IBinder getServiceOrThrow(String name) throws ServiceNotFoundException {
         IBinder s = getService(name);

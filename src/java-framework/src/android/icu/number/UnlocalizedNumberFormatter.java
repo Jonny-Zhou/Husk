@@ -5,8 +5,8 @@ import android.icu.util.ULocale;
 import java.util.Locale;
 
 public final class UnlocalizedNumberFormatter extends NumberFormatterSettings<UnlocalizedNumberFormatter> {
-    public UnlocalizedNumberFormatter unit(android.icu.util.MeasureUnit u) { return this; }
-    public UnlocalizedNumberFormatter usage(String u) { return this; }
+    public NumberFormatterSettings unit(android.icu.util.MeasureUnit u) { return this; }
+    public NumberFormatterSettings usage(String u) { return this; }
     public UnlocalizedNumberFormatter perUnit(android.icu.util.MeasureUnit u) { return this; }
     UnlocalizedNumberFormatter() {}
 

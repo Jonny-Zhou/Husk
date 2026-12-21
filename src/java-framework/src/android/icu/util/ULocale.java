@@ -54,6 +54,30 @@ public final class ULocale {
     public java.util.Set<Character> getExtensionKeys() { return locale.getExtensionKeys(); }
     public boolean hasExtension(char key) { return locale.getExtensionKeys().contains(key); }
     public String getKeywordValue(String keyword) { String e = locale.getExtension('u'); return e == null ? null : e; }
+    public java.util.Iterator<String> getKeywords() {
+        String e = locale.getExtension('u');
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        if (e != null) {
+            String[] parts = e.split("-");
+            for (int i = 0; i + 1 < parts.length; i += 2) keys.add(parts[i]);
+        }
+        return keys.iterator();
+    }
+    /** ICU acceptLanguage: index into acceptList of the first entry whose language matches an available one, -1 when none. */
+    public static int acceptLanguage(String[] acceptList, String[] availableList, boolean[] fallback) {
+        if (fallback != null && fallback.length > 0) fallback[0] = false;
+        if (acceptList == null || availableList == null) return -1;
+        for (int i = 0; i < acceptList.length; i++) {
+            String a = acceptList[i] == null ? "" : acceptList[i].replace('_', '-').toLowerCase(java.util.Locale.ROOT);
+            String lang = a.split("-")[0];
+            for (String av : availableList) {
+                String v = av == null ? "" : av.replace('_', '-').toLowerCase(java.util.Locale.ROOT);
+                if (v.equals(a) || v.split("-")[0].equals(lang)) return i;
+            }
+        }
+        if (fallback != null && fallback.length > 0) fallback[0] = true;
+        return acceptList.length > 0 ? 0 : -1;
+    }
     public static void setDefault(ULocale locale) { Locale.setDefault(locale.locale); }
     public static ULocale getDefault(Category category) { return new ULocale(Locale.getDefault(Locale.Category.valueOf(category.name()))); }
     public enum Category { DISPLAY, FORMAT }
