@@ -277,9 +277,9 @@ static HuskTrackInfo *describe_track(AVAssetTrack *t, int64_t assetDurUs)
         NSData *csd0 = nil, *csd1 = nil;
         if (avcc) parse_avcc(avcc, &csd0, &csd1);
         else if (hvcc) parse_hvcc(hvcc, &csd0);
+        else if (av1c) csd0 = av1c;
+        else if (dsi) csd0 = dsi;               /* mp4v VOL header */
         ti.csd0 = csd0; ti.csd1 = csd1;
-        else if (av1c) ti.csd0 = av1c;
-        else if (dsi) ti.csd0 = dsi;               /* mp4v VOL header */
         ti.maxInputSize = ti.width * ti.height * 3 / 2 + (1 << 20);
     } else {
         const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
@@ -490,7 +490,7 @@ NAT(X_open)
             NSRange r = [line rangeOfString:@": "];
             if (r.location != NSNotFound) headers[[line substringToIndex:r.location]] = [line substringFromIndex:r.location + 2];
         }
-        if (headers.count) opts[AVURLAssetHTTPHeaderFieldsKey] = headers;
+        if (headers.count) opts[@"AVURLAssetHTTPHeaderFieldsKey"] = headers;
     }
     ex.asset = [AVURLAsset URLAssetWithURL:url options:opts];
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
