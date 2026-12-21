@@ -1,0 +1,195 @@
+# ZC Droid core: stage assets from the official Husk IPA, rebuild the Java
+# framework dex, build the ZCDroid target, and publish ZCDroid-1.0.40.ipa as
+# the zcdroid-1.0.40 release. See scripts/zcdroid_stage.sh and
+# scripts/zcdroid_package.sh for the steps and the build report.
+name: ZC Droid core 140
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/app/ZCDroid/**"
+      - "src/app/project.yml"
+      - "src/java-framework/**"
+      - "src/translation-layer/**"
+      - "src/translation-layer-next/**"
+      - "src/ios-jit/**"
+      - "scripts/zcdroid_stage.sh"
+      - "scripts/zcdroid_package.sh"
+      - "scripts/zcdroid_version_template.json"
+      - ".github/workflows/zcdroid.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zcdroid140
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools (xcodegen, icu4c)
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          [ -x "$(brew --prefix icu4c)/sbin/icupkg" ] || brew install icu4c
+          echo "$(brew --prefix icu4c)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix icu4c)/sbin" >> "$GITHUB_PATH"
+          xcodegen --version
+          xcodebuild -version
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # The two downloads the stage step needs (official Husk IPA, R8 jar) are
+      # version-pinned, so they cache safely across runs.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/zcdroid-ipa/Husk.ipa
+            build/r8.jar
+          key: zcdroid-deps-husk3.4-r8-8.5.35-v1
+
+      # Reuse the previous build's DerivedData where sources are unchanged.
+      - uses: actions/cache@v4
+        with:
+          path: build/zcdroid-dd
+          key: zcdroid-dd-${{ hashFiles('src/app/ZCDroid/**', 'src/app/project.yml', 'src/translation-layer/**', 'src/translation-layer-next/**', 'src/ios-jit/**') }}
+          restore-keys: |
+            zcdroid-dd-
+
+      - name: Stage assets, rebuild dex, slim ICU and fonts
+        run: bash scripts/zcdroid_stage.sh
+
+      - name: Generate Xcode project
+        run: cd src/app && xcodegen generate
+
+      - name: Build ZCDroid (Release)
+        run: |
+          set -o pipefail
+          xcodebuild -project src/app/Husk.xcodeproj -scheme ZCDroid \
+            -sdk iphoneos -configuration Release \
+            -derivedDataPath "$GITHUB_WORKSPACE/build/zcdroid-dd" \
+            -jobs "$(sysctl -n hw.logicalcpu)" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build 2>&1 | tee "$RUNNER_TEMP/zcdroid_build.log" | tail -n 60 || true
+          if ! grep -q "BUILD SUCCEEDED" "$RUNNER_TEMP/zcdroid_build.log"; then
+            echo "---- errors ----"
+            grep -E "error:" "$RUNNER_TEMP/zcdroid_build.log" | head -n 80 || true
+            exit 1
+          fi
+
+      - name: Package IPA
+        run: bash scripts/zcdroid_package.sh "$GITHUB_WORKSPACE/build/zcdroid-dd" "$GITHUB_WORKSPACE/ZCDroid-1.0.40.ipa"
+
+      - name: Build report summary
+        run: |
+          {
+            echo "## ZC Droid core 1.0.40 build report"
+            echo '```'
+            cat build/zcdroid-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Release notes
+        run: |
+          python3 - <<'PY'
+          report = open("build/zcdroid-report.txt").read()
+          notes = f"""更新版本：1.0.40
+          更新时间：2026-12-21 06:50
+
+          ZC Droid 安卓转译核心 1.0.40（ZC 客体包，com.jonny.zcdroid）。
+
+          修复：
+          - 启动回归（1.0.35 垃圾回收误杀）：回收的根集补齐 C/Swift 堆结构、压缩引用与内指针，线程栈读不到时本轮不释放，20 秒内的年轻对象不回收，回收的壳隔离一轮再复用；内存压力回收限频。原来能启动的应用恢复启动，2048 长时间运行的内存回收保留。
+          - 视频：连续播放第二个视频不再崩溃（旧播放项观察者未摘除）；播放走媒体音频会话，静音开关下也有声；暂停时直播流继续缓冲；播放失败日志写明出错的分片。
+          - 图片：采样解码改走系统缩略图通道，大图不再先全量解码占内存；损坏图片的边界查询返回 -1；WebP 压缩写出真 WebP；ImageDecoder 按 EXIF 方向摆正照片；GIF 动图可播（Movie 与 AnimatedImageDrawable，原为空实现）。
+
+          更新：
+          - 包含 1.0.39 的安卓文件目录分离（Android/Apps + Android/data，配合 ZC 2.0.0.57）。
+
+          说明：本版未经真机测试（CI 构建通过，需真机验证）；回滚 1.0.39/1.0.36/1.0.35/1.0.34/1.0.33/1.0.32/1.0.31/1.0.30/1.0.28 保留，1.0.29 已知卡启动请勿停留。
+
+          构建报告：
+          ```
+          {report}```
+          """
+          open("notes.md", "w").write(notes)
+          PY
+      - name: Insert file-size line into release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          # 文件大小行（Jonny 2026-12-20）：「更新时间」下一行加本版大小与较上版增减
+          import glob, json, os, re, subprocess
+          ipas = sorted(glob.glob("ZCDroid-*.ipa"))
+          assert ipas, "no core IPA found"
+          ipa = ipas[-1]
+          size = os.path.getsize(ipa)
+          m = re.search(r"ZCDroid-(.+)\.ipa$", ipa)
+          cur_tag = "zcdroid-" + m.group(1) if m else ""
+          prev = None
+          try:
+              out = subprocess.check_output(["gh", "api", "repos/Jonny-Zhou/Husk/releases?per_page=30"], text=True)
+              for r in json.loads(out):
+                  if r["tag_name"].startswith("zcdroid-") and r["tag_name"] != cur_tag:
+                      for a in r["assets"]:
+                          if a["name"].endswith(".ipa"):
+                              prev = a["size"]
+                              break
+                  if prev:
+                      break
+          except Exception:
+              prev = None
+          if prev:
+              d = size - prev
+              if abs(d) < 50000:
+                  dtxt = f"{d/1000:+.1f} KB" if abs(d) >= 1000 else f"{d:+d} B"
+              else:
+                  dtxt = f"{d/1000000:+.1f} MB"
+              size_line = f"文件大小：{size/1000000:.1f} MB（较上版 {dtxt}）"
+          else:
+              size_line = f"文件大小：{size/1000000:.1f} MB"
+          lines = open("notes.md").read().split("\n")
+          # 更新版本行（Jonny 2026-12-21）：首行 更新版本：X.Y.Z，次行更新时间，第三行文件大小
+          _ver = cur_tag.replace("zcdroid-", "")
+          if lines and lines[0].startswith("更新版本："):
+              lines[0] = f"更新版本：{_ver}"
+          else:
+              lines.insert(0, f"更新版本：{_ver}")
+          if len(lines) > 2 and lines[2].startswith("文件大小："):
+              lines[2] = size_line
+          else:
+              lines.insert(2, size_line)
+          open("notes.md", "w").write("\n".join(lines))
+          print(size_line)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZCDroid-1.0.40
+          path: |
+            ZCDroid-1.0.40.ipa
+            build/zcdroid-report.txt
+            build/zcdroid-version.json
+
+      - name: Publish GitHub release zcdroid-1.0.40
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view zcdroid-1.0.40 >/dev/null 2>&1; then
+            gh release create zcdroid-1.0.40 --title "ZC Droid core 1.0.40" --notes-file notes.md
+          fi
+          gh release upload zcdroid-1.0.40 ZCDroid-1.0.40.ipa build/zcdroid-report.txt --clobber
+          gh release edit zcdroid-1.0.40 --notes-file notes.md
+          gh release view zcdroid-1.0.40 --json url,assets
+
+# 1.0.40 rebuild
