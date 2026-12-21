@@ -24,6 +24,8 @@ public final class Bitmap implements android.os.Parcelable {
     private int mGeneration;
 
     Bitmap(long nat, int w, int h, Config c, boolean mutable) { mNative = nat; mWidth = w; mHeight = h; mConfig = c == null ? Config.ARGB_8888 : c; mMutable = mutable; }
+    /** Wrap a native bitmap this package does not own (a GIF frame): the wrapper must never be recycled. */
+    public static Bitmap huskWrap(long nat, int w, int h) { return new Bitmap(nat, w, h, Config.ARGB_8888, false); }
     /** The native bitmap. */
     public long huskNative() { return mNative; }
     /** Changes each time it is drawn into, for caches. */

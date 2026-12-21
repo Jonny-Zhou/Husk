@@ -15,6 +15,8 @@ public class Surface implements android.os.Parcelable {
     public Surface() {}
     /** The SurfaceTexture this surface feeds, when made on one. */
     public android.graphics.SurfaceTexture huskTexture;
+    /** The ImageReader this surface belongs to, when it is one (camera sessions route frames by it). */
+    public android.media.ImageReader huskImageReader;
     public Surface(android.graphics.SurfaceTexture t) {
         huskTexture = t;
         if (t != null) mProducer = new Producer() {

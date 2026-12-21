@@ -11,6 +11,15 @@ import java.util.HashMap;
 public final class Services {
     private static final HashMap<String, Service> sRunning = new HashMap<>();
     private static final HashMap<ServiceConnection, String> sBound = new HashMap<>();
+    private static final HashMap<String, Long> sSince = new HashMap<>();
+    private static final java.util.HashSet<String> sStarted = new java.util.HashSet<>();
+    /** Running services for ActivityManager.getRunningServices: name, started, activeSince. */
+    public static java.util.List<Object[]> runningServices() {
+        java.util.ArrayList<Object[]> out = new java.util.ArrayList<>();
+        for (java.util.Map.Entry<String, Service> e : sRunning.entrySet())
+            out.add(new Object[] { e.getKey(), sStarted.contains(e.getKey()), sSince.getOrDefault(e.getKey(), 0L), e.getValue().huskIsForeground() });
+        return out;
+    }
     private Services() {}
     private static Manifest.Component find(Intent i) {
         if (i.getComponent() != null) { for (Manifest.Component c : Manifest.services) if (c.name.equals(i.getComponent().getClassName())) return c; }
@@ -24,6 +33,7 @@ public final class Services {
             s = (Service) Class.forName(c.name, true, AppRunner.classLoader()).newInstance();
             s.huskAttach(AppRunner.application() != null ? AppRunner.application() : ContextImpl.app());
             sRunning.put(c.name, s);
+            sSince.put(c.name, System.currentTimeMillis());
             s.onCreate();
         }
         return s;
@@ -36,7 +46,7 @@ public final class Services {
             return new ComponentName(Native.packageName(), c.name);
         }
         new Handler(Looper.getMainLooper()).post(() -> {
-            try { Service s = create(c); s.onStartCommand(i, 0, 1); } catch (Throwable t) { android.util.Log.e("Husk", "service " + c.name + " failed", t); }
+            try { Service s = create(c); sStarted.add(c.name); s.onStartCommand(i, 0, 1); } catch (Throwable t) { android.util.Log.e("Husk", "service " + c.name + " failed", t); }
         });
         return new ComponentName(Native.packageName(), c.name);
     }

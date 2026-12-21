@@ -9,6 +9,7 @@ import android.graphics.PixelFormat;
  *  decoder, advanced on the drawable's own schedule like AnimationDrawable. */
 public class AnimatedImageDrawable extends Drawable implements Animatable2, Runnable {
     public static final int REPEAT_INFINITE = -1;
+    public static final int LOOP_INFINITE = -1;
     private long mGif;
     private int mW, mH, mCount, mDuration;
     private int mFrame;
@@ -29,7 +30,7 @@ public class AnimatedImageDrawable extends Drawable implements Animatable2, Runn
         long f = husk.Gfx.gifFrameAt(mGif, husk.Gfx.gifFrameStart(mGif, mFrame));
         if (f == 0) return;
         // borrowed frame: never recycled, the gif owns the pixels
-        Bitmap bm = new Bitmap(f, mW, mH, Bitmap.Config.ARGB_8888, false);
+        Bitmap bm = Bitmap.huskWrap(f, mW, mH);
         c.drawBitmap(bm, null, getBounds(), mPaint);
     }
     @Override public int getIntrinsicWidth() { return mW; }
@@ -74,6 +75,8 @@ public class AnimatedImageDrawable extends Drawable implements Animatable2, Runn
 
     public int getRepeatCount() { return mRepeatCount; }
     public void setRepeatCount(int r) { mRepeatCount = r; }
+    public int getLoopCount(int loopCount) { return mRepeatCount == REPEAT_INFINITE ? LOOP_INFINITE : mRepeatCount + 1; }
+    public void setLoopCount(int loopCount) { mRepeatCount = loopCount == LOOP_INFINITE ? REPEAT_INFINITE : Math.max(0, loopCount - 1); }
     @Override public void registerAnimationCallback(AnimationCallback cb) {}
     @Override public boolean unregisterAnimationCallback(AnimationCallback cb) { return false; }
     @Override public void clearAnimationCallbacks() {}

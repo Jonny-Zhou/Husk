@@ -303,7 +303,6 @@ android.graphics.RuntimeShader
 android.graphics.SumPathEffect
 android.graphics.YuvImage
 android.graphics.drawable.AdaptiveIconDrawable
-android.graphics.drawable.AnimatedImageDrawable
 android.graphics.drawable.AnimatedStateListDrawable
 android.graphics.drawable.AnimatedVectorDrawable
 android.graphics.drawable.ColorStateListDrawable

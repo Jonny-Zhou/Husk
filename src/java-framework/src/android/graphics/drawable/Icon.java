@@ -1,6 +1,6 @@
 package android.graphics.drawable;
 import android.graphics.Bitmap;
-public final class Icon {
+public final class Icon implements android.os.Parcelable {
     private Bitmap mBitmap; private int mRes; private String mPkg;
     private Icon() {}
     public static Icon createWithBitmap(Bitmap b) { Icon i = new Icon(); i.mBitmap = b; return i; }

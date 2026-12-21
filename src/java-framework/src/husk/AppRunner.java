@@ -248,8 +248,9 @@ public final class AppRunner {
     }
 
     // ---- activities
-    public static int stackSize() { return sStack.size(); }
     public static Activity top() { return sStack.isEmpty() ? null : sStack.get(sStack.size() - 1); }
+    public static Activity base() { return sStack.isEmpty() ? null : sStack.get(0); }
+    public static int stackSize() { return sStack.size(); }
     public static CharSequence appLabel(Context c) {
         try { if (Manifest.appLabel != 0) return c.getResources().getText(Manifest.appLabel); } catch (Exception e) {}
         return Native.packageName();
@@ -487,6 +488,7 @@ public final class AppRunner {
                 if (phase == 7) { InputMethods.deliverPending(); continue; }
                 if (phase == 8) { applyInsets(); continue; }
                 if (phase == 9) { Web.deliver(); continue; }
+                if (phase == 10) { android.app.NotificationManager.huskDeliver(); continue; }
                 if (phase == 4) {
                     long t = SystemClock.uptimeMillis();
                     KeyEvent ke = new KeyEvent(t, t, ev[3 + 4 * k] != 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, id, 0);

@@ -42,6 +42,22 @@ public final class ULocale {
     public static final ULocale SIMPLIFIED_CHINESE = new ULocale(Locale.SIMPLIFIED_CHINESE);
     public static final ULocale TRADITIONAL_CHINESE = new ULocale(Locale.TRADITIONAL_CHINESE);
 
+
+    public String getName() { return locale.toString(); }
+    public String getDisplayScript() { return locale.getDisplayScript(); }
+    public String getDisplayScript(ULocale inLocale) { return locale.getDisplayScript(inLocale.locale); }
+    public String getDisplayVariant() { return locale.getDisplayVariant(); }
+    public String getDisplayVariant(ULocale inLocale) { return locale.getDisplayVariant(inLocale.locale); }
+    public String getISO3Language() { return locale.getISO3Language(); }
+    public String getISO3Country() { return locale.getISO3Country(); }
+    public String getExtension(char key) { String e = locale.getExtension(key); return e == null ? "" : e; }
+    public java.util.Set<Character> getExtensionKeys() { return locale.getExtensionKeys(); }
+    public boolean hasExtension(char key) { return locale.getExtensionKeys().contains(key); }
+    public String getKeywordValue(String keyword) { String e = locale.getExtension('u'); return e == null ? null : e; }
+    public static void setDefault(ULocale locale) { Locale.setDefault(locale.locale); }
+    public static ULocale getDefault(Category category) { return new ULocale(Locale.getDefault(Locale.Category.valueOf(category.name()))); }
+    public enum Category { DISPLAY, FORMAT }
+
     @Override public boolean equals(Object o) { return o instanceof ULocale && locale.equals(((ULocale) o).locale); }
     @Override public int hashCode() { return locale.hashCode(); }
     @Override public String toString() { return locale.toString(); }

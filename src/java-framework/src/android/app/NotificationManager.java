@@ -6,8 +6,105 @@ public class NotificationManager {
     private final java.util.HashMap<String, NotificationChannel> mChannels = new java.util.HashMap<>();
     private final java.util.HashMap<String, NotificationChannelGroup> mGroups = new java.util.HashMap<>();
     public void notify(int id, Notification n) { notify(null, id, n); }
-    public void notify(String tag, int id, Notification n) { android.util.Log.i("Husk", "notification " + id + ": " + (n != null ? n.huskText() : "")); }
-    public void cancel(int id) {} public void cancel(String tag, int id) {} public void cancelAll() {}
+    public void notify(String tag, int id, Notification n) {
+        if (n == null) return;
+        String key = huskKey(tag, id);
+        boolean update = sActive.containsKey(key);
+        sActive.put(key, new Active(tag, id, n, System.currentTimeMillis()));
+        huskPost(key, n, update);
+    }
+    public void cancel(int id) { cancel(null, id); }
+    public void cancel(String tag, int id) {
+        String key = huskKey(tag, id);
+        if (sActive.remove(key) != null) husk.NotifyNative.cancel(key);
+    }
+    public void cancelAll() {
+        sActive.clear();
+        husk.NotifyNative.cancelAll();
+    }
+    // ---- the active set, and the iOS bridge behind it (husk.NotifyNative)
+    private static final class Active {
+        final String tag; final int id; final Notification n; final long postTime;
+        Active(String tag, int id, Notification n, long t) { this.tag = tag; this.id = id; this.n = n; postTime = t; }
+    }
+    private static final java.util.LinkedHashMap<String, Active> sActive = new java.util.LinkedHashMap<>();
+    static String huskKey(String tag, int id) { return (tag == null ? "" : tag) + "\u0000" + id; }
+
+    private static String textOf(android.os.Bundle e, String key) {
+        if (e == null) return null;
+        CharSequence c = e.getCharSequence(key);
+        return c != null ? c.toString() : null;
+    }
+    static void huskPost(String key, Notification n, boolean update) {
+        android.os.Bundle e = n.extras;
+        String title = textOf(e, Notification.EXTRA_TITLE);
+        if (title == null) title = textOf(e, "android.title.big");
+        if (title == null) title = n.tickerText != null ? n.tickerText.toString() : husk.Native.packageName();
+        String text = textOf(e, Notification.EXTRA_BIG_TEXT);
+        if (text == null) text = textOf(e, Notification.EXTRA_TEXT);
+        if (text == null) {
+            CharSequence[] lines = e != null ? e.getCharSequenceArray("android.textLines") : null;
+            if (lines != null && lines.length > 0) {
+                StringBuilder sb = new StringBuilder();
+                for (CharSequence l : lines) { if (sb.length() > 0) sb.append('\n'); sb.append(l); }
+                text = sb.toString();
+            }
+        }
+        if (text == null) text = "";
+        String sub = textOf(e, Notification.EXTRA_SUB_TEXT);
+        boolean progress = e != null && e.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0;
+        boolean sound = !n.mSilent && (n.sound != null || (n.defaults & Notification.DEFAULT_SOUND) != 0 || (n.defaults & Notification.DEFAULT_ALL) != 0);
+        boolean passive = update && (progress || (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0);
+        int na = n.actions != null ? n.actions.length : 0;
+        String[] titles = new String[na];
+        boolean[] fg = new boolean[na];
+        for (int i = 0; i < na; i++) {
+            titles[i] = n.actions[i].title != null ? n.actions[i].title.toString() : "";
+            fg[i] = n.actions[i].actionIntent != null && n.actions[i].actionIntent.isActivity();
+        }
+        husk.NotifyNative.post(key, title, text, sub != null ? sub : "", sound && !passive, passive, titles, fg);
+    }
+
+    /** Service.startForeground: the notification becomes active (and posts), as on Android. */
+    public static void huskForeground(int id, Notification n) {
+        if (n == null) return;
+        n.flags |= Notification.FLAG_FOREGROUND_SERVICE;
+        String key = huskKey(null, id);
+        boolean update = sActive.containsKey(key);
+        sActive.put(key, new Active(null, id, n, System.currentTimeMillis()));
+        huskPost(key, n, update);
+    }
+    public static void huskForegroundStop(int id, boolean removeNotification) {
+        String key = huskKey(null, id);
+        Active a = sActive.get(key);
+        if (a != null) a.n.flags &= ~Notification.FLAG_FOREGROUND_SERVICE;
+        if (removeNotification) { sActive.remove(key); husk.NotifyNative.cancel(key); }
+    }
+
+    /** Input phase 10: taps, action presses and dismissals from iOS, sent as the PendingIntents. */
+    public static void huskDeliver() {
+        String[] evs = husk.NotifyNative.poll();
+        if (evs == null) return;
+        for (String ev : evs) {
+            String[] parts = ev.split("\t", -1);
+            if (parts.length < 2) continue;
+            Active a = sActive.get(parts[1]);
+            if (a == null) continue;
+            try {
+                if (parts[0].equals("tap")) {
+                    if (a.n.contentIntent != null) a.n.contentIntent.send();
+                    if ((a.n.flags & Notification.FLAG_AUTO_CANCEL) != 0) { sActive.remove(parts[1]); husk.NotifyNative.cancel(parts[1]); }
+                } else if (parts[0].equals("action") && parts.length > 2) {
+                    int i = Integer.parseInt(parts[2]);
+                    if (a.n.actions != null && i >= 0 && i < a.n.actions.length && a.n.actions[i].actionIntent != null)
+                        a.n.actions[i].actionIntent.send();
+                } else if (parts[0].equals("dismiss")) {
+                    sActive.remove(parts[1]);
+                    if (a.n.deleteIntent != null) a.n.deleteIntent.send();
+                }
+            } catch (PendingIntent.CanceledException ignored) {}
+        }
+    }
     public void createNotificationChannel(NotificationChannel c) { mChannels.put(c.getId(), c); }
     public void createNotificationChannels(java.util.List<NotificationChannel> l) { for (NotificationChannel c : l) createNotificationChannel(c); }
     public void createNotificationChannelGroup(NotificationChannelGroup g) { mGroups.put(g.getId(), g); }
@@ -17,10 +114,17 @@ public class NotificationManager {
     public java.util.List<NotificationChannelGroup> getNotificationChannelGroups() { return new java.util.ArrayList<>(mGroups.values()); }
     public void deleteNotificationChannel(String id) { mChannels.remove(id); }
     public void deleteNotificationChannelGroup(String id) { mGroups.remove(id); }
-    public boolean areNotificationsEnabled() { return true; }
+    public boolean areNotificationsEnabled() { return husk.NotifyNative.authorization() != 0; }
     public boolean areNotificationsPaused() { return false; }
     public int getImportance() { return IMPORTANCE_DEFAULT; }
-    public android.service.notification.StatusBarNotification[] getActiveNotifications() { return new android.service.notification.StatusBarNotification[0]; }
+    public android.service.notification.StatusBarNotification[] getActiveNotifications() {
+        java.util.ArrayList<android.service.notification.StatusBarNotification> out = new java.util.ArrayList<>();
+        String pkg = husk.Native.packageName();
+        for (Active a : sActive.values())
+            out.add(new android.service.notification.StatusBarNotification(pkg, pkg, a.id, a.tag,
+                android.os.Process.myUid(), android.os.Process.myPid(), 0, a.n, android.os.Process.myUserHandle(), a.postTime));
+        return out.toArray(new android.service.notification.StatusBarNotification[0]);
+    }
     public boolean isNotificationPolicyAccessGranted() { return false; }
     public int getCurrentInterruptionFilter() { return INTERRUPTION_FILTER_ALL; }
     public boolean canNotifyAsPackage(String p) { return false; }

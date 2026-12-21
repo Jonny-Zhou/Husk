@@ -689,7 +689,24 @@ final class ZCDroidModel: ObservableObject {
             fail("启动配置里没有 APK 文件（apkFiles 为空）。")
             return
         }
-        let apkPaths = apkFiles.map(Self.resolve)
+        var apkPaths = apkFiles.map(Self.resolve)
+        // Staging fallback (1.0.40): the host stages a reachable copy in
+        // the core container; if a named path is missing (layout moved,
+        // older host), fall back to the staged locations before failing.
+        for i in apkPaths.indices where !FileManager.default.fileExists(atPath: apkPaths[i]) {
+            let name = (apkPaths[i] as NSString).lastPathComponent
+            let candidates = [
+                Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(package)/\(name)").path,
+                Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(package)/base.apk").path,
+                Self.documents.appendingPathComponent("Android/Apps/\(package)/\(name)").path,
+                Self.androidAppsRoot.appendingPathComponent("\(package)/\(name)").path,
+                Self.androidAppsRoot.appendingPathComponent("\(package)/base.apk").path,
+            ]
+            if let hit = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+                HuskLog.log("zcdroid", "apk staging fallback: \(apkPaths[i]) -> \(hit)")
+                apkPaths[i] = hit
+            }
+        }
         for path in apkPaths where !FileManager.default.fileExists(atPath: path) {
             fail("找不到 APK 文件：\n\(path)\n请确认 ZC 已把应用文件放进核心的 Documents。")
             return
@@ -797,7 +814,7 @@ final class ZCDroidModel: ObservableObject {
         }
         let firstApk = apkPaths[0]
         let portrait = tlDrawsPortrait(engine: engine, apk: firstApk)
-        let dataDir: String
+        var dataDir: String
         if let dataDirRel, !dataDirRel.isEmpty {
             // ZC's dataDir is authoritative and used exactly as given
             // (ZC 2.0.0.57+: the absolute Data/Android/<pkg>; ZC .25:
@@ -815,7 +832,14 @@ final class ZCDroidModel: ObservableObject {
             let safe = package.isEmpty ? "app" : package
             dataDir = Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(safe)/data/\(tlDataFolder(engine))", isDirectory: true).path
         }
-        try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        if (try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)) == nil {
+            // Named dataDir unreachable from the guest sandbox: keep the
+            // app running on the core-container data folder.
+            let safe = package.isEmpty ? "app" : package
+            dataDir = Self.documents.appendingPathComponent("ZCModules/ZCDroid/Apps/\(safe)/data/\(tlDataFolder(engine))", isDirectory: true).path
+            HuskLog.log("zcdroid", "dataDir fallback -> \(dataDir)")
+            try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        }
         // Runtime prepare (1.0.29): with the engine known to be Java, boot
         // the Dalvik runtime now, in parallel with the JIT claim below --
         // DEX indexing and core linking need no executable memory, and

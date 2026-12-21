@@ -33,26 +33,40 @@ public class Notification implements android.os.Parcelable {
     public android.graphics.Bitmap largeIcon;
     public android.widget.RemoteViews contentView, bigContentView, headsUpContentView;
     public Notification publicVersion;
+    String mChannelId, mGroup, mSortKey, mShortcutId;
+    Icon mSmallIcon, mLargeIconObj;
+    long mTimeoutAfter;
+    int mBadgeIconType, mGroupAlertBehavior, mForegroundServiceBehavior;
+    boolean mAllowSystemGeneratedContextualActions = true, mSilent;
+    Style mStyle;
+    BubbleMetadata mBubbleMetadata;
+    android.content.LocusId mLocusId;
     public Notification() {}
     public Notification(int icon, CharSequence ticker, long when) { this.icon = icon; tickerText = ticker; this.when = when; }
     public String huskText() { if (extras == null) return tickerText != null ? tickerText.toString() : ""; CharSequence t = extras.getCharSequence(EXTRA_TITLE), x = extras.getCharSequence(EXTRA_TEXT); return (t != null ? t : "") + (x != null ? ": " + x : ""); }
-    public String getChannelId() { return null; } public String getGroup() { return null; } public String getSortKey() { return null; } public Icon getSmallIcon() { return null; } public Icon getLargeIcon() { return null; }
-    public long getTimeoutAfter() { return 0; } public int getBadgeIconType() { return 0; } public String getShortcutId() { return null; } public int getGroupAlertBehavior() { return 0; }
-    public boolean getAllowSystemGeneratedContextualActions() { return true; } public BubbleMetadata getBubbleMetadata() { return null; } public android.content.LocusId getLocusId() { return null; }
+    public String getChannelId() { return mChannelId; } public String getGroup() { return mGroup; } public String getSortKey() { return mSortKey; }
+    public Icon getSmallIcon() { return mSmallIcon != null ? mSmallIcon : (icon != 0 ? Icon.createWithResource(husk.Native.packageName(), icon) : null); }
+    public Icon getLargeIcon() { return mLargeIconObj != null ? mLargeIconObj : (largeIcon != null ? Icon.createWithBitmap(largeIcon) : null); }
+    public long getTimeoutAfter() { return mTimeoutAfter; } public int getBadgeIconType() { return mBadgeIconType; } public String getShortcutId() { return mShortcutId; } public int getGroupAlertBehavior() { return mGroupAlertBehavior; }
+    public boolean getAllowSystemGeneratedContextualActions() { return mAllowSystemGeneratedContextualActions; } public BubbleMetadata getBubbleMetadata() { return mBubbleMetadata; } public android.content.LocusId getLocusId() { return mLocusId; }
     public int describeContents() { return 0; }
     public static class Action implements android.os.Parcelable {
         public interface Extender { android.app.Notification.Action.Builder extend(android.app.Notification.Action.Builder b); }
         public int icon; public CharSequence title; public PendingIntent actionIntent;
+        Icon mIconObj; RemoteInput[] mRemoteInputs; boolean mAllowGeneratedReplies, mContextual, mAuthenticationRequired; int mSemanticAction; Bundle mExtras = new Bundle();
         public Action(int icon, CharSequence title, PendingIntent intent) { this.icon = icon; this.title = title; actionIntent = intent; }
-        public Bundle getExtras() { return new Bundle(); } public Icon getIcon() { return null; } public RemoteInput[] getRemoteInputs() { return null; }
-        public boolean getAllowGeneratedReplies() { return false; } public int getSemanticAction() { return 0; } public boolean isContextual() { return false; } public boolean isAuthenticationRequired() { return false; }
+        public Bundle getExtras() { return mExtras; } public Icon getIcon() { return mIconObj != null ? mIconObj : (icon != 0 ? Icon.createWithResource(husk.Native.packageName(), icon) : null); } public RemoteInput[] getRemoteInputs() { return mRemoteInputs; }
+        public boolean getAllowGeneratedReplies() { return mAllowGeneratedReplies; } public int getSemanticAction() { return mSemanticAction; } public boolean isContextual() { return mContextual; } public boolean isAuthenticationRequired() { return mAuthenticationRequired; }
         public int describeContents() { return 0; }
         public static final class Builder {
             private final int i; private final CharSequence t; private final PendingIntent p;
-            public Builder(int icon, CharSequence title, PendingIntent intent) { i = icon; t = title; p = intent; } public Builder(Icon icon, CharSequence title, PendingIntent intent) { this(0, title, intent); } public Builder(Action a) { this(a.icon, a.title, a.actionIntent); }
-            public Builder addExtras(Bundle b) { return this; } public Builder addRemoteInput(RemoteInput r) { return this; } public Builder setAllowGeneratedReplies(boolean b) { return this; }
-            public Builder setSemanticAction(int a) { return this; } public Builder setContextual(boolean c) { return this; } public Builder setAuthenticationRequired(boolean b) { return this; }
-            public Builder extend(Action.Extender e) { return e != null ? e.extend(this) : this; } public Bundle getExtras() { return new Bundle(); } public Action build() { return new Action(i, t, p); }
+            private Icon iconObj; private final java.util.ArrayList<RemoteInput> remoteInputs = new java.util.ArrayList<>();
+            private boolean allowGeneratedReplies, contextual, authenticationRequired; private int semanticAction; private final Bundle extras = new Bundle();
+            public Builder(int icon, CharSequence title, PendingIntent intent) { i = icon; t = title; p = intent; } public Builder(Icon icon, CharSequence title, PendingIntent intent) { this(0, title, intent); iconObj = icon; } public Builder(Action a) { this(a.icon, a.title, a.actionIntent); iconObj = a.mIconObj; }
+            public Builder addExtras(Bundle b) { if (b != null) extras.putAll(b); return this; } public Builder addRemoteInput(RemoteInput r) { if (r != null) remoteInputs.add(r); return this; } public Builder setAllowGeneratedReplies(boolean b) { allowGeneratedReplies = b; return this; }
+            public Builder setSemanticAction(int a) { semanticAction = a; return this; } public Builder setContextual(boolean c) { contextual = c; return this; } public Builder setAuthenticationRequired(boolean b) { authenticationRequired = b; return this; }
+            public Builder extend(Action.Extender e) { return e != null ? e.extend(this) : this; } public Bundle getExtras() { return extras; }
+            public Action build() { Action a = new Action(i, t, p); a.mIconObj = iconObj; a.mRemoteInputs = remoteInputs.isEmpty() ? null : remoteInputs.toArray(new RemoteInput[0]); a.mAllowGeneratedReplies = allowGeneratedReplies; a.mContextual = contextual; a.mAuthenticationRequired = authenticationRequired; a.mSemanticAction = semanticAction; a.mExtras = extras; return a; }
         }
         // ---- generated by tools/compat/fillmembers.py (Action): the platform's members this class does not write (signatures only)
         public static android.os.Parcelable.Creator CREATOR;
@@ -107,7 +121,14 @@ public class Notification implements android.os.Parcelable {
         public void writeToParcel(android.os.Parcel p0, int p1) {}
         // ---- end of generated members (BubbleMetadata)
     }
-    public abstract static class Style { public Notification build() { return null; } public void setBuilder(Builder b) {}
+    public abstract static class Style {
+        CharSequence mBigContentTitle;
+        public Notification build() { return null; } public void setBuilder(Builder b) {}
+        /** Writes this style's content into the notification extras, as the platform does at build time. */
+        void applyExtras(Bundle extras) {
+            if (mBigContentTitle != null) extras.putCharSequence("android.title.big", mBigContentTitle);
+            if (mSummaryText != null) extras.putCharSequence("android.summaryText", mSummaryText);
+        }
         // ---- generated by tools/compat/fillmembers.py (Style): the platform's members this class does not write (signatures only)
         protected android.app.Notification.Builder mBuilder;
         protected java.lang.CharSequence mSummaryText;
@@ -122,22 +143,38 @@ public class Notification implements android.os.Parcelable {
         public android.widget.RemoteViews makeCompactHeadsUpContentView() { return null; }
         // ---- end of generated members (Style)
     }
-    public static class BigTextStyle extends Style { public BigTextStyle() {} public BigTextStyle(Builder b) {} public BigTextStyle bigText(CharSequence t) { return this; } public BigTextStyle setBigContentTitle(CharSequence t) { return this; } public BigTextStyle setSummaryText(CharSequence t) { return this; }
+    public static class BigTextStyle extends Style {
+        CharSequence mBigText;
+        public BigTextStyle() {} public BigTextStyle(Builder b) {} public BigTextStyle bigText(CharSequence t) { mBigText = t; return this; } public BigTextStyle setBigContentTitle(CharSequence t) { mBigContentTitle = t; return this; } public BigTextStyle setSummaryText(CharSequence t) { mSummaryText = t; mSummaryTextSet = true; return this; }
+        @Override void applyExtras(Bundle extras) { super.applyExtras(extras); if (mBigText != null) extras.putCharSequence(EXTRA_BIG_TEXT, mBigText); }
         // ---- generated by tools/compat/fillmembers.py (BigTextStyle): the platform's members this class does not write (signatures only)
         public void addExtras(android.os.Bundle p0) {}
         public boolean areNotificationsVisiblyDifferent(android.app.Notification.Style p0) { return false; }
-        public java.lang.CharSequence getBigText() { return null; }
+        public java.lang.CharSequence getBigText() { return mBigText; }
         public android.widget.RemoteViews makeExpandedContentView() { return null; }
         protected void restoreFromExtras(android.os.Bundle p0) {}
         // ---- end of generated members (BigTextStyle)
     }
-    public static class BigPictureStyle extends Style { public BigPictureStyle() {} public BigPictureStyle(Builder b) {} public BigPictureStyle bigPicture(android.graphics.Bitmap b) { return this; } public BigPictureStyle bigPicture(Icon i) { return this; } public BigPictureStyle bigLargeIcon(android.graphics.Bitmap b) { return this; } public BigPictureStyle bigLargeIcon(Icon i) { return this; } public BigPictureStyle setBigContentTitle(CharSequence t) { return this; } public BigPictureStyle setSummaryText(CharSequence t) { return this; } public BigPictureStyle showBigPictureWhenCollapsed(boolean b) { return this; } public BigPictureStyle setContentDescription(CharSequence c) { return this; }
+    public static class BigPictureStyle extends Style {
+        android.graphics.Bitmap mPicture; Icon mPictureIcon, mBigLargeIcon; android.graphics.Bitmap mBigLargeBitmap; CharSequence mContentDescription; boolean mShowWhenCollapsed;
+        public BigPictureStyle() {} public BigPictureStyle(Builder b) {}
+        public BigPictureStyle bigPicture(android.graphics.Bitmap b) { mPicture = b; return this; } public BigPictureStyle bigPicture(Icon i) { mPictureIcon = i; return this; }
+        public BigPictureStyle bigLargeIcon(android.graphics.Bitmap b) { mBigLargeBitmap = b; return this; } public BigPictureStyle bigLargeIcon(Icon i) { mBigLargeIcon = i; return this; }
+        public BigPictureStyle setBigContentTitle(CharSequence t) { mBigContentTitle = t; return this; } public BigPictureStyle setSummaryText(CharSequence t) { mSummaryText = t; mSummaryTextSet = true; return this; }
+        public BigPictureStyle showBigPictureWhenCollapsed(boolean b) { mShowWhenCollapsed = b; return this; } public BigPictureStyle setContentDescription(CharSequence c) { mContentDescription = c; return this; }
+        @Override void applyExtras(Bundle extras) {
+            super.applyExtras(extras);
+            if (mPicture != null) extras.putParcelable("android.picture", mPicture);
+            if (mPictureIcon != null) extras.putParcelable("android.pictureIcon", mPictureIcon);
+            if (mBigLargeBitmap != null) extras.putParcelable(EXTRA_LARGE_ICON_BIG, mBigLargeBitmap);
+            if (mContentDescription != null) extras.putCharSequence("android.pictureContentDescription", mContentDescription);
+        }
         // ---- generated by tools/compat/fillmembers.py (BigPictureStyle): the platform's members this class does not write (signatures only)
         public static final int MIN_ASHMEM_BITMAP_SIZE = 131072;
         public static android.graphics.drawable.Icon getPictureIcon(android.os.Bundle p0) { return null; }
         public void addExtras(android.os.Bundle p0) {}
         public boolean areNotificationsVisiblyDifferent(android.app.Notification.Style p0) { return false; }
-        public android.graphics.drawable.Icon getBigPicture() { return null; }
+        public android.graphics.drawable.Icon getBigPicture() { return mPictureIcon != null ? mPictureIcon : (mPicture != null ? Icon.createWithBitmap(mPicture) : null); }
         public boolean hasSummaryInHeader() { return false; }
         public android.widget.RemoteViews makeContentView() { return null; }
         public android.widget.RemoteViews makeExpandedContentView() { return null; }
@@ -147,34 +184,56 @@ public class Notification implements android.os.Parcelable {
         protected void restoreFromExtras(android.os.Bundle p0) {}
         // ---- end of generated members (BigPictureStyle)
     }
-    public static class InboxStyle extends Style { public InboxStyle() {} public InboxStyle(Builder b) {} public InboxStyle addLine(CharSequence l) { return this; } public InboxStyle setBigContentTitle(CharSequence t) { return this; } public InboxStyle setSummaryText(CharSequence t) { return this; }
+    public static class InboxStyle extends Style {
+        final java.util.ArrayList<CharSequence> mLines = new java.util.ArrayList<>();
+        public InboxStyle() {} public InboxStyle(Builder b) {} public InboxStyle addLine(CharSequence l) { if (l != null) mLines.add(l); return this; } public InboxStyle setBigContentTitle(CharSequence t) { mBigContentTitle = t; return this; } public InboxStyle setSummaryText(CharSequence t) { mSummaryText = t; mSummaryTextSet = true; return this; }
+        @Override void applyExtras(Bundle extras) { super.applyExtras(extras); extras.putCharSequenceArray("android.textLines", mLines.toArray(new CharSequence[0])); }
         // ---- generated by tools/compat/fillmembers.py (InboxStyle): the platform's members this class does not write (signatures only)
         public void addExtras(android.os.Bundle p0) {}
         public boolean areNotificationsVisiblyDifferent(android.app.Notification.Style p0) { return false; }
-        public java.util.ArrayList getLines() { return new java.util.ArrayList(); }
+        public java.util.ArrayList getLines() { return new java.util.ArrayList(mLines); }
         public android.widget.RemoteViews makeExpandedContentView() { return null; }
         protected void restoreFromExtras(android.os.Bundle p0) {}
         // ---- end of generated members (InboxStyle)
     }
     public static class MessagingStyle extends Style {
-        public MessagingStyle(CharSequence name) {} public MessagingStyle(Person p) {} public MessagingStyle addMessage(CharSequence t, long ts, CharSequence s) { return this; } public MessagingStyle addMessage(Message m) { return this; }
-        public MessagingStyle addMessage(CharSequence t, long ts, Person s) { return this; } public MessagingStyle setConversationTitle(CharSequence t) { return this; } public MessagingStyle setGroupConversation(boolean g) { return this; }
-        public MessagingStyle addHistoricMessage(Message m) { return this; } public CharSequence getConversationTitle() { return null; } public java.util.List<Message> getMessages() { return new java.util.ArrayList<>(); } public Person getUser() { return null; } public boolean isGroupConversation() { return false; }
-        public static final class Message { public Message(CharSequence t, long ts, CharSequence s) {} public Message(CharSequence t, long ts, Person s) {} public Message setData(String m, android.net.Uri u) { return this; } public Bundle getExtras() { return new Bundle(); }
+        final java.util.ArrayList<Message> mMessages = new java.util.ArrayList<>();
+        final java.util.ArrayList<Message> mHistoric = new java.util.ArrayList<>();
+        Person mUser; CharSequence mUserName, mConversationTitle; boolean mGroupConversation;
+        public MessagingStyle(CharSequence name) { mUserName = name; } public MessagingStyle(Person p) { mUser = p; mUserName = p != null ? p.getName() : null; }
+        public MessagingStyle addMessage(CharSequence t, long ts, CharSequence s) { mMessages.add(new Message(t, ts, s)); return this; } public MessagingStyle addMessage(Message m) { if (m != null) mMessages.add(m); return this; }
+        public MessagingStyle addMessage(CharSequence t, long ts, Person s) { mMessages.add(new Message(t, ts, s)); return this; } public MessagingStyle setConversationTitle(CharSequence t) { mConversationTitle = t; return this; } public MessagingStyle setGroupConversation(boolean g) { mGroupConversation = g; return this; }
+        public MessagingStyle addHistoricMessage(Message m) { if (m != null) mHistoric.add(m); return this; } public CharSequence getConversationTitle() { return mConversationTitle; } public java.util.List<Message> getMessages() { return new java.util.ArrayList<>(mMessages); } public Person getUser() { return mUser; } public boolean isGroupConversation() { return mGroupConversation; }
+        @Override void applyExtras(Bundle extras) {
+            super.applyExtras(extras);
+            if (mConversationTitle != null) extras.putCharSequence("android.conversationTitle", mConversationTitle);
+            extras.putBoolean("android.isGroupConversation", mGroupConversation);
+            android.os.Parcelable[] arr = new android.os.Parcelable[mMessages.size()];
+            for (int i = 0; i < arr.length; i++) arr[i] = mMessages.get(i).toBundle();
+            extras.putParcelableArray("android.messages", arr);
+            if (!mMessages.isEmpty()) {
+                Message last = mMessages.get(mMessages.size() - 1);
+                if (last.mText != null) extras.putCharSequence(EXTRA_TEXT, last.mText);
+            }
+        }
+        public static final class Message {
+            CharSequence mText; long mTs; Person mSenderPerson; CharSequence mSender; String mDataMime; android.net.Uri mDataUri; final Bundle mExtras = new Bundle();
+            public Message(CharSequence t, long ts, CharSequence s) { mText = t; mTs = ts; mSender = s; } public Message(CharSequence t, long ts, Person s) { mText = t; mTs = ts; mSenderPerson = s; mSender = s != null ? s.getName() : null; }
+            public Message setData(String m, android.net.Uri u) { mDataMime = m; mDataUri = u; return this; } public Bundle getExtras() { return mExtras; }
             // ---- generated by tools/compat/fillmembers.py (MessagingStyle.Message): the platform's members this class does not write (signatures only)
             public static final java.lang.String KEY_TEXT = "text";
             public static android.app.Notification.MessagingStyle.Message getMessageFromBundle(android.os.Bundle p0) { return null; }
             public static java.util.List getMessagesFromBundleArray(android.os.Parcelable[] p0) { return new java.util.ArrayList(); }
             public void ensureColorContrast(int p0) {}
             public void ensureColorContrastOrStripStyling(int p0) {}
-            public java.lang.String getDataMimeType() { return null; }
-            public android.net.Uri getDataUri() { return null; }
-            public java.lang.CharSequence getSender() { return null; }
-            public android.app.Person getSenderPerson() { return null; }
-            public java.lang.CharSequence getText() { return null; }
-            public long getTimestamp() { return 0L; }
+            public java.lang.String getDataMimeType() { return mDataMime; }
+            public android.net.Uri getDataUri() { return mDataUri; }
+            public java.lang.CharSequence getSender() { return mSender; }
+            public android.app.Person getSenderPerson() { return mSenderPerson; }
+            public java.lang.CharSequence getText() { return mText; }
+            public long getTimestamp() { return mTs; }
             public boolean isRemoteInputHistory() { return false; }
-            public android.os.Bundle toBundle() { return null; }
+            public android.os.Bundle toBundle() { Bundle b = new Bundle(); if (mText != null) b.putCharSequence(KEY_TEXT, mText); b.putLong("time", mTs); if (mSender != null) b.putCharSequence("sender", mSender); if (mSenderPerson != null) b.putParcelable("sender_person", mSenderPerson); if (mDataMime != null) b.putString("type", mDataMime); if (mDataUri != null) b.putParcelable("uri", mDataUri); b.putBundle("extras", mExtras); return b; }
             public void visitUris(java.util.function.Consumer p0) {}
             // ---- end of generated members (MessagingStyle.Message)
         }
@@ -190,10 +249,10 @@ public class Notification implements android.os.Parcelable {
         public boolean areNotificationsVisiblyDifferent(android.app.Notification.Style p0) { return false; }
         public int getConversationType() { return (huskFill.get("ConversationType") instanceof Integer ? (Integer) huskFill.get("ConversationType") : 0); }
         public java.lang.CharSequence getHeadsUpStatusBarText() { return null; }
-        public java.util.List getHistoricMessages() { return new java.util.ArrayList(); }
+        public java.util.List getHistoricMessages() { return new java.util.ArrayList(mHistoric); }
         public android.graphics.drawable.Icon getShortcutIcon() { return (android.graphics.drawable.Icon) huskFill.get("ShortcutIcon"); }
         public int getUnreadMessageCount() { return (huskFill.get("UnreadMessageCount") instanceof Integer ? (Integer) huskFill.get("UnreadMessageCount") : 0); }
-        public java.lang.CharSequence getUserDisplayName() { return null; }
+        public java.lang.CharSequence getUserDisplayName() { return mUserName; }
         public android.widget.RemoteViews makeCompactHeadsUpContentView() { return null; }
         public android.widget.RemoteViews makeContentView() { return null; }
         public android.widget.RemoteViews makeExpandedContentView() { return null; }
@@ -249,27 +308,42 @@ public class Notification implements android.os.Parcelable {
     }
     public static class Builder {
         private final Notification n = new Notification();
-        public Builder(android.content.Context c) {} public Builder(android.content.Context c, String channel) {}
-        public Builder setWhen(long w) { n.when = w; return this; } public Builder setShowWhen(boolean s) { return this; } public Builder setUsesChronometer(boolean b) { return this; } public Builder setChronometerCountDown(boolean b) { return this; }
-        public Builder setSmallIcon(int i) { n.icon = i; return this; } public Builder setSmallIcon(int i, int l) { n.icon = i; return this; } public Builder setSmallIcon(Icon i) { return this; }
+        private final java.util.ArrayList<Action> mActions = new java.util.ArrayList<>();
+        private Style mStyle;
+        public Builder(android.content.Context c) { n.when = System.currentTimeMillis(); } public Builder(android.content.Context c, String channel) { n.when = System.currentTimeMillis(); n.mChannelId = channel; }
+        public Builder setWhen(long w) { n.when = w; return this; } public Builder setShowWhen(boolean s) { n.extras.putBoolean(EXTRA_SHOW_WHEN, s); return this; } public Builder setUsesChronometer(boolean b) { n.extras.putBoolean("android.showChronometer", b); return this; } public Builder setChronometerCountDown(boolean b) { n.extras.putBoolean("android.chronometerCountDown", b); return this; }
+        public Builder setSmallIcon(int i) { n.icon = i; return this; } public Builder setSmallIcon(int i, int l) { n.icon = i; n.iconLevel = l; return this; } public Builder setSmallIcon(Icon i) { n.mSmallIcon = i; return this; }
         public Builder setContentTitle(CharSequence t) { n.extras.putCharSequence(EXTRA_TITLE, t); return this; } public Builder setContentText(CharSequence t) { n.extras.putCharSequence(EXTRA_TEXT, t); return this; }
-        public Builder setSubText(CharSequence t) { return this; } public Builder setNumber(int x) { n.number = x; return this; } public Builder setContentInfo(CharSequence i) { return this; }
-        public Builder setProgress(int max, int p, boolean ind) { return this; } public Builder setContent(android.widget.RemoteViews v) { return this; } public Builder setCustomContentView(android.widget.RemoteViews v) { return this; }
-        public Builder setCustomBigContentView(android.widget.RemoteViews v) { return this; } public Builder setCustomHeadsUpContentView(android.widget.RemoteViews v) { return this; }
-        public Builder setContentIntent(PendingIntent i) { n.contentIntent = i; return this; } public Builder setDeleteIntent(PendingIntent i) { return this; } public Builder setFullScreenIntent(PendingIntent i, boolean h) { return this; }
-        public Builder setTicker(CharSequence t) { return this; } public Builder setLargeIcon(android.graphics.Bitmap b) { return this; } public Builder setLargeIcon(Icon i) { return this; }
-        public Builder setSound(android.net.Uri u) { return this; } public Builder setSound(android.net.Uri u, int s) { return this; } public Builder setSound(android.net.Uri u, android.media.AudioAttributes a) { return this; }
-        public Builder setVibrate(long[] p) { return this; } public Builder setLights(int a, int on, int off) { return this; } public Builder setOngoing(boolean o) { return this; } public Builder setColorized(boolean c) { return this; }
-        public Builder setOnlyAlertOnce(boolean o) { return this; } public Builder setAutoCancel(boolean a) { return this; } public Builder setLocalOnly(boolean l) { return this; } public Builder setDefaults(int d) { return this; }
-        public Builder setPriority(int p) { return this; } public Builder setCategory(String c) { n.category = c; return this; } public Builder addPerson(String p) { return this; } public Builder addPerson(Person p) { return this; }
-        public Builder setGroup(String g) { return this; } public Builder setGroupSummary(boolean s) { return this; } public Builder setSortKey(String k) { return this; } public Builder addExtras(Bundle b) { n.extras.putAll(b); return this; }
-        public Builder setExtras(Bundle b) { n.extras = b; return this; } public Bundle getExtras() { return n.extras; } public Builder addAction(int i, CharSequence t, PendingIntent p) { return this; } public Builder addAction(Action a) { return this; }
-        public Builder setActions(Action... a) { return this; } public Builder setStyle(Style s) { return this; } public Builder setVisibility(int v) { return this; } public Builder setPublicVersion(Notification p) { return this; }
-        public Builder extend(Extender e) { return e != null ? e.extend(this) : this; } public Builder setColor(int c) { return this; } public Builder setChannelId(String c) { return this; } public Builder setTimeoutAfter(long t) { return this; }
-        public Builder setShortcutId(String s) { return this; } public Builder setLocusId(android.content.LocusId l) { return this; } public Builder setBadgeIconType(int t) { return this; } public Builder setGroupAlertBehavior(int b) { return this; }
-        public Builder setBubbleMetadata(BubbleMetadata d) { return this; } public Builder setAllowSystemGeneratedContextualActions(boolean b) { return this; } public Builder setForegroundServiceBehavior(int b) { return this; }
-        public Builder setRemoteInputHistory(CharSequence[] h) { return this; } public Builder setSettingsText(CharSequence t) { return this; } public Builder setFlag(int m, boolean v) { return this; }
-        public Notification build() { return n; } @Deprecated public Notification getNotification() { return n; }
+        public Builder setSubText(CharSequence t) { n.extras.putCharSequence(EXTRA_SUB_TEXT, t); return this; } public Builder setNumber(int x) { n.number = x; return this; } public Builder setContentInfo(CharSequence i) { n.extras.putCharSequence(EXTRA_INFO_TEXT, i); return this; }
+        public Builder setProgress(int max, int p, boolean ind) { n.extras.putInt(EXTRA_PROGRESS, p); n.extras.putInt(EXTRA_PROGRESS_MAX, max); n.extras.putBoolean(EXTRA_PROGRESS_INDETERMINATE, ind); return this; }
+        public Builder setContent(android.widget.RemoteViews v) { n.contentView = v; return this; } public Builder setCustomContentView(android.widget.RemoteViews v) { n.contentView = v; return this; }
+        public Builder setCustomBigContentView(android.widget.RemoteViews v) { n.bigContentView = v; return this; } public Builder setCustomHeadsUpContentView(android.widget.RemoteViews v) { n.headsUpContentView = v; return this; }
+        public Builder setContentIntent(PendingIntent i) { n.contentIntent = i; return this; } public Builder setDeleteIntent(PendingIntent i) { n.deleteIntent = i; return this; } public Builder setFullScreenIntent(PendingIntent i, boolean h) { n.fullScreenIntent = i; n.extras.putBoolean("android.fullScreenIntentHighPriority", h); return this; }
+        public Builder setTicker(CharSequence t) { n.tickerText = t; return this; } public Builder setLargeIcon(android.graphics.Bitmap b) { n.largeIcon = b; if (b != null) n.extras.putParcelable(EXTRA_LARGE_ICON, b); return this; } public Builder setLargeIcon(Icon i) { n.mLargeIconObj = i; return this; }
+        public Builder setSound(android.net.Uri u) { n.sound = u; return this; } public Builder setSound(android.net.Uri u, int s) { n.sound = u; n.audioStreamType = s; return this; } public Builder setSound(android.net.Uri u, android.media.AudioAttributes a) { n.sound = u; n.audioAttributes = a; return this; }
+        public Builder setVibrate(long[] p) { n.vibrate = p; return this; } public Builder setLights(int a, int on, int off) { n.ledARGB = a; n.ledOnMS = on; n.ledOffMS = off; n.flags |= FLAG_SHOW_LIGHTS; return this; }
+        public Builder setOngoing(boolean o) { if (o) n.flags |= FLAG_ONGOING_EVENT; else n.flags &= ~FLAG_ONGOING_EVENT; return this; } public Builder setColorized(boolean c) { n.extras.putBoolean("android.colorized", c); return this; }
+        public Builder setOnlyAlertOnce(boolean o) { if (o) n.flags |= FLAG_ONLY_ALERT_ONCE; else n.flags &= ~FLAG_ONLY_ALERT_ONCE; return this; } public Builder setAutoCancel(boolean a) { if (a) n.flags |= FLAG_AUTO_CANCEL; else n.flags &= ~FLAG_AUTO_CANCEL; return this; }
+        public Builder setLocalOnly(boolean l) { if (l) n.flags |= FLAG_LOCAL_ONLY; else n.flags &= ~FLAG_LOCAL_ONLY; return this; } public Builder setDefaults(int d) { n.defaults = d; return this; }
+        public Builder setPriority(int p) { n.priority = p; return this; } public Builder setCategory(String c) { n.category = c; return this; } public Builder addPerson(String p) { return this; } public Builder addPerson(Person p) { return this; }
+        public Builder setGroup(String g) { n.mGroup = g; return this; } public Builder setGroupSummary(boolean s) { if (s) n.flags |= FLAG_GROUP_SUMMARY; else n.flags &= ~FLAG_GROUP_SUMMARY; return this; } public Builder setSortKey(String k) { n.mSortKey = k; return this; } public Builder addExtras(Bundle b) { if (b != null) n.extras.putAll(b); return this; }
+        public Builder setExtras(Bundle b) { if (b != null) n.extras = b; return this; } public Bundle getExtras() { return n.extras; }
+        public Builder addAction(int i, CharSequence t, PendingIntent p) { mActions.add(new Action(i, t, p)); return this; } public Builder addAction(Action a) { if (a != null) mActions.add(a); return this; }
+        public Builder setActions(Action... a) { mActions.clear(); if (a != null) for (Action x : a) if (x != null) mActions.add(x); return this; }
+        public Builder setStyle(Style s) { mStyle = s; if (s != null) s.setBuilder(this); return this; } public Builder setVisibility(int v) { n.visibility = v; return this; } public Builder setPublicVersion(Notification p) { n.publicVersion = p; return this; }
+        public Builder extend(Extender e) { return e != null ? e.extend(this) : this; } public Builder setColor(int c) { n.color = c; return this; } public Builder setChannelId(String c) { n.mChannelId = c; return this; } public Builder setTimeoutAfter(long t) { n.mTimeoutAfter = t; return this; }
+        public Builder setShortcutId(String s) { n.mShortcutId = s; return this; } public Builder setLocusId(android.content.LocusId l) { n.mLocusId = l; return this; } public Builder setBadgeIconType(int t) { n.mBadgeIconType = t; return this; } public Builder setGroupAlertBehavior(int b) { n.mGroupAlertBehavior = b; return this; }
+        public Builder setBubbleMetadata(BubbleMetadata d) { n.mBubbleMetadata = d; return this; } public Builder setAllowSystemGeneratedContextualActions(boolean b) { n.mAllowSystemGeneratedContextualActions = b; return this; } public Builder setForegroundServiceBehavior(int b) { n.mForegroundServiceBehavior = b; return this; }
+        public Builder setRemoteInputHistory(CharSequence[] h) { n.extras.putCharSequenceArray("android.remoteInputHistory", h); return this; } public Builder setSettingsText(CharSequence t) { n.extras.putCharSequence("android.settingsText", t); return this; }
+        public Builder setFlag(int m, boolean v) { if (v) n.flags |= m; else n.flags &= ~m; return this; }
+        public Notification build() {
+            n.actions = mActions.isEmpty() ? null : mActions.toArray(new Action[0]);
+            n.mStyle = mStyle;
+            if (mStyle != null) mStyle.applyExtras(n.extras);
+            if (n.when == 0) n.when = System.currentTimeMillis();
+            return n;
+        }
+        @Deprecated public Notification getNotification() { return build(); }
         // ---- generated by tools/compat/fillmembers.py (Builder): the platform's members this class does not write (signatures only)
         public static final java.lang.String EXTRA_REBUILD_BIG_CONTENT_VIEW_ACTION_COUNT = "android.rebuild.bigViewActionCount";
         public static final java.lang.String EXTRA_REBUILD_CONTENT_VIEW_ACTION_COUNT = "android.rebuild.contentViewActionCount";
@@ -292,7 +366,7 @@ public class Notification implements android.os.Parcelable {
         public android.app.Notification.Colors getColors(boolean p0) { return null; }
         public java.lang.CharSequence getHeadsUpStatusBarText(boolean p0) { return null; }
         public int getSmallIconColor(boolean p0) { return 0; }
-        public android.app.Notification.Style getStyle() { return null; }
+        public android.app.Notification.Style getStyle() { return mStyle; }
         public java.lang.String loadHeaderAppName() { return null; }
         public android.widget.RemoteViews makeLowPriorityContentView(boolean p0) { return null; }
         public android.widget.RemoteViews makeNotificationGroupHeader() { return null; }
@@ -303,7 +377,7 @@ public class Notification implements android.os.Parcelable {
         public android.app.Notification.Builder setRequestPromotedOngoing(boolean p0) { return this; }
         public android.app.Notification.Builder setShortCriticalText(java.lang.String p0) { return this; }
         public android.app.Notification.Builder setShowRemoteInputSpinner(boolean p0) { return this; }
-        public android.app.Notification.Builder setSilent(boolean p0) { return this; }
+        public android.app.Notification.Builder setSilent(boolean p0) { n.mSilent = p0; return this; }
         public android.app.Notification.Builder setSummarizedContent(java.lang.CharSequence p0) { return this; }
         public android.app.Notification.Builder setTicker(java.lang.CharSequence p0, android.widget.RemoteViews p1) { return this; }
         public android.app.Notification.Builder setTimeout(long p0) { return this; }
